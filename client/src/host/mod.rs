@@ -12,7 +12,7 @@ mod cursor;
 mod desktop;
 pub(crate) mod display_off;
 mod displays;
-mod encoder;
+pub(crate) mod encoder;
 mod input;
 pub(crate) use input::self_elevated;
 mod nvenc;
@@ -41,7 +41,12 @@ pub struct HostOptions {
 
 impl Default for HostOptions {
     fn default() -> Self {
-        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000 }
+        HostOptions {
+            port: DEFAULT_PORT,
+            password: String::new(),
+            max_fps: 240,
+            max_kbps: 400_000,
+        }
     }
 }
 
@@ -55,7 +60,11 @@ pub(crate) fn system_mode() -> bool {
 }
 
 pub fn log(msg: impl AsRef<str>) {
-    let line = format!("[{:10.3}] {}", crate::net::now_us() as f64 / 1e6, msg.as_ref());
+    let line = format!(
+        "[{:10.3}] {}",
+        crate::net::now_us() as f64 / 1e6,
+        msg.as_ref()
+    );
     eprintln!("{line}");
     if let Ok(mut g) = LOG.lock() {
         if let Some(f) = g.as_mut() {
@@ -164,7 +173,14 @@ impl Server {
     pub fn set_accepting(&self, on: bool, why_off: &'static str) {
         *self.off_reason.lock().unwrap() = why_off;
         if self.enabled.swap(on, Relaxed) != on {
-            log(format!("host {}", if on { "takes connections" } else { "refuses new connections" }));
+            log(format!(
+                "host {}",
+                if on {
+                    "takes connections"
+                } else {
+                    "refuses new connections"
+                }
+            ));
         }
     }
 
@@ -185,7 +201,10 @@ pub(crate) fn user_downloads() -> std::path::PathBuf {
     }
     match service::user_token() {
         Some(t) => crate::win::shell::downloads(Some(t.0)),
-        None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()).join("Downloads"),
+        None => std::env::var_os("PUBLIC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "C:\\Users\\Public".into())
+            .join("Downloads"),
     }
 }
 
@@ -197,7 +216,9 @@ pub(crate) fn user_stage() -> std::path::PathBuf {
     } else {
         match service::user_token() {
             Some(t) => crate::win::shell::user_temp(Some(t.0)),
-            None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()),
+            None => std::env::var_os("PUBLIC")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "C:\\Users\\Public".into()),
         }
     };
     crate::files::stage_root(&temp)
@@ -217,7 +238,9 @@ pub(crate) fn browse() -> std::sync::Arc<crate::files::Browse> {
     std::sync::Arc::new(crate::files::Browse {
         places: Box::new(|| match system_mode() {
             false => crate::win::shell::browse_places(None),
-            true => service::user_token().map(|t| crate::win::shell::browse_places(Some(t.0))).unwrap_or_default(),
+            true => service::user_token()
+                .map(|t| crate::win::shell::browse_places(Some(t.0)))
+                .unwrap_or_default(),
         }),
         access: Box::new(|| {
             if !system_mode() {
@@ -272,8 +295,8 @@ fn ensure_com_security() {
         PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
     };
     use windows::Win32::System::Com::{
-        CoIncrementMTAUsage, CoInitializeEx, CoInitializeSecurity, CoUninitialize, COINIT_MULTITHREADED, EOAC_NONE,
-        RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IMPERSONATE,
+        CoIncrementMTAUsage, CoInitializeEx, CoInitializeSecurity, CoUninitialize,
+        COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IMPERSONATE,
     };
     const ACL_REV: ACE_REVISION = ACE_REVISION(2);
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -286,7 +309,10 @@ fn ensure_com_security() {
         return;
     }
     ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("com-security".into()).spawn(set_com_security).map(|t| t.join());
+        let _ = std::thread::Builder::new()
+            .name("com-security".into())
+            .spawn(set_com_security)
+            .map(|t| t.join());
     });
     unsafe fn set_com_security_inner() {
         let well_known = |kind| -> Option<Vec<u8>> {
@@ -312,7 +338,14 @@ fn ensure_com_security() {
             return;
         }
         for sid in [&sys_sid, &adm_sid, &int_sid] {
-            if AddAccessAllowedAce(acl, ACL_REV, COM_RIGHTS_EXECUTE_LOCAL, PSID(sid.as_ptr() as *mut _)).is_err() {
+            if AddAccessAllowedAce(
+                acl,
+                ACL_REV,
+                COM_RIGHTS_EXECUTE_LOCAL,
+                PSID(sid.as_ptr() as *mut _),
+            )
+            .is_err()
+            {
                 return;
             }
         }
@@ -355,7 +388,9 @@ fn ensure_com_security() {
 
 fn process_setup() {
     unsafe {
-        use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
         // Physical pixels everywhere (capture, cursor, SendInput).
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         windows::Win32::Media::timeBeginPeriod(1);
@@ -373,10 +408,10 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
-    let udp = udp::Udp::bind(opts.port + 1)?;
-    udp.start();
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))
         .with_context(|| format!("TCP 端口 {} 已被占用：另一个 uulan（或别的程序）正在用它，退出它后再打开「允许被控」", opts.port))?;
+    let udp = udp::Udp::bind(opts.port + 1)?;
+    udp.start();
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
     let enabled = Arc::new(AtomicBool::new(true));
     let server = Arc::new(Server {
@@ -394,28 +429,35 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
         log(format!("discovery responder: {e:#}"));
     }
     let s = server.clone();
-    std::thread::Builder::new().name("host-accept".into()).spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            if !s.enabled.load(Relaxed) {
-                // The viewer is told why instead of seeing the connection close.
-                let why = *s.off_reason.lock().unwrap();
+    std::thread::Builder::new()
+        .name("host-accept".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                if !s.enabled.load(Relaxed) {
+                    // The viewer is told why instead of seeing the connection close.
+                    let why = *s.off_reason.lock().unwrap();
+                    let _ = std::thread::Builder::new()
+                        .name("host-refuse".into())
+                        .spawn(move || session::refuse_off(stream, why));
+                    continue;
+                }
+                let s = s.clone();
                 let _ = std::thread::Builder::new()
-                    .name("host-refuse".into())
-                    .spawn(move || session::refuse_off(stream, why));
-                continue;
+                    .name("host-session".into())
+                    .spawn(move || session::run(s, stream));
             }
-            let s = s.clone();
-            let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream));
-        }
-    })?;
+        })?;
     let ds = displays::all();
     log(format!(
         "uulan host \"{name}\" listening on TCP {port} / UDP {} (discovery {}), {} display(s): {}",
         port + 1,
         port + 2,
         ds.len(),
-        ds.iter().map(|d| format!("{} {}×{} [{}]", d.name, d.width(), d.height(), d.adapter)).collect::<Vec<_>>().join(", ")
+        ds.iter()
+            .map(|d| format!("{} {}×{} [{}]", d.name, d.width(), d.height(), d.adapter))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     Ok(server)
 }
@@ -470,6 +512,8 @@ pub fn switch_test(rounds: u32, ms: u64) {
                 50_000,
                 true,
                 false,
+                false,
+                false,
                 cap.software,
                 Arc::new(AtomicU32::new(1)),
                 out,
@@ -479,17 +523,18 @@ pub fn switch_test(rounds: u32, ms: u64) {
             let end = Instant::now() + Duration::from_millis(ms);
             let mut submitted = 0u32;
             while Instant::now() < end {
-                let fresh = cap.acquire(4)?;
+                let fresh = cap.acquire(Duration::from_millis(4))?;
                 // A still screen gives no new images: re-send the last one, so frames are always
                 // in flight when the encoder is closed (the case that crashed).
                 let t = fresh.or_else(|| cap.has_image().then(crate::net::now_us));
                 if let Some(t) = t {
                     if enc.wait_ready(Duration::from_millis(4)) {
+                        let enc_in = crate::net::now_us();
                         if enc.software {
-                            enc.submit_nv12(cap.convert_cpu(size.0, size.1)?, t)?;
+                            enc.submit_nv12(cap.convert_cpu(size.0, size.1)?, t, enc_in, u32::MAX)?;
                         } else {
                             let tex = cap.convert(size.0, size.1, false)?;
-                            enc.submit(&tex, t)?;
+                            enc.submit(&tex, t, enc_in, u32::MAX)?;
                         }
                         submitted += 1;
                     }
@@ -521,7 +566,10 @@ pub fn switch_test(rounds: u32, ms: u64) {
             log(format!("round {i} FAILED: {e:#}"));
         }
     }
-    log(format!("done: {rounds} rounds in {:.1} s", t.elapsed().as_secs_f64()));
+    log(format!(
+        "done: {rounds} rounds in {:.1} s",
+        t.elapsed().as_secs_f64()
+    ));
 }
 
 /// --host-probe: what this PC can capture and encode.
@@ -550,7 +598,10 @@ pub fn probe() {
                 c.adapter,
                 c.native.0,
                 c.native.1,
-                c.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, c.native)
+                c.can_output(
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV,
+                    c.native
+                )
             )),
             Err(e) => log(format!("    capture FAILED: {e:#}")),
         }
@@ -558,14 +609,19 @@ pub fn probe() {
     for e in encoder::describe() {
         log(format!("encoder {e}"));
     }
-    log(format!("viewer HEVC 4:4:4: {}", crate::win::d3d11va::describe_444()));
+    log(format!(
+        "viewer HEVC 4:4:4: {}",
+        crate::win::d3d11va::describe_444()
+    ));
 }
 
 /// For 导出日志 (crates/ui logs.rs): the Windows version, how the host runs, the graphics
 /// adapters with their monitors, and the hardware video encoders. Cheap enough to run while
 /// hosting: nothing is captured or encoded.
 pub fn system_report() -> String {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
     let _com = crate::win::ComGuard::init();
     let _mf = crate::win::MfGuard::startup();
     let mut s = format!("Windows：{}\n", windows_version());
@@ -593,7 +649,11 @@ pub fn system_report() -> String {
                     d.VendorId,
                     d.DeviceId,
                     d.DedicatedVideoMemory >> 20,
-                    if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 { "，软件渲染" } else { "" }
+                    if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                        "，软件渲染"
+                    } else {
+                        ""
+                    }
                 );
                 for o in 0.. {
                     let Ok(out) = ad.EnumOutputs(o) else { break };
@@ -606,7 +666,11 @@ pub fn system_report() -> String {
                         r.bottom - r.top,
                         r.left,
                         r.top,
-                        if od.AttachedToDesktop.as_bool() { "" } else { "（未接入桌面）" }
+                        if od.AttachedToDesktop.as_bool() {
+                            ""
+                        } else {
+                            "（未接入桌面）"
+                        }
                     );
                 }
             }
@@ -621,7 +685,15 @@ pub fn system_report() -> String {
         s += "  （没有）\n";
     }
     for d in all {
-        s += &format!("  {} \"{}\" {}×{}{} 在 {}\n", d.id, d.name, d.width(), d.height(), if d.main { " 主屏" } else { "" }, d.adapter);
+        s += &format!(
+            "  {} \"{}\" {}×{}{} 在 {}\n",
+            d.id,
+            d.name,
+            d.width(),
+            d.height(),
+            if d.main { " 主屏" } else { "" },
+            d.adapter
+        );
     }
     s += "\n硬件视频编码器：\n";
     let encoders = encoder::describe();
@@ -638,22 +710,40 @@ pub fn system_report() -> String {
 /// Windows 10 on Windows 11: the build number tells, 22000 and up).
 fn windows_version() -> String {
     use windows::core::{w, PCWSTR};
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
     const KEY: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     let text = |name: PCWSTR| unsafe {
         let mut buf = [0u16; 128];
         let mut n = (buf.len() * 2) as u32;
-        RegGetValueW(HKEY_LOCAL_MACHINE, KEY, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut n))
-            .ok()
-            .map(|_| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
-            .unwrap_or_default()
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            KEY,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut n),
+        )
+        .ok()
+        .map(|_| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+        .unwrap_or_default()
     };
     let ubr = unsafe {
         let mut v = 0u32;
         let mut n = 4u32;
-        RegGetValueW(HKEY_LOCAL_MACHINE, KEY, w!("UBR"), RRF_RT_REG_DWORD, None, Some((&mut v as *mut u32).cast()), Some(&mut n))
-            .ok()
-            .map(|_| v)
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            KEY,
+            w!("UBR"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut v as *mut u32).cast()),
+            Some(&mut n),
+        )
+        .ok()
+        .map(|_| v)
     };
     format!(
         "{} {} (build {}{})",
@@ -665,30 +755,44 @@ fn windows_version() -> String {
 }
 
 fn start_discovery(port: u16, tcp_port: u16, name: String, enabled: Arc<AtomicBool>) -> Result<()> {
-    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let s = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
     let _ = s.set_reuse_address(true);
     s.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())?;
     let sock: std::net::UdpSocket = s.into();
-    std::thread::Builder::new().name("host-discovery".into()).spawn(move || {
-        let mut buf = [0u8; 512];
-        loop {
-            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-            let mut r = Reader::new(&buf[..n]);
-            if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
-                continue;
+    std::thread::Builder::new()
+        .name("host-discovery".into())
+        .spawn(move || {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let mut r = Reader::new(&buf[..n]);
+                if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
+                    continue;
+                }
+                let mut w = Writer::with_capacity(256);
+                w.udp_header(D_REPLY, 0, 0)
+                    .u16(VERSION)
+                    .u16(tcp_port)
+                    .str8(&name);
+                write_displays(&mut w, &displays::infos(&displays::all()));
+                // Trailer: this PC's IPv4 addresses and link kind (1 wired, 2 Wi-Fi), then the OS.
+                let links: Vec<_> = crate::discovery::local_links()
+                    .into_iter()
+                    .take(16)
+                    .collect();
+                w.u8(links.len() as u8);
+                for (ip, kind) in links {
+                    w.bytes(&ip.octets()).u8(kind);
+                }
+                w.u8(OS_WINDOWS);
+                let _ = sock.send_to(&w.0, from);
             }
-            let mut w = Writer::with_capacity(256);
-            w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(tcp_port).str8(&name);
-            write_displays(&mut w, &displays::infos(&displays::all()));
-            // Trailer: this PC's IPv4 addresses and link kind (1 wired, 2 Wi-Fi), then the OS.
-            let links: Vec<_> = crate::discovery::local_links().into_iter().take(16).collect();
-            w.u8(links.len() as u8);
-            for (ip, kind) in links {
-                w.bytes(&ip.octets()).u8(kind);
-            }
-            w.u8(OS_WINDOWS);
-            let _ = sock.send_to(&w.0, from);
-        }
-    })?;
+        })?;
     Ok(())
 }

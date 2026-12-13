@@ -1,0 +1,378 @@
+#version 450
+// PyroWave 前置 GPU 缩放 + 色彩空间/传递函数转换 + RGB→YCbCr 4:2:0/4:4:4 预处理内核。
+//
+// 流水线位置与核心职责：
+// - 位于编码端最前端（`dwt.comp` 之前），负责把任意分辨率/色彩空间的输入 RGBA 纹理（sRGB / PQ HDR / Linear，
+//   BT.709 / BT.2020）裁剪、高质量缩放、完成 EOTF → 原色域变换 → OETF → YCbCr 矩阵转换与 4x4 Bayer 抖动，
+//   并按 1 平面（RGB）、2 平面（Y + UV 交织，NV12/4:4:4）或 3 平面（Y + Cb + Cr，I420/I444）输出给小波编码器。
+//
+// 工作组与调度映射：
+// - `local_size_x = 64`，2D 调度 `dispatch(ceil(outW/8), ceil(outH/8), 1)`；
+// - 每个 workgroup 生成 8x8 输出像素块，64 条线程经 `unswizzle8x8` 排布，保证相邻 4 条 lane 恰好构成一个 2x2 quad，
+//   从而可直接利用 `subgroupQuadSwapHorizontal`/`subgroupQuadSwapVertical` 无共享内存完成 4:2:0 色度 2x2 下采样。
+//
+// Specialization Constants、Binding 与 Push Constants 布局：
+// - `constant_id=0`（CONTROL）：功能位掩码（直通/降采样/线性采样器/边界裁剪/4:2:0 色度下采样/原色矩阵/抖动）；
+// - `constant_id=1/2`（EOTF / OETF）：输入电光与输出光电传递函数（0=Linear/Identity, 1=sRGB, 2=PQ ST2084）；
+// - `constant_id=3`（OUTPUT_PLANES）：输出平面数（1=单平面 RGBA，2=Y + 交织 CbCr，3=Y + Cb + Cr 三平面）；
+// - `binding=0`（uTexture）：输入纹理（配合 `texelFetch` 精确采样或与 `binding=1` 组合做硬件双线性过滤）；
+// - `binding=1`（uLinearSampler）：线性采样器（`SAMPLED_SCALING` 模式下使用）；
+// - `binding=2`（uOutput）：主输出图像（单平面时写 RGBA，多平面时写 Y 亮度平面）；
+// - `binding=3`（Weights）：只读 8-tap × 256-phase Hann 窗 Sinc 滤波权重表（每 2 个 fp16 打包进 1 个 uint）；
+// - `binding=4`（ubo）：RGB→YCbCr 转换矩阵行（Cr/Y/Cb + 偏移）及 3x3 原色域转换矩阵列；
+// - `binding=5/6`（uChromaPlane2 / uChromaPlane3）：色度输出平面（3 平面时分别为 Cb 与 Cr，2 平面时 binding=5 写 CbCr）；
+// - Push Constants（Registers）：输入分辨率、输出到输入坐标缩放比、输入/输出倒数分辨率、裁剪偏移与 UV 仿射参数、抖动强度。
+//
+// 对齐原版 Granite `scaler.comp`：
+// - 8-tap 256-phase Hann 窗 Sinc 可分离多相重采样（SLM 缓冲）；
+// - 支持 identity 直通与双线性降采样（>2x 或 force_linear）；
+// - 支持 sRGB / PQ (ST2084) / Linear EOTF & OETF 与 BT.709 ↔ BT.2020 原色矩阵；
+// - 支持 Full / Narrow (H.273) YCbCr 范围、quad subgroup 2x2 色度下采样与 4x4 Bayer 抖动；
+// - 权重表使用 packed fp16 (`uint` + `unpackHalf2x16`)，无需可选 `shaderFloat16` 扩展即可在所有
+//   Vulkan 1.2 GPU 上运行。
+
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_quad : require
+
+layout(local_size_x = 64) in;
+
+// CONTROL 特化位掩码常量定义：编译期裁剪未启用的分支与共享内存迭代。
+const int CONTROL_SKIP_RESCALE_BIT       = 1 << 0; // 1:1 跳过 8-tap Sinc 重采样（或仅用硬件双线性）
+const int CONTROL_DOWNSCALING_BIT        = 1 << 1; // 降采样模式：输入 tile 扩大至 16x16（最多 2x 降采样）
+const int CONTROL_SAMPLED_SCALING_BIT    = 1 << 2; // 启用线性采样器读取（支持 >2x 降采样或亚像素裁剪）
+const int CONTROL_CLAMP_COORD_BIT        = 1 << 3; // texelFetch 前将坐标夹紧到 [0, resolution-1]
+const int CONTROL_CHROMA_SUBSAMPLE_BIT   = 1 << 4; // 开启 4:2:0 2x2 quad 平均色度下采样
+const int CONTROL_PRIMARY_CONVERSION_BIT = 1 << 5; // 在线性光域应用 3x3 原色变换矩阵（如 BT.709↔BT.2020）
+const int CONTROL_DITHER_BIT             = 1 << 6; // 输出写入前叠加 4x4 有序 Bayer 抖动以抑制 8-bit 色带
+
+layout(constant_id = 0) const int CONTROL = 0;
+
+const bool SKIP_RESCALE       = (CONTROL & CONTROL_SKIP_RESCALE_BIT) != 0;
+const bool DOWNSCALING        = (CONTROL & CONTROL_DOWNSCALING_BIT) != 0;
+const bool SAMPLED_SCALING    = (CONTROL & CONTROL_SAMPLED_SCALING_BIT) != 0;
+const bool CLAMP_COORD        = (CONTROL & CONTROL_CLAMP_COORD_BIT) != 0;
+const bool CHROMA_SUBSAMPLE   = (CONTROL & CONTROL_CHROMA_SUBSAMPLE_BIT) != 0;
+const bool PRIMARY_CONVERSION = (CONTROL & CONTROL_PRIMARY_CONVERSION_BIT) != 0;
+const bool DITHER             = (CONTROL & CONTROL_DITHER_BIT) != 0;
+
+// 传递函数枚举：0=线性直通，1=IEC 61966-2-1 sRGB，2=SMPTE ST 2084 PQ（10000 nits 标定）。
+const int TRANSFER_IDENTITY = 0;
+const int TRANSFER_SRGB     = 1;
+const int TRANSFER_PQ       = 2;
+
+layout(constant_id = 1) const int EOTF = TRANSFER_IDENTITY;
+layout(constant_id = 2) const int OETF = TRANSFER_IDENTITY;
+layout(constant_id = 3) const int OUTPUT_PLANES = 1;
+
+layout(set = 0, binding = 0) uniform texture2D uTexture;
+layout(set = 0, binding = 1) uniform sampler uLinearSampler;
+layout(set = 0, binding = 2) writeonly uniform image2D uOutput;
+
+// 可分离重采样分块与滤波参数：每边 4 tap 光环（总 8 tap），256 档亚像素相位。
+const int INPUT_WIDTH  = DOWNSCALING ? 16 : 8;
+const int INPUT_HEIGHT = DOWNSCALING ? 16 : 8;
+const int APRON = 4;
+
+const int PADDED_INPUT_WIDTH  = INPUT_WIDTH + 2 * APRON;
+const int PADDED_INPUT_HEIGHT = INPUT_HEIGHT + 2 * APRON;
+const int OUTPUT_WIDTH  = 8;
+const int OUTPUT_HEIGHT = 8;
+
+const int TAPS_HALF   = APRON;
+const int TAPS        = APRON * 2;
+const int PHASES_BITS = 8;
+const int PHASES      = 1 << PHASES_BITS;
+
+layout(set = 0, binding = 3, std430) readonly buffer Weights {
+    // 每个 uint 打包一对 fp16 权重，通过 unpackHalf2x16 读取；
+    // 前半段 [0 .. TAPS_HALF*PHASES) 存水平滤波权重，后半段存垂直滤波权重。
+    uint weights[];
+};
+
+layout(set = 0, binding = 4, std140) uniform UBO {
+    // 行 0 = Cr，行 1 = Y，行 2 = Cb；vec4(coeff.rgb, offset)，涵盖 Full/Narrow 范围与 BT.601/709/2020 矩阵。
+    vec4 gamma_row[3];
+    // 3x3 原色变换矩阵的三列（每列按 vec4 对齐）。
+    vec4 primary_col[3];
+} ubo;
+
+layout(set = 0, binding = 5) writeonly uniform image2D uChromaPlane2;
+layout(set = 0, binding = 6) writeonly uniform image2D uChromaPlane3;
+
+// 将 0..63 线性线程号解交织为 8x8 局部坐标：
+// 低 2 位映射到 2x2 quad（供 `subgroupQuadSwap*` 4:2:0 色度下采样使用），同时保证 2D 纹理局部性。
+ivec2 unswizzle8x8(uint index) {
+    uint y = bitfieldExtract(index, 0, 1);
+    uint x = bitfieldExtract(index, 1, 2);
+    y |= bitfieldExtract(index, 3, 2) << 1;
+    x |= bitfieldExtract(index, 5, 1) << 2;
+    return ivec2(x, y);
+}
+
+const int MAX_PADDED_INPUT_WIDTH  = 16 + 2 * APRON;
+const int MAX_PADDED_INPUT_HEIGHT = 16 + 2 * APRON;
+const int MAX_HORIZONTAL_ITERATIONS = MAX_PADDED_INPUT_WIDTH / OUTPUT_HEIGHT;
+
+// 共享内存 tile 缓冲：拆成 RG / BA 两张 vec2 表，横轴 +1 填充为奇数跨距 25 避免 SLM bank conflict。
+shared vec2 shared_rg[MAX_PADDED_INPUT_HEIGHT][MAX_PADDED_INPUT_WIDTH + 1];
+shared vec2 shared_ba[MAX_PADDED_INPUT_HEIGHT][MAX_PADDED_INPUT_WIDTH + 1];
+
+layout(push_constant) uniform Registers {
+    ivec2 resolution;            // 输入图像有效像素尺寸（CLAMP_COORD 边界上限）
+    vec2 scaling_to_input;       // 输出像素步长映射到输入像素空间的缩放比 (in / out)
+    vec2 inv_input_resolution;   // 输入采样分辨率的倒数
+    vec2 inv_output_resolution;  // 输出分辨率的倒数（SKIP_RESCALE + SAMPLED_SCALING 路径用）
+    ivec2 crop_offset;           // texelFetch 路径下的输入裁剪左上角整像素偏移
+    vec2 crop_bias;              // 采样器路径下的裁剪 UV 起始偏移
+    vec2 crop_scale;             // 采样器路径下的裁剪 UV 缩放因子
+    float dither_strength;       // 抖动幅度（通常为 1.0 / ((1 << bit_depth) - 1)）
+} registers;
+
+// sRGB 电光转换（EOTF）：非线性编码值 [0, 1] → 线性光强度 [0, 1]。
+vec3 decode_srgb(vec3 c) {
+    bvec3 small = lessThanEqual(c, vec3(0.0404482362771082));
+    vec3 small_side = c / 12.92;
+    vec3 pow_side = pow((c + 0.055) / 1.055, vec3(2.4));
+    return clamp(mix(pow_side, small_side, small), vec3(0.0), vec3(1.0));
+}
+
+// sRGB 光电转换（OETF）：线性光强度 [0, 1] → 非线性编码值 [0, 1]。
+vec3 encode_srgb(vec3 c) {
+    bvec3 small = lessThanEqual(c, vec3(0.0031308));
+    vec3 small_side = c * 12.92;
+    vec3 pow_side = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(pow_side, small_side, small), vec3(0.0), vec3(1.0));
+}
+
+// 应用输入 EOTF（在线性光域进行重采样与原色域转换，避免非线性域滤波导致亮度偏移）：
+// PQ 模式输出绝对物理亮度（单位 cd/m^2，峰值 10000 nits）。
+vec4 apply_eotf(vec4 v) {
+    if (EOTF == TRANSFER_SRGB) {
+        v.rgb = decode_srgb(v.rgb);
+    } else if (EOTF == TRANSFER_PQ) {
+        const float m1 = 0.1593017578125;
+        const float m2 = 78.84375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        const float c1 = c3 - c2 + 1.0;
+        vec3 e_pow = pow(max(v.rgb, vec3(0.0)), vec3(1.0 / m2));
+        vec3 num = max(e_pow - c1, vec3(0.0));
+        vec3 den = max(c2 - c3 * e_pow, vec3(1e-7));
+        v.rgb = pow(num / den, vec3(1.0 / m1)) * 10000.0;
+    }
+    return v;
+}
+
+// 在线性光域应用 3x3 原色色域转换矩阵（如 BT.709 ↔ BT.2020），Alpha 通道透传。
+vec4 apply_primary_transform(vec4 v) {
+    if (PRIMARY_CONVERSION) {
+        vec3 rgb = ubo.primary_col[0].xyz * v.r
+                 + ubo.primary_col[1].xyz * v.g
+                 + ubo.primary_col[2].xyz * v.b;
+        v = vec4(rgb, v.a);
+    }
+    return v;
+}
+
+// 应用输出 OETF（将线性光重新编码为目标传递函数，供后续 YCbCr 矩阵与小波编码使用）。
+vec4 apply_oetf(vec4 v) {
+    if (OETF == TRANSFER_SRGB) {
+        v.rgb = encode_srgb(max(v.rgb, vec3(0.0)));
+    } else if (OETF == TRANSFER_PQ) {
+        vec3 y = clamp(v.rgb / 10000.0, vec3(0.0), vec3(1.0));
+        const float c1 = 0.8359375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        const float m1 = 0.1593017578125;
+        const float m2 = 78.84375;
+        vec3 ym = pow(y, vec3(m1));
+        vec3 num = c1 + c2 * ym;
+        vec3 den = 1.0 + c3 * ym;
+        v.rgb = pow(num / den, vec3(m2));
+    }
+    return v;
+}
+
+// 可分离 8-tap 256-phase 多相重采样：
+// 1) 将含四周 4 像素 apron 的输入块解包/采样并经 EOTF 转线性后写入共享内存；
+// 2) 先沿垂直方向做 8-tap 卷积，把输入高度压缩到 8 行（OUTPUT_HEIGHT）存入寄存器并回写 SLM；
+// 3) 再沿水平方向做 8-tap 卷积，得到最终 8x8 输出块每像素的线性 RGBA 值。
+vec4 rescale_image(ivec2 base_output, int local_index, ivec2 unswizzle_coord) {
+    // 像素中心对齐映射：输出块左上角 (base_output + 0.5) 对应输入坐标中心 base_input。
+    precise vec2 base_input = (vec2(base_output) + 0.5) * registers.scaling_to_input - 0.5;
+    ivec2 base_input_int = ivec2(floor(base_input));
+    ivec2 local_coord = base_input_int + unswizzle_coord - (APRON - 1);
+
+    // 1) 加载带 apron 的输入 tile（升采样 16x16，降采样 24x24），并在入 SLM 前完成 EOTF。
+    for (int y = 0; y < PADDED_INPUT_HEIGHT; y += OUTPUT_HEIGHT) {
+        for (int x = 0; x < PADDED_INPUT_WIDTH; x += OUTPUT_WIDTH) {
+            ivec2 coord = local_coord + ivec2(x, y);
+            vec4 rgba;
+            if (SAMPLED_SCALING) {
+                vec2 uv = (vec2(coord) + 0.5) * registers.inv_input_resolution;
+                uv = registers.crop_bias + uv * registers.crop_scale;
+                rgba = textureLod(sampler2D(uTexture, uLinearSampler), uv, 0.0);
+            } else {
+                coord += registers.crop_offset;
+                if (CLAMP_COORD) {
+                    coord = clamp(coord, ivec2(0), registers.resolution - 1);
+                }
+                rgba = texelFetch(uTexture, coord, 0);
+            }
+            rgba = apply_eotf(rgba);
+            shared_rg[y + unswizzle_coord.y][x + unswizzle_coord.x] = rgba.rg;
+            shared_ba[y + unswizzle_coord.y][x + unswizzle_coord.x] = rgba.ba;
+        }
+    }
+
+    barrier();
+
+    // 2) 垂直方向 8-tap 滤波：64 线程分为 8 列 × 8 输出行，迭代覆盖 PADDED_INPUT_WIDTH 列。
+    const int NUM_HORIZONTAL_PIXELS_PER_ITERATION = int(gl_WorkGroupSize.x) / OUTPUT_HEIGHT;
+    const int NUM_HORIZONTAL_ITERATIONS = PADDED_INPUT_WIDTH / NUM_HORIZONTAL_PIXELS_PER_ITERATION;
+    vec4 result[MAX_HORIZONTAL_ITERATIONS];
+
+    for (int iter = 0; iter < NUM_HORIZONTAL_ITERATIONS; iter++) {
+        vec4 tmp = vec4(0.0);
+        int off_x = local_index / OUTPUT_HEIGHT + NUM_HORIZONTAL_PIXELS_PER_ITERATION * iter;
+        int off_y = local_index % OUTPUT_HEIGHT;
+
+        // 定点化纵坐标（低 8 位为 0..255 相位，高位为相对 base_input_int.y 的共享内存起始行）。
+        precise int shared_coord_y =
+            int(float(PHASES) * (base_input.y + registers.scaling_to_input.y * float(off_y)) + 0.5);
+        int shared_phase = int(bitfieldExtract(uint(shared_coord_y), 0, PHASES_BITS));
+        shared_coord_y >>= PHASES_BITS;
+        shared_coord_y -= base_input_int.y;
+
+        for (int i = 0; i < TAPS_HALF; i++) {
+            vec2 w = unpackHalf2x16(weights[TAPS_HALF * PHASES + shared_phase * TAPS_HALF + i]);
+            vec2 rg0 = shared_rg[shared_coord_y + 2 * i + 0][off_x];
+            vec2 rg1 = shared_rg[shared_coord_y + 2 * i + 1][off_x];
+            vec2 ba0 = shared_ba[shared_coord_y + 2 * i + 0][off_x];
+            vec2 ba1 = shared_ba[shared_coord_y + 2 * i + 1][off_x];
+            tmp += vec4(rg0, ba0) * w.x + vec4(rg1, ba1) * w.y;
+        }
+        result[iter] = tmp;
+    }
+
+    barrier();
+
+    // 将垂直滤波后的 8 行中间结果写回共享内存，供水平滤波读取。
+    for (int iter = 0; iter < NUM_HORIZONTAL_ITERATIONS; iter++) {
+        int off_x = local_index / OUTPUT_HEIGHT + NUM_HORIZONTAL_PIXELS_PER_ITERATION * iter;
+        int off_y = local_index % OUTPUT_HEIGHT;
+        shared_rg[off_y][off_x] = result[iter].rg;
+        shared_ba[off_y][off_x] = result[iter].ba;
+    }
+
+    barrier();
+
+    // 3) 水平方向 8-tap 滤波：每线程计算最终 8x8 输出块中 `unswizzle_coord` 位置的 RGBA 样本。
+    precise int shared_coord_x =
+        int(float(PHASES) * (base_input.x + registers.scaling_to_input.x * float(unswizzle_coord.x)) + 0.5);
+    int shared_phase = int(bitfieldExtract(uint(shared_coord_x), 0, PHASES_BITS));
+    shared_coord_x >>= PHASES_BITS;
+    shared_coord_x -= base_input_int.x;
+
+    vec4 final_result = vec4(0.0);
+    for (int i = 0; i < TAPS_HALF; i++) {
+        vec2 w = unpackHalf2x16(weights[shared_phase * TAPS_HALF + i]);
+        vec2 rg0 = shared_rg[unswizzle_coord.y][shared_coord_x + 2 * i + 0];
+        vec2 rg1 = shared_rg[unswizzle_coord.y][shared_coord_x + 2 * i + 1];
+        vec2 ba0 = shared_ba[unswizzle_coord.y][shared_coord_x + 2 * i + 0];
+        vec2 ba1 = shared_ba[unswizzle_coord.y][shared_coord_x + 2 * i + 1];
+        final_result += vec4(rg0, ba0) * w.x + vec4(rg1, ba1) * w.y;
+    }
+    return final_result;
+}
+
+// 零均值 4x4 有序 Bayer 抖动矩阵（范围约 [-0.4375, +0.5]），用于 8/10-bit 量化前去色带。
+#define D(x) ((x) - 0.5)
+const float BAYER_DITHER[16] = float[](
+    D(0.0625), D(0.5625), D(0.1875), D(0.6875),
+    D(0.8125), D(0.3125), D(0.9375), D(0.4375),
+    D(0.25),   D(0.75),   D(0.125),  D(0.625),
+    D(1.00),   D(0.5),    D(0.875),  D(0.375)
+);
+
+void main() {
+    ivec2 base_output = ivec2(gl_WorkGroupID.xy) * ivec2(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+    int local_index = int(gl_LocalInvocationIndex);
+    ivec2 unswizzle_coord = unswizzle8x8(uint(local_index));
+    vec4 final_result;
+
+    // 1) 采样与缩放阶段：直通/硬件双线性 或 8-tap 可分离多相重采样，输出线性光 RGBA。
+    if (SKIP_RESCALE) {
+        ivec2 coord = base_output + unswizzle_coord;
+        if (SAMPLED_SCALING) {
+            vec2 uv = (vec2(coord) + 0.5) * registers.inv_output_resolution;
+            uv = registers.crop_bias + uv * registers.crop_scale;
+            final_result = textureLod(sampler2D(uTexture, uLinearSampler), uv, 0.0);
+        } else {
+            ivec2 fetch_coord = coord + registers.crop_offset;
+            if (CLAMP_COORD) {
+                fetch_coord = clamp(fetch_coord, ivec2(0), registers.resolution - 1);
+            }
+            final_result = texelFetch(uTexture, fetch_coord, 0);
+        }
+        final_result = apply_eotf(final_result);
+    } else {
+        final_result = rescale_image(base_output, local_index, unswizzle_coord);
+    }
+
+    // 2) 线性光原色域变换 + 目标传递函数 OETF 编码。
+    final_result = apply_primary_transform(final_result);
+    final_result = apply_oetf(final_result);
+
+    ivec2 output_coord = base_output + unswizzle_coord;
+
+    // 3) 色彩空间矩阵转换与平面写出：
+    //    - OUTPUT_PLANES == 1：直接写出 RGBA；
+    //    - OUTPUT_PLANES == 2/3：乘 UBO 矩阵转为 (Cr, Y, Cb)，写全分辨率 Y 平面；
+    //      若启用 CHROMA_SUBSAMPLE（4:2:0），在 2x2 quad 内对 (Cr, Cb) 做盒式平均并仅由 quad 左上角线程写出，
+    //      否则按 4:4:4 全分辨率写出 Cb/Cr（3 平面分写两图，2 平面交织写为 CbCr）。
+    if (OUTPUT_PLANES == 1) {
+        vec4 res = final_result;
+        if (DITHER) {
+            res += BAYER_DITHER[(output_coord.y & 3) * 4 + (output_coord.x & 3)] * registers.dither_strength;
+        }
+        imageStore(uOutput, output_coord, res);
+    } else {
+        vec4 rgb1 = vec4(clamp(final_result.rgb, vec3(0.0), vec3(1.0)), 1.0);
+        // res.r = Cr, res.g = Y, res.b = Cb
+        vec3 res = vec3(
+            dot(ubo.gamma_row[0], rgb1),
+            dot(ubo.gamma_row[1], rgb1),
+            dot(ubo.gamma_row[2], rgb1)
+        );
+
+        if (DITHER) {
+            res.g += BAYER_DITHER[(output_coord.y & 3) * 4 + (output_coord.x & 3)] * registers.dither_strength;
+        }
+        imageStore(uOutput, output_coord, res.gggg);
+
+        ivec2 chroma_coord = output_coord;
+        bool write_chroma = true;
+
+        if (CHROMA_SUBSAMPLE) {
+            chroma_coord >>= 1;
+            write_chroma = (gl_SubgroupInvocationID & 3u) == 0u;
+            res.rb += subgroupQuadSwapHorizontal(res.rb);
+            res.rb += subgroupQuadSwapVertical(res.rb);
+            res.rb *= 0.25;
+        }
+
+        if (write_chroma) {
+            if (DITHER) {
+                res.br += BAYER_DITHER[(chroma_coord.y & 3) * 4 + (chroma_coord.x & 3)] * registers.dither_strength;
+            }
+            if (OUTPUT_PLANES == 3) {
+                imageStore(uChromaPlane2, chroma_coord, res.bbbb);
+                imageStore(uChromaPlane3, chroma_coord, res.rrrr);
+            } else {
+                imageStore(uChromaPlane2, chroma_coord, res.brbr);
+            }
+        }
+    }
+}

@@ -1,0 +1,304 @@
+#version 450
+// PyroWave CDF 9/7 前向二维离散小波变换（2D Tiled Image + 64 线程寄存器提升版）。
+//
+// 流水线位置与核心职责：
+// - 位于编码端前端（scaler 之后、quant 之前），每级将当前平面/LL 子带分解为 LL/HL/LH/HH 四个半分辨率子带；
+// - 多级小波金字塔通过重复调度本 shader 完成（首级启用 DCShift 将 [0, 1] 归一化像素平移至 [-0.5, 0.5]）。
+//
+// 工作组与调度映射：
+// - `local_size_x = 64`（2 个 SIMD32 warp），2D 调度 `dispatch(ceil(W/32), ceil(H/32), 1)`；
+// - 每个 workgroup 覆盖 32x32 输入样本（含四周 4 样本 apron，共 40x40），输出 16x16 × 4 子带。
+//
+// Binding 与常量布局：
+// - `set=0, binding=0`（uTexture）：输入采样器纹理（2D），配置硬件 `MIRRORED_REPEAT` 寻址；
+// - `set=0, binding=1`（uOutput）：输出 2D 纹理数组（4 层：0=LL, 1=HL, 2=LH, 3=HH）；
+// - `constant_id=0`（DCShift）：首级分解设为 true，在读取后融合 `-0.5` 直流偏移；
+// - Push Constants（Registers）：`resolution` 输入有效宽高、`inv_resolution` 其倒数、`aligned_resolution` 向上对齐后的逻辑尺寸。
+//
+// 设计要点（对齐原版 PyroWave PRECISION=0/1/2 三档精度架构）：
+// - PRECISION=2（Fp32）：全 FP32 算术与共享内存，严格保持与 CPU f32 逐位一致；
+// - PRECISION=1（Mixed）：FP32 算术 + FP16 共享内存（packHalf2x16/unpackHalf2x16，无需 shaderFloat16）；
+// - PRECISION=0（Fp16）：全 FP16 算术与共享内存（需 shaderFloat16）；
+// - 通过 `textureGather` + `MIRRORED_REPEAT` 采样器由硬件直接完成 2x2 抓取和
+//   整样本对称边界延拓（零 `sym()` 循环、零分支发散）；
+// - 共享内存按 `SHARED_VEC2 shared_block[20][41]` 把相邻两行打成 vec2，奇数行跨距避免 bank conflict；
+// - 水平/垂直各 4 步 CDF 9/7 lifting 全部在每线程私有寄存器 `VEC2 values[16]` 中完全展开执行，
+//   4 步 lifting 期间 0 次 SLM 访存、0 次 barrier、0 次非 2 的幂除模；
+// - specialization constant `DCShift` 在首级输入零分支融合 `clamp(0,1) - 0.5`。
+
+// 编译期精度档位：0=全 FP16，1=FP32 运算 + FP16 打包共享内存，2=全 FP32（默认）。
+#ifndef PRECISION
+#define PRECISION 2
+#endif
+
+#if PRECISION == 0
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define FLOAT float16_t
+#define VEC2 f16vec2
+#define VEC4 f16vec4
+#define SHARED_VEC2 f16vec2
+#elif PRECISION == 1
+#define FLOAT float
+#define VEC2 vec2
+#define VEC4 vec4
+// Mixed 模式下共享内存以 uint 存放 packHalf2x16 压缩后的两路半精度浮点，减半 SLM 带宽与容量占用。
+#define SHARED_VEC2 uint
+#else
+#define FLOAT float
+#define VEC2 vec2
+#define VEC4 vec4
+#define SHARED_VEC2 vec2
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTexture;
+// 省略格式限定符（shaderStorageImageWriteWithoutFormat），兼容 R16_SFLOAT 与 R32_SFLOAT 金字塔。
+layout(set = 0, binding = 1) writeonly uniform image2DArray uOutput;
+
+layout(constant_id = 0) const bool DCShift = false;
+
+layout(push_constant) uniform Registers {
+    ivec2 resolution;         // 当前级输入图像实际有效像素尺寸
+    vec2 inv_resolution;      // 1.0 / vec2(resolution)，用于生成归一化采样 UV
+    ivec2 aligned_resolution; // 小波对齐后的逻辑尺寸（用于右下边界先夹紧再镜像延拓）
+};
+
+// 空间分块与边界光环（halo/apron）常量：CDF 9/7 4 步提升在每侧需要 4 个邻居样本。
+const int APRON = 4;
+const int APRON_HALF = 2;
+const int BLOCK_SIZE = 32;
+const int BLOCK_SIZE_HALF = 16;
+
+// 与 CPU `dwt.rs` 逐位一致的 CDF 9/7 提升与高低通归一化缩放常量（PRECISION=0 下转为 float16_t）。
+const FLOAT ALPHA = FLOAT(-1.5861343);
+const FLOAT BETA  = FLOAT(-0.052980117);
+const FLOAT GAMMA = FLOAT( 0.8829111);
+const FLOAT DELTA = FLOAT( 0.44350687);
+const FLOAT K     = FLOAT( 1.2301741);
+const FLOAT INV_K = FLOAT( 0.8128931);
+
+// 共享内存 tile 布局：[20][41]：
+// - 纵轴把 40 行（32 + 2*4）两两合并为 20 组 VEC2（x=偶行, y=奇行），方便 2x2 抓取与寄存器向量化；
+// - 横轴 40 列额外 +1 填充为奇数跨距 41，使垂直访问与转置写回时各线程错开 32-bank，避免 SLM bank conflict。
+shared SHARED_VEC2 shared_block[(BLOCK_SIZE + 2 * APRON) / 2][(BLOCK_SIZE + 2 * APRON) + 1];
+
+// 从共享内存读取一对相邻行样本（Mixed 模式下透明解包 FP16）。
+VEC2 load_shared(uint y, uint x) {
+#if PRECISION == 1
+    return unpackHalf2x16(shared_block[y][x]);
+#else
+    return shared_block[y][x];
+#endif
+}
+
+// 将一对相邻行样本写入共享内存（Mixed 模式下透明打包为 FP16）。
+void store_shared(uint y, uint x, VEC2 v) {
+#if PRECISION == 1
+    shared_block[y][x] = packHalf2x16(v);
+#else
+    shared_block[y][x] = v;
+#endif
+}
+
+// 将 0..63 的线性线程号解交织为 8x8 局部坐标（Z-order 友好排布），提升 2D 纹理缓存命中率。
+ivec2 unswizzle8x8(uint index) {
+    uint y = bitfieldExtract(index, 0, 1);
+    uint x = bitfieldExtract(index, 1, 2);
+    y |= bitfieldExtract(index, 3, 2) << 1;
+    x |= bitfieldExtract(index, 5, 1) << 2;
+    return ivec2(x, y);
+}
+
+// 将逻辑整样本对称延拓（WSSE）+ 右下非对齐边缘 clamp 映射到硬件 MIRRORED_REPEAT 采样坐标：
+// - 负坐标额外减 1，再整体 +1 以对齐 textureGather 的 2x2 左上角锚点，实现整样本对称反射（不重复端点）；
+// - 当 coord 落在 [resolution, end_mirrored_clamp) 时夹紧到边界像素，超出逻辑对齐尺寸后折返镜像。
+vec2 generate_mirror_uv(ivec2 coord) {
+    coord -= ivec2(lessThan(coord, ivec2(0)));
+    coord += 1;
+    ivec2 end_mirrored_clamp = (2 * aligned_resolution) - resolution;
+    ivec2 past_wrapped_coord = coord + 2 * (resolution - aligned_resolution) + 1;
+    coord = mix(min(coord, resolution), past_wrapped_coord,
+                greaterThanEqual(coord, end_mirrored_clamp));
+    return vec2(coord) * inv_resolution;
+}
+
+// 以 coord 为左上角一次 gather 2x2 样本并重排为 (TL, TR, BL, BR)，按需融合 DCShift。
+VEC4 gather_dc(ivec2 coord) {
+    VEC4 t = VEC4(textureGather(uTexture, generate_mirror_uv(coord)).wzxy);
+    if (DCShift) {
+        // R8_UNORM 硬件采样已归一化到 [0, 1]，直接减去 0.5 做 DC 平移。
+        t -= VEC4(0.5);
+    }
+    return t;
+}
+
+// 64 线程协作将 40x40 输入块（32x32 主体 + 右/下/右下各 8 宽 apron）装入 shared_block[20][41]。
+// 每次 gather 返回 2x2，按列拆分 (TL, BL)=xz 与 (TR, BR)=yw 写入相邻两列，实现纵轴 2 行打包。
+void load_image_with_apron(uint local_index) {
+    ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE, BLOCK_SIZE) - APRON;
+    ivec2 local_coord0 = 2 * unswizzle8x8(local_index);
+    ivec2 coord0 = base_coord + local_coord0;
+
+    // 32x32 主体区域（含左上 4 像素 apron）：每线程发 4 次 2x2 gather，覆盖 4 个 16x16 象限。
+    VEC4 texels0 = gather_dc(coord0);
+    VEC4 texels1 = gather_dc(coord0 + ivec2(16, 0));
+    VEC4 texels2 = gather_dc(coord0 + ivec2(0, 16));
+    VEC4 texels3 = gather_dc(coord0 + ivec2(16, 16));
+
+    int y_half = local_coord0.y >> 1;
+    store_shared(y_half + 0, local_coord0.x + 0,  texels0.xz);
+    store_shared(y_half + 0, local_coord0.x + 1,  texels0.yw);
+    store_shared(y_half + 0, local_coord0.x + 16, texels1.xz);
+    store_shared(y_half + 0, local_coord0.x + 17, texels1.yw);
+    store_shared(y_half + 8, local_coord0.x + 0,  texels2.xz);
+    store_shared(y_half + 8, local_coord0.x + 1,  texels2.yw);
+    store_shared(y_half + 8, local_coord0.x + 16, texels3.xz);
+    store_shared(y_half + 8, local_coord0.x + 17, texels3.yw);
+
+    // 右侧 apron (8x32)
+    {
+        ivec2 lc = ivec2(BLOCK_SIZE + 2 * (local_index % 4u), 2 * (local_index / 4u));
+        VEC4 texels = gather_dc(base_coord + lc);
+        store_shared(lc.y >> 1, lc.x + 0, texels.xz);
+        store_shared(lc.y >> 1, lc.x + 1, texels.yw);
+    }
+
+    // 底部 apron (32x8)
+    {
+        ivec2 lc = ivec2(2 * (local_index % 16u), BLOCK_SIZE + 2 * (local_index / 16u));
+        VEC4 texels = gather_dc(base_coord + lc);
+        store_shared(lc.y >> 1, lc.x + 0, texels.xz);
+        store_shared(lc.y >> 1, lc.x + 1, texels.yw);
+    }
+
+    // 右下角 apron (8x8)
+    if (local_index < 16u) {
+        ivec2 lc = ivec2(BLOCK_SIZE + 2 * (local_index % 4u), BLOCK_SIZE + 2 * (local_index / 4u));
+        VEC4 texels = gather_dc(base_coord + lc);
+        store_shared(lc.y >> 1, lc.x + 0, texels.xz);
+        store_shared(lc.y >> 1, lc.x + 1, texels.yw);
+    }
+}
+
+// 1D 正向 CDF 9/7 提升内核（每线程处理 8 样本 × 2 行，前后各含 4 样本 apron，共 16 个 VEC2）。
+// 64 线程分为 4 段 × 16 组双行，覆盖 32x32 主体；完成后乘缩放系数并原地转置写回 shared_block，
+// 使后续垂直变换可直接按同一行方向复用本函数。
+void forward_transform8x2(uint local_index) {
+    const int SIZE = 8;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
+
+    for (int i = 0; i < PADDED_SIZE; i++) {
+        values[i] = load_shared(local_coord.y, local_coord.x + i);
+    }
+
+    // 4 步 CDF 9/7 正向提升全部在寄存器内完成：
+    // Predict 1 (ALPHA) → Update 1 (BETA) → Predict 2 (GAMMA) → Update 2 (DELTA)，
+    // 每步向内收缩 1 像素，最终中间 8 个有效样本的奇偶位分别对应高通/低通分量。
+    for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+        values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+    for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+        values[i] += BETA * (values[i - 1] + values[i + 1]);
+    for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+        values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+    for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+        values[i] += DELTA * (values[i - 1] + values[i + 1]);
+
+    // 等待全组读完 shared_block 后再原地转置写回，避免 WAR 冒险。
+    barrier();
+
+    // 剥离两侧 apron，低通乘 INV_K、高通乘 K，并将 (偶样本, 奇样本) 按列打包转置写入 shared_block。
+    for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++) {
+        VEC2 a = values[2 * i + 0] * INV_K;
+        VEC2 b = values[2 * i + 1] * K;
+
+        VEC2 t0 = VEC2(a.x, b.x);
+        VEC2 t1 = VEC2(a.y, b.y);
+
+        int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+        store_shared(y_coord, 2 * local_coord.y + 0, t0);
+        store_shared(y_coord, 2 * local_coord.y + 1, t1);
+    }
+}
+
+// 补齐底部 8 行 apron 的水平正向 CDF 9/7 提升内核（每活跃线程处理 4 样本 × 2 行，共 32 线程参与）。
+// 水平变换后转置写到 shared_block 右侧列 [32..39]，供紧随其后的垂直变换作为上下 halo 使用。
+void forward_transform4x2(uint local_index, bool active_lane, int y_offset) {
+    const int SIZE = 4;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(4 * (local_index % 8u), local_index / 8u + y_offset);
+
+    if (active_lane) {
+        for (int i = 0; i < PADDED_SIZE; i++) {
+            values[i] = load_shared(local_coord.y, local_coord.x + i);
+        }
+
+        // 与 forward_transform8x2 相同的 4 步正向提升。
+        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+            values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+            values[i] += BETA * (values[i - 1] + values[i + 1]);
+        for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+            values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+        for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+            values[i] += DELTA * (values[i - 1] + values[i + 1]);
+    }
+
+    // 屏障位于分支外，保证全部 64 线程一致同步。
+    barrier();
+
+    if (active_lane) {
+        for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++) {
+            VEC2 a = values[2 * i + 0] * INV_K;
+            VEC2 b = values[2 * i + 1] * K;
+
+            VEC2 t0 = VEC2(a.x, b.x);
+            VEC2 t1 = VEC2(a.y, b.y);
+
+            int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+            store_shared(y_coord, 2 * local_coord.y + 0, t0);
+            store_shared(y_coord, 2 * local_coord.y + 1, t1);
+        }
+    }
+}
+
+void main() {
+    uint local_index = gl_LocalInvocationIndex;
+
+    // 1) 加载 40x40 含边界延拓样本至共享内存。
+    load_image_with_apron(local_index);
+    barrier();
+
+    // 2) 水平变换（主体 32 行 + 底部 8 行 apron），并原地转置为“列优先”。
+    forward_transform8x2(local_index);
+    forward_transform4x2(local_index, local_index < 32u, BLOCK_SIZE_HALF);
+    barrier();
+
+    // 3) 垂直变换（复用同一个寄存器内核），并转置回正常行列序。
+    //    此时 shared_block[y][2*x] 存 (LL, LH)，shared_block[y][2*x+1] 存 (HL, HH)。
+    forward_transform8x2(local_index);
+    barrier();
+
+    // 4) 写出 16x16 × 4 子带：layer 0=LL, 1=HL, 2=LH, 3=HH。
+    ivec2 local_coord = unswizzle8x8(local_index);
+    for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8) {
+        for (int x = local_coord.x * 2; x < BLOCK_SIZE; x += 16) {
+            VEC2 v0 = load_shared(y, x + 0);
+            VEC2 v1 = load_shared(y, x + 1);
+
+            ivec2 base_image_coord =
+                ivec2(gl_WorkGroupID.xy) * BLOCK_SIZE_HALF + ivec2(x >> 1, y);
+            imageStore(uOutput, ivec3(base_image_coord, 0), vec4(v0.xxxx));
+            imageStore(uOutput, ivec3(base_image_coord, 2), vec4(v0.yyyy));
+            imageStore(uOutput, ivec3(base_image_coord, 1), vec4(v1.xxxx));
+            imageStore(uOutput, ivec3(base_image_coord, 3), vec4(v1.yyyy));
+        }
+    }
+}

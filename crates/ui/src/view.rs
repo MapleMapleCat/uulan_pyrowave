@@ -4,10 +4,9 @@
 
 use crate::state::*;
 use crate::theme;
-use std::sync::Arc;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::base::Disableable as _;
+use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -16,7 +15,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
+use std::sync::Arc;
+use uulan_core::config::{parse_custom_mbps, Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
 use uulan_core::discovery::Found;
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -57,7 +57,9 @@ pub fn open_main_window(state: &Entity<AppState>, cx: &mut App) {
         ..base
     };
     let state = state.clone();
-    let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| MainView::new(state, window, cx)));
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| MainView::new(state, window, cx))
+    });
     if let Err(e) = opened {
         eprintln!("main window: {e:#}");
     }
@@ -68,6 +70,7 @@ pub struct MainView {
     addr: Entity<InputState>,
     password: Entity<InputState>,
     custom_mbps: Entity<InputState>,
+    custom_mbps_error: Option<&'static str>,
     resolution: Entity<SelectState<Choices>>,
     codec: Entity<SelectState<Choices>>,
     display: Entity<SelectState<Choices>>,
@@ -95,19 +98,38 @@ pub struct MainView {
 }
 
 fn res_choices() -> Choices {
-    Resolution::ALL.iter().map(|r| SharedString::from(r.label())).collect()
+    Resolution::ALL
+        .iter()
+        .map(|r| SharedString::from(r.label()))
+        .collect()
+}
+
+fn codec_choices() -> Vec<CodecPref> {
+    CodecPref::ALL
+        .iter()
+        .copied()
+        .filter(|c| c.supported_here())
+        .collect()
 }
 
 fn codec_label(c: CodecPref, hevc: Option<bool>) -> String {
     match (c, hevc) {
         (CodecPref::Hevc, Some(false)) => "HEVC (H.265)（这台电脑不能解码）".into(),
         (CodecPref::Auto, _) => "自动（4K 用 HEVC，其余 H.264）".into(),
+        (CodecPref::PyroWave, _) => "PyroWave（CPU，实验；需要 Windows 被控端）".into(),
+        (CodecPref::PyroWaveGpu, _) => "PyroWave（GPU，Vulkan 实验；需要 Windows 被控端）".into(),
         _ => c.label().into(),
     }
 }
 
 fn display_label(d: &DisplayInfo) -> String {
-    format!("{}  {}×{}{}", d.name, d.width, d.height, if d.main { "（主显示器）" } else { "" })
+    format!(
+        "{}  {}×{}{}",
+        d.name,
+        d.width,
+        d.height,
+        if d.main { "（主显示器）" } else { "" }
+    )
 }
 
 fn os_name(os: Option<u8>) -> &'static str {
@@ -124,17 +146,33 @@ impl MainView {
         let settings = s.cfg.settings.clone();
         let hevc = s.hevc;
         let seen_display_id = s.display_id;
-        let res_ix = Resolution::ALL.iter().position(|r| *r == settings.resolution).unwrap_or(0);
-        let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
+        let res_ix = Resolution::ALL
+            .iter()
+            .position(|r| *r == settings.resolution)
+            .unwrap_or(0);
+        let codec_ix = codec_choices()
+            .iter()
+            .position(|c| *c == settings.codec)
+            .unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
 
-        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
+        let addr =
+            cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("被控端显示的密码")
+                .masked(true)
+        });
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
-        let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
-        let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
-        let codec = cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
+        let resolution =
+            cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
+        let codec_items: Choices = codec_choices()
+            .iter()
+            .map(|c| codec_label(*c, hevc).into())
+            .collect();
+        let codec =
+            cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
         let display = cx.new(|cx| SelectState::new(Choices::new(), None, window, cx));
 
         {
@@ -148,7 +186,9 @@ impl MainView {
             });
         }
         let mut subs = Vec::new();
-        subs.push(cx.observe_in(&state, window, |this, _, window, cx| this.on_state(window, cx)));
+        subs.push(cx.observe_in(&state, window, |this, _, window, cx| {
+            this.on_state(window, cx)
+        }));
         // The system switched light / dark.
         subs.push(cx.observe_window_appearance(window, |this, _, cx| {
             let a = this.state.read(cx).cfg.ui.appearance;
@@ -156,76 +196,108 @@ impl MainView {
                 theme::apply(a, cx);
             }
         }));
-        subs.push(cx.subscribe_in(&addr, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Change => this.target_changed(window, cx),
-            InputEvent::PressEnter { .. } => this.connect(cx),
-            _ => {}
-        }));
-        subs.push(cx.subscribe_in(&password, window, |this, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.connect(cx);
-            }
-        }));
-        subs.push(cx.subscribe_in(&host_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
-            InputEvent::PressEnter { .. } => this.save_host_password(cx),
-            InputEvent::Change if this.host_pw_error.is_some() => {
-                this.host_pw_error = None;
-                cx.notify();
-            }
-            _ => {}
-        }));
-        subs.push(cx.subscribe_in(&custom_mbps, window, |this, input, ev: &InputEvent, _, cx| {
-            if let InputEvent::Change = ev {
-                if let Ok(v) = input.read(cx).value().trim().parse::<u32>() {
+        subs.push(cx.subscribe_in(
+            &addr,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => this.target_changed(window, cx),
+                InputEvent::PressEnter { .. } => this.connect(cx),
+                _ => {}
+            },
+        ));
+        subs.push(
+            cx.subscribe_in(&password, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.connect(cx);
+                }
+            }),
+        );
+        subs.push(cx.subscribe_in(
+            &host_pw,
+            window,
+            |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::PressEnter { .. } => this.save_host_password(cx),
+                InputEvent::Change if this.host_pw_error.is_some() => {
+                    this.host_pw_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &custom_mbps,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    this.apply_custom_mbps(cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &resolution,
+            window,
+            |this, select, ev: &SelectEvent<Choices>, _, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else {
+                    return;
+                };
+                let ix = select.read(cx).selected_index(cx).map(|i| i.row);
+                if let Some(&r) = ix.and_then(|i| Resolution::ALL.get(i)) {
+                    this.seen_resolution = r;
                     this.state.update(cx, |s, cx| {
-                        s.cfg.settings.custom_mbps = v.clamp(2, 400);
+                        s.cfg.settings.resolution = r;
                         s.save();
                         cx.notify();
                     });
                 }
-            }
-        }));
-        subs.push(cx.subscribe_in(&resolution, window, |this, select, ev: &SelectEvent<Choices>, _, cx| {
-            let SelectEvent::Confirm(Some(_)) = ev else { return };
-            let ix = select.read(cx).selected_index(cx).map(|i| i.row);
-            if let Some(&r) = ix.and_then(|i| Resolution::ALL.get(i)) {
-                this.seen_resolution = r;
-                this.state.update(cx, |s, cx| {
-                    s.cfg.settings.resolution = r;
-                    s.save();
-                    cx.notify();
-                });
-            }
-        }));
-        subs.push(cx.subscribe_in(&codec, window, |this, select, ev: &SelectEvent<Choices>, _, cx| {
-            let SelectEvent::Confirm(Some(_)) = ev else { return };
-            let ix = select.read(cx).selected_index(cx).map(|i| i.row);
-            if let Some(&c) = ix.and_then(|i| CodecPref::ALL.get(i)) {
-                this.seen_codec = c;
-                this.state.update(cx, |s, cx| {
-                    s.cfg.settings.codec = c;
-                    s.save();
-                    cx.notify();
-                });
-            }
-        }));
-        subs.push(cx.subscribe_in(&display, window, |this, select, ev: &SelectEvent<Choices>, _, cx| {
-            let SelectEvent::Confirm(Some(_)) = ev else { return };
-            let ix = select.read(cx).selected_index(cx).map(|i| i.row);
-            if let Some(id) = ix.and_then(|i| this.display_ids.get(i).copied()) {
-                this.seen_display_id = id;
-                this.state.update(cx, |s, cx| {
-                    s.display_id = id;
-                    cx.notify();
-                });
-            }
-        }));
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &codec,
+            window,
+            |this, select, ev: &SelectEvent<Choices>, _, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else {
+                    return;
+                };
+                let ix = select.read(cx).selected_index(cx).map(|i| i.row);
+                if let Some(c) = ix.and_then(|i| codec_choices().get(i).copied()) {
+                    this.seen_codec = c;
+                    this.state.update(cx, |s, cx| {
+                        s.cfg.settings.codec = c;
+                        s.save();
+                        cx.notify();
+                    });
+                    if this.state.read(cx).cfg.settings.quality == Quality::Custom {
+                        this.apply_custom_mbps(cx);
+                    } else {
+                        this.custom_mbps_error = None;
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &display,
+            window,
+            |this, select, ev: &SelectEvent<Choices>, _, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else {
+                    return;
+                };
+                let ix = select.read(cx).selected_index(cx).map(|i| i.row);
+                if let Some(id) = ix.and_then(|i| this.display_ids.get(i).copied()) {
+                    this.seen_display_id = id;
+                    this.state.update(cx, |s, cx| {
+                        s.display_id = id;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
 
         let mut v = MainView {
             state,
             addr,
             password,
             custom_mbps,
+            custom_mbps_error: None,
             resolution,
             codec,
             display,
@@ -289,8 +361,12 @@ impl MainView {
         let text = target_string(addr, port);
         let saved = self.state.read(cx).cfg.host(addr, port).cloned();
         self.addr.update(cx, |i, cx| i.set_value(text, window, cx));
-        let pw = saved.as_ref().map(|h| h.password.clone()).unwrap_or_default();
-        self.password.update(cx, |i, cx| i.set_value(pw, window, cx));
+        let pw = saved
+            .as_ref()
+            .map(|h| h.password.clone())
+            .unwrap_or_default();
+        self.password
+            .update(cx, |i, cx| i.set_value(pw, window, cx));
         self.state.update(cx, |s, cx| {
             s.display_id = saved.as_ref().map_or(0, |h| h.display_id);
             s.remember = saved.as_ref().map_or(true, |h| !h.password.is_empty());
@@ -304,8 +380,11 @@ impl MainView {
     fn target_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.target(cx);
         let s = self.state.read(cx);
-        let displays: Vec<DisplayInfo> =
-            target.as_ref().and_then(|(a, p)| s.found_for(a, *p)).map(|f| f.displays.clone()).unwrap_or_default();
+        let displays: Vec<DisplayInfo> = target
+            .as_ref()
+            .and_then(|(a, p)| s.found_for(a, *p))
+            .map(|f| f.displays.clone())
+            .unwrap_or_default();
         let ids: Vec<u32> = displays.iter().map(|d| d.id).collect();
         let mut current = s.display_id;
         if !displays.is_empty() && !ids.contains(&current) {
@@ -322,7 +401,11 @@ impl MainView {
             self.display_ids = ids;
             self.seen_display_id = current;
         } else if current != self.seen_display_id {
-            let ix = self.display_ids.iter().position(|i| *i == current).map(IndexPath::new);
+            let ix = self
+                .display_ids
+                .iter()
+                .position(|i| *i == current)
+                .map(IndexPath::new);
             self.display.update(cx, |sel, cx| {
                 sel.set_selected_index(ix, window, cx);
             });
@@ -337,9 +420,15 @@ impl MainView {
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
         // One host on the LAN (possibly over several networks) and nothing typed yet: pick it.
-        let auto = if s.running.is_none() && self.addr.read(cx).value().trim().is_empty() && !s.found.is_empty() {
+        let auto = if s.running.is_none()
+            && self.addr.read(cx).value().trim().is_empty()
+            && !s.found.is_empty()
+        {
             let f0 = &s.found[0];
-            s.found.iter().all(|f| f.name == f0.name && f.port == f0.port).then(|| (f0.addr.to_string(), f0.port))
+            s.found
+                .iter()
+                .all(|f| f.name == f0.name && f.port == f0.port)
+                .then(|| (f0.addr.to_string(), f0.port))
         } else {
             None
         };
@@ -357,21 +446,35 @@ impl MainView {
         if hevc != self.seen_hevc {
             self.seen_hevc = hevc;
             self.seen_codec = codec_pref;
-            let items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
-            let ix = CodecPref::ALL.iter().position(|c| *c == codec_pref).map(IndexPath::new);
+            let items: Choices = codec_choices()
+                .iter()
+                .map(|c| codec_label(*c, hevc).into())
+                .collect();
+            let ix = codec_choices()
+                .iter()
+                .position(|c| *c == codec_pref)
+                .map(IndexPath::new);
             self.codec.update(cx, |sel, cx| {
                 sel.set_items(items, window, cx);
                 sel.set_selected_index(ix, window, cx);
             });
         } else if codec_pref != self.seen_codec {
             self.seen_codec = codec_pref;
-            let ix = CodecPref::ALL.iter().position(|c| *c == codec_pref).map(IndexPath::new);
-            self.codec.update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
+            let ix = codec_choices()
+                .iter()
+                .position(|c| *c == codec_pref)
+                .map(IndexPath::new);
+            self.codec
+                .update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
         }
         if res != self.seen_resolution {
             self.seen_resolution = res;
-            let ix = Resolution::ALL.iter().position(|r| *r == res).map(IndexPath::new);
-            self.resolution.update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
+            let ix = Resolution::ALL
+                .iter()
+                .position(|r| *r == res)
+                .map(IndexPath::new);
+            self.resolution
+                .update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
         }
         if epoch != self.seen_epoch {
             self.seen_epoch = epoch;
@@ -391,7 +494,33 @@ impl MainView {
         cx.notify();
     }
 
+    fn apply_custom_mbps(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self.custom_mbps.read(cx).value().to_string();
+        let pyrowave = self.state.read(cx).cfg.settings.codec.is_pyrowave();
+        match parse_custom_mbps(&raw, pyrowave) {
+            Ok(v) => {
+                self.custom_mbps_error = None;
+                self.state.update(cx, |s, cx| {
+                    s.cfg.settings.custom_mbps = v;
+                    s.save();
+                    cx.notify();
+                });
+                true
+            }
+            Err(err) => {
+                self.custom_mbps_error = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn connect(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).cfg.settings.quality == Quality::Custom
+            && !self.apply_custom_mbps(cx)
+        {
+            return;
+        }
         let target = self.addr.read(cx).value().to_string();
         let pw = self.password.read(cx).value().to_string();
         self.state.update(cx, |s, cx| {
@@ -432,7 +561,11 @@ impl MainView {
                         .text_sm()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("uulan"))
                         .child(div().text_color(theme.muted_foreground).child("/"))
-                        .child(div().text_color(theme.muted_foreground).child(page_name(s.page))),
+                        .child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(page_name(s.page)),
+                        ),
                 )
                 .child(
                     Button::new("appearance")
@@ -459,15 +592,27 @@ impl MainView {
                 .gap_2()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                .text_color(if selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
                 .when(selected, |d| d.bg(theme.sidebar_accent))
-                .when(!selected, |d| d.hover(|d| d.bg(theme.accent).text_color(theme.foreground)))
+                .when(!selected, |d| {
+                    d.hover(|d| d.bg(theme.accent).text_color(theme.foreground))
+                })
                 .child(Icon::new(icon).small())
                 .child(page_name(p))
                 .when(p == Page::Host && host_warning, |d| {
-                    d.child(div().flex_1()).child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
+                    d.child(div().flex_1()).child(
+                        Icon::new(IconName::TriangleAlert)
+                            .small()
+                            .text_color(theme.warning),
+                    )
                 })
-                .when(p == Page::About && update, |d| d.child(div().flex_1()).child(dot(theme.primary)))
+                .when(p == Page::About && update, |d| {
+                    d.child(div().flex_1()).child(dot(theme.primary))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         s.page = p;
@@ -496,11 +641,17 @@ impl MainView {
         let host = if !s.host_supported() {
             None
         } else if let Some(p) = &s.host_peer {
-            Some((theme.success, format!("被控中 · {}", p.split(" · ").next().unwrap_or(p))))
+            Some((
+                theme.success,
+                format!("被控中 · {}", p.split(" · ").next().unwrap_or(p)),
+            ))
         } else if s.host_on {
             Some((theme.success, "允许被控 · 等待连接".to_string()))
         } else {
-            Some((theme.muted_foreground.opacity(0.6), "未开启被控".to_string()))
+            Some((
+                theme.muted_foreground.opacity(0.6),
+                "未开启被控".to_string(),
+            ))
         };
         // Clickable: it leads to 本机, where the warning says what to do.
         let warning = s.host_warning().map(|w| {
@@ -520,9 +671,15 @@ impl MainView {
         });
         let session = s.running.as_ref().map(|r| {
             if r.connected() {
-                (theme.success, format!("正在控制 {}", target_string(&r.addr, r.port)))
+                (
+                    theme.success,
+                    format!("正在控制 {}", target_string(&r.addr, r.port)),
+                )
             } else {
-                (theme.ring, format!("正在连接 {}…", target_string(&r.addr, r.port)))
+                (
+                    theme.ring,
+                    format!("正在连接 {}…", target_string(&r.addr, r.port)),
+                )
             }
         });
         h_flex()
@@ -553,7 +710,11 @@ impl MainView {
             .cfg
             .hosts
             .iter()
-            .filter(|h| !s.found.iter().any(|f| f.addr.to_string() == h.addr && f.port == h.port))
+            .filter(|h| {
+                !s.found
+                    .iter()
+                    .any(|f| f.addr.to_string() == h.addr && f.port == h.port)
+            })
             .cloned()
             .collect();
 
@@ -570,14 +731,22 @@ impl MainView {
         }
         for (i, f) in found.iter().enumerate() {
             let addr = f.addr.to_string();
-            let selected = target.as_ref().is_some_and(|(a, p)| *a == addr && *p == f.port);
+            let selected = target
+                .as_ref()
+                .is_some_and(|(a, p)| *a == addr && *p == f.port);
             list = list.child(self.device_row(("found", i), f, selected, cx));
         }
         let recent_list = (!recent.is_empty()).then(|| {
             let mut g = list_group(&theme);
             for (i, h) in recent.iter().enumerate() {
-                let selected = target.as_ref().is_some_and(|(a, p)| *a == h.addr && *p == h.port);
-                let title = if h.name.is_empty() { h.addr.clone() } else { h.name.clone() };
+                let selected = target
+                    .as_ref()
+                    .is_some_and(|(a, p)| *a == h.addr && *p == h.port);
+                let title = if h.name.is_empty() {
+                    h.addr.clone()
+                } else {
+                    h.name.clone()
+                };
                 let sub = format!("{}  ·  离线或未响应", target_string(&h.addr, h.port));
                 let (a, p) = (h.addr.clone(), h.port);
                 let (a2, p2) = (h.addr.clone(), h.port);
@@ -619,7 +788,9 @@ impl MainView {
                     .small()
                     .loading(scanning)
                     .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.refresh())))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.refresh())),
+                    )
                     .into_any_element(),
             ),
             &theme,
@@ -627,12 +798,25 @@ impl MainView {
         v_flex()
             .gap_5()
             .child(v_flex().gap_3().child(header).child(list))
-            .when_some(recent_list, |d, g| d.child(v_flex().gap_2().child(section("最近连接", &theme)).child(g)))
-            .child(v_flex().gap_2().child(section("连接", &theme)).child(self.connect_form(cx)))
+            .when_some(recent_list, |d, g| {
+                d.child(v_flex().gap_2().child(section("最近连接", &theme)).child(g))
+            })
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("连接", &theme))
+                    .child(self.connect_form(cx)),
+            )
             .into_any_element()
     }
 
-    fn device_row(&self, id: (&'static str, usize), f: &Found, selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn device_row(
+        &self,
+        id: (&'static str, usize),
+        f: &Found,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let addr = f.addr.to_string();
         let shown = match (f.via, f.mac_via) {
@@ -643,14 +827,25 @@ impl MainView {
         };
         let main = f.displays.iter().find(|d| d.main).or(f.displays.first());
         let sub = match main {
-            Some(d) if f.displays.len() > 1 => format!("{shown}  ·  {}×{}  ·  {} 个显示器", d.width, d.height, f.displays.len()),
+            Some(d) if f.displays.len() > 1 => format!(
+                "{shown}  ·  {}×{}  ·  {} 个显示器",
+                d.width,
+                d.height,
+                f.displays.len()
+            ),
             Some(d) => format!("{shown}  ·  {}×{}", d.width, d.height),
             None => shown,
         };
         let port = f.port;
         list_row(id, selected, &theme)
             .child(dot(theme.success))
-            .child(card_text(f.name.clone(), sub, os_name(Some(f.os)), true, &theme))
+            .child(card_text(
+                f.name.clone(),
+                sub,
+                os_name(Some(f.os)),
+                true,
+                &theme,
+            ))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.state.read(cx).running.is_none() {
                     this.pick(&addr, port, window, cx);
@@ -672,8 +867,20 @@ impl MainView {
         let chroma_444 = hevc && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
-        if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
+        if size.0 as u64 * size.1 as u64 > 2560 * 1600
+            && !hevc
+            && !settings.codec.is_pyrowave()
+        {
             hints.push("提示：4K 建议用 HEVC。Mac 的 H.264 编码 4K 一帧约 23 ms，HEVC 约 10 ms。");
+        }
+        if settings.codec == CodecPref::PyroWave {
+            hints.push(
+                "PyroWave 是 CPU 编码，建议 1080p 及以下；被控端不是 Windows 时会自动回退 H.264。",
+            );
+        } else if settings.codec == CodecPref::PyroWaveGpu {
+            hints.push(
+                "PyroWave GPU 使用 Vulkan 加速编解码（不支持 Vulkan 时自动回退 CPU）；被控端不是 Windows 时会自动回退 H.264。",
+            );
         }
         if hevc && hevc_ok == Some(false) {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
@@ -681,7 +888,9 @@ impl MainView {
         if settings.chroma_444 && settings.codec == CodecPref::H264 {
             hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
         } else if settings.chroma_444 && hevc_ok == Some(false) {
-            hints.push("这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。");
+            hints.push(
+                "这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。",
+            );
         }
         if kbps > 150_000 {
             hints.push("码率很高：需要千兆有线网络。Wi-Fi 下建议「超清」或更低。");
@@ -720,6 +929,11 @@ impl MainView {
                         s.save();
                         cx.notify();
                     });
+                    if q == Quality::Custom {
+                        this.apply_custom_mbps(cx);
+                    } else {
+                        this.custom_mbps_error = None;
+                    }
                 }
             }),
         );
@@ -735,12 +949,20 @@ impl MainView {
                 .danger()
                 .w(px(112.))
                 .label(if r.connected() { "断开" } else { "取消" })
-                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.stop_session())))
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.stop_session())),
+                )
                 .into_any_element(),
         };
         let summary: AnyElement = match &s.running {
-            Some(r) if r.connected() => status_item(theme.success, "会话进行中".into()).into_any_element(),
-            Some(r) => status_item(theme.ring, format!("正在连接 {}…", target_string(&r.addr, r.port))).into_any_element(),
+            Some(r) if r.connected() => {
+                status_item(theme.success, "会话进行中".into()).into_any_element()
+            }
+            Some(r) => status_item(
+                theme.ring,
+                format!("正在连接 {}…", target_string(&r.addr, r.port)),
+            )
+            .into_any_element(),
             None => div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -749,10 +971,12 @@ impl MainView {
                     size.0,
                     size.1,
                     settings.fps,
-                    match (hevc, chroma_444) {
-                        (true, true) => "HEVC 4:4:4",
-                        (true, false) => "HEVC",
-                        (false, _) => "H.264",
+                    match (settings.codec, hevc, chroma_444) {
+                        (CodecPref::PyroWave, _, _) => "PyroWave (CPU)",
+                        (CodecPref::PyroWaveGpu, _, _) => "PyroWave (GPU)",
+                        (_, true, true) => "HEVC 4:4:4",
+                        (_, true, false) => "HEVC",
+                        (_, false, _) => "H.264",
                     },
                     kbps as f64 / 1000.0
                 ))
@@ -781,12 +1005,21 @@ impl MainView {
                 v_flex()
                     .gap_3()
                     .p_4()
-                    .child(form_row("地址", Input::new(&self.addr).disabled(busy).w(field_w), &theme))
+                    .child(form_row(
+                        "地址",
+                        Input::new(&self.addr).disabled(busy).w(field_w),
+                        &theme,
+                    ))
                     .child(form_row(
                         "密码",
                         h_flex()
                             .gap_4()
-                            .child(Input::new(&self.password).mask_toggle().disabled(busy).w(px(210.)))
+                            .child(
+                                Input::new(&self.password)
+                                    .mask_toggle()
+                                    .disabled(busy)
+                                    .w(px(210.)),
+                            )
                             .child(
                                 Checkbox::new("remember")
                                     .label("记住密码")
@@ -802,22 +1035,53 @@ impl MainView {
                             ),
                         &theme,
                     ))
-                    .when(show_display, |d| d.child(form_row("显示器", Select::new(&self.display).disabled(busy).w(field_w), &theme)))
-                    .child(form_row("分辨率", Select::new(&self.resolution).disabled(busy).w(field_w), &theme))
+                    .when(show_display, |d| {
+                        d.child(form_row(
+                            "显示器",
+                            Select::new(&self.display).disabled(busy).w(field_w),
+                            &theme,
+                        ))
+                    })
+                    .child(form_row(
+                        "分辨率",
+                        Select::new(&self.resolution).disabled(busy).w(field_w),
+                        &theme,
+                    ))
                     .child(form_row("帧率", fps_group, &theme))
                     .child(form_row("画质", quality_group, &theme))
                     .when(settings.quality == Quality::Custom, |d| {
+                        let unit = if settings.codec.is_pyrowave() {
+                            "Mbit/s"
+                        } else {
+                            "Mbit/s（2–400）"
+                        };
                         d.child(form_row(
                             "码率",
                             h_flex()
                                 .gap_2()
-                                .child(Input::new(&self.custom_mbps).disabled(busy).w(px(90.)))
-                                .child(div().text_sm().text_color(theme.muted_foreground).child("Mbit/s（2–400）")),
+                                .child(Input::new(&self.custom_mbps).disabled(busy).w(px(110.)))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(unit),
+                                )
+                                .children(self.custom_mbps_error.map(|e| {
+                                    div().text_sm().text_color(theme.danger).child(e)
+                                })),
                             &theme,
                         ))
                     })
-                    .child(form_row("编码", Select::new(&self.codec).disabled(busy).w(field_w), &theme))
-                    .children(hints.into_iter().map(|h| div().text_sm().text_color(theme.warning).child(h))),
+                    .child(form_row(
+                        "编码",
+                        Select::new(&self.codec).disabled(busy).w(field_w),
+                        &theme,
+                    ))
+                    .children(
+                        hints
+                            .into_iter()
+                            .map(|h| div().text_sm().text_color(theme.warning).child(h)),
+                    ),
             )
             .child(
                 h_flex()
@@ -833,9 +1097,18 @@ impl MainView {
                             .min_w(px(0.))
                             .gap_1()
                             .child(summary)
-                            .children(status.map(|t| div().text_sm().text_color(theme.muted_foreground).child(t)))
+                            .children(status.map(|t| {
+                                div().text_sm().text_color(theme.muted_foreground).child(t)
+                            }))
                             .children(message.map(|(err, t)| {
-                                div().text_sm().text_color(if err { theme.danger } else { theme.muted_foreground }).child(t)
+                                div()
+                                    .text_sm()
+                                    .text_color(if err {
+                                        theme.danger
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(t)
                             })),
                     )
                     .child(div().flex_none().child(action)),
@@ -851,18 +1124,27 @@ impl MainView {
             prompt: Some("用作隐私屏".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(p) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(p) = paths.into_iter().next() else {
+                return;
+            };
             // Shrinking a large picture takes a moment: off the UI thread.
-            let r = cx.background_executor().spawn(async move { crate::picture::set_privacy_image_file(&p) }).await;
+            let r = cx
+                .background_executor()
+                .spawn(async move { crate::picture::set_privacy_image_file(&p) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 match r {
                     Ok(()) => {
                         this.privacy_img_error = None;
                         let s = this.state.read(cx);
                         s.notify_privacy_image_changed();
-                        this.privacy_img_note =
-                            s.running.is_some().then(|| "图片已保存；正在进行的会话里会马上换上。".into());
+                        this.privacy_img_note = s
+                            .running
+                            .is_some()
+                            .then(|| "图片已保存；正在进行的会话里会马上换上。".into());
                     }
                     Err(e) => {
                         this.privacy_img_error = Some(e);
@@ -882,8 +1164,10 @@ impl MainView {
                 self.privacy_img_error = None;
                 let s = self.state.read(cx);
                 s.notify_privacy_image_changed();
-                self.privacy_img_note =
-                    s.running.is_some().then(|| "已恢复默认黑屏；正在进行的会话里会马上换上。".into());
+                self.privacy_img_note = s
+                    .running
+                    .is_some()
+                    .then(|| "已恢复默认黑屏；正在进行的会话里会马上换上。".into());
             }
             Err(e) => {
                 self.privacy_img_error = Some(e);
@@ -895,7 +1179,12 @@ impl MainView {
     }
 
     /// 隐私屏图片 on the 设置 page: what this viewer sends to the host when turning on the privacy screen.
-    fn privacy_image_row(&mut self, first: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn privacy_image_row(
+        &mut self,
+        first: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pic = self.privacy_img.get_or_insert_with(privacy_preview).clone();
         let preview = div()
             .w(px(128.))
@@ -910,7 +1199,12 @@ impl MainView {
             .justify_center()
             .map(|d| match pic.clone() {
                 Some(img) => d.child(img_el(img).size_full().object_fit(ObjectFit::Cover)),
-                None => d.child(div().text_size(px(11.)).text_color(white().opacity(0.6)).child("黑屏")),
+                None => d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(white().opacity(0.6))
+                        .child("黑屏"),
+                ),
             });
         let buttons = h_flex()
             .gap_1()
@@ -918,7 +1212,11 @@ impl MainView {
                 Button::new("privacy-pick")
                     .outline()
                     .small()
-                    .label(if pic.is_some() { "更换图片…" } else { "选择图片…" })
+                    .label(if pic.is_some() {
+                        "更换图片…"
+                    } else {
+                        "选择图片…"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.pick_privacy_image(cx))),
             )
             .when(pic.is_some(), |d| {
@@ -952,7 +1250,11 @@ impl MainView {
     /// 隐私屏 on the 本机 page: the key that takes it away at this computer.
     fn privacy_block(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let hotkey = if cfg!(target_os = "macos") { "⌃⌥P（Control+Option+P）" } else { "Ctrl+Alt+P" };
+        let hotkey = if cfg!(target_os = "macos") {
+            "⌃⌥P（Control+Option+P）"
+        } else {
+            "Ctrl+Alt+P"
+        };
         v_flex()
             .gap_2()
             .child(section_with_hint("隐私屏", "对方在控制时可以让这台电脑的屏幕变黑或显示图片", &theme))
@@ -992,8 +1294,17 @@ impl MainView {
         let peer = s.host_peer.clone();
         let error = s.host_error.clone();
         let name = s.platform.device_name.clone();
-        let perms = s.platform.host.as_ref().map(|h| h.permissions()).unwrap_or_default();
-        let shown_pw = if self.show_host_password || pw.is_empty() { pw.clone() } else { "••••••".into() };
+        let perms = s
+            .platform
+            .host
+            .as_ref()
+            .map(|h| h.permissions())
+            .unwrap_or_default();
+        let shown_pw = if self.show_host_password || pw.is_empty() {
+            pw.clone()
+        } else {
+            "••••••".into()
+        };
 
         let status: AnyElement = match (&peer, on) {
             (Some(p), _) => h_flex()
@@ -1004,13 +1315,17 @@ impl MainView {
                         .danger()
                         .xsmall()
                         .label("断开")
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.host_disconnect()))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, _| s.host_disconnect())
+                        })),
                 )
                 .into_any_element(),
             (None, true) => status_item(theme.success, "正在等待连接".into()).into_any_element(),
-            (None, false) => {
-                status_item(theme.muted_foreground.opacity(0.6), "未开启：其他设备无法控制这台电脑".into()).into_any_element()
-            }
+            (None, false) => status_item(
+                theme.muted_foreground.opacity(0.6),
+                "未开启：其他设备无法控制这台电脑".into(),
+            )
+            .into_any_element(),
         };
         let addr_rows = if addrs.is_empty() {
             vec![div().child("（没有可用的网络）").into_any_element()]
@@ -1018,10 +1333,19 @@ impl MainView {
             addrs
                 .into_iter()
                 .map(|(a, kind)| {
-                    let text = if port == uulan_core::proto::DEFAULT_PORT { a } else { format!("{a}:{port}") };
+                    let text = if port == uulan_core::proto::DEFAULT_PORT {
+                        a
+                    } else {
+                        format!("{a}:{port}")
+                    };
                     h_flex()
                         .gap_2()
-                        .child(div().font_family(theme.mono_font_family.clone()).text_sm().child(text))
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_sm()
+                                .child(text),
+                        )
                         .when(!kind.is_empty(), |d| d.child(tag(kind, &theme)))
                         .into_any_element()
                 })
@@ -1040,11 +1364,17 @@ impl MainView {
                             .label("保存")
                             .on_click(cx.listener(|this, _, _, cx| this.save_host_password(cx))),
                     )
-                    .child(Button::new("pw-cancel").ghost().small().label("取消").on_click(cx.listener(|this, _, _, cx| {
-                        this.editing_host_pw = false;
-                        this.host_pw_error = None;
-                        cx.notify();
-                    }))),
+                    .child(
+                        Button::new("pw-cancel")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editing_host_pw = false;
+                                this.host_pw_error = None;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(match self.host_pw_error {
                 Some(why) => div().text_sm().text_color(theme.danger).child(why),
@@ -1055,13 +1385,27 @@ impl MainView {
             });
         let pw_row = h_flex()
             .gap_1()
-            .child(div().font_family(theme.mono_font_family.clone()).text_lg().min_w(px(90.)).child(shown_pw))
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_lg()
+                    .min_w(px(90.))
+                    .child(shown_pw),
+            )
             .child(
                 Button::new("pw-show")
-                    .icon(if self.show_host_password { IconName::EyeOff } else { IconName::Eye })
+                    .icon(if self.show_host_password {
+                        IconName::EyeOff
+                    } else {
+                        IconName::Eye
+                    })
                     .ghost()
                     .small()
-                    .tooltip(if self.show_host_password { "隐藏" } else { "显示" })
+                    .tooltip(if self.show_host_password {
+                        "隐藏"
+                    } else {
+                        "显示"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_host_password = !this.show_host_password;
                         cx.notify();
@@ -1094,15 +1438,23 @@ impl MainView {
                     .label("自定义")
                     .ghost()
                     .small()
-                    .on_click(cx.listener(|this, _, window, cx| this.edit_host_password(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.edit_host_password(window, cx)),
+                    ),
             );
-        let pw_row = if self.editing_host_pw { pw_edit.into_any_element() } else { pw_row.into_any_element() };
+        let pw_row = if self.editing_host_pw {
+            pw_edit.into_any_element()
+        } else {
+            pw_row.into_any_element()
+        };
         // 允许被控 is on but the system hasn't given uulan what hosting needs (macOS: Screen
         // Recording, Accessibility): the permissions come first on the page, as the thing to do.
         let needs_perm = on && perms.iter().any(|p| p.required && !p.granted);
         // Or one whose absence breaks everyday use (Windows: no system service and not run as
         // administrator): also first, in warning colours, so it can't be missed.
-        let warning = (on && !needs_perm).then(|| perms.iter().filter(|p| !p.granted).find_map(|p| p.warning)).flatten();
+        let warning = (on && !needs_perm)
+            .then(|| perms.iter().filter(|p| !p.granted).find_map(|p| p.warning))
+            .flatten();
         let perm_block = (!perms.is_empty()).then(|| {
             let mut g = group(&theme);
             if let Some(w) = warning {
@@ -1177,8 +1529,11 @@ impl MainView {
                 })
                 .into_any_element()
         });
-        let (perm_top, perm_bottom) =
-            if needs_perm || warning.is_some() { (perm_block, None) } else { (None, perm_block) };
+        let (perm_top, perm_bottom) = if needs_perm || warning.is_some() {
+            (perm_block, None)
+        } else {
+            (None, perm_block)
+        };
         let privacy = self.privacy_block(cx);
         v_flex()
             .gap_5()
@@ -1239,18 +1594,28 @@ impl MainView {
         let ui = s.cfg.ui.clone();
         let busy = s.running.is_some();
         type Set = fn(&mut uulan_core::config::Config, bool);
-        let toggle = |id: &'static str, label: &'static str, tip: &'static str, value: bool, set: Set, first: bool, cx: &mut Context<Self>| {
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      tip: &'static str,
+                      value: bool,
+                      set: Set,
+                      first: bool,
+                      cx: &mut Context<Self>| {
             setting_row(
                 label,
                 Some(tip.into()),
-                Switch::new(id).checked(value).small().disabled(busy).on_click(cx.listener(move |this, c: &bool, _, cx| {
-                    let c = *c;
-                    this.state.update(cx, |s, cx| {
-                        set(&mut s.cfg, c);
-                        s.save();
-                        cx.notify();
-                    });
-                })),
+                Switch::new(id)
+                    .checked(value)
+                    .small()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, c: &bool, _, cx| {
+                        let c = *c;
+                        this.state.update(cx, |s, cx| {
+                            set(&mut s.cfg, c);
+                            s.save();
+                            cx.notify();
+                        });
+                    })),
                 first,
                 &theme,
             )
@@ -1258,7 +1623,10 @@ impl MainView {
         let appearance_ix = Appearance::ALL.iter().position(|a| *a == ui.appearance);
         let appearance = segmented(
             "appearance-choice",
-            Appearance::ALL.iter().map(|a| a.label().to_string()).collect(),
+            Appearance::ALL
+                .iter()
+                .map(|a| a.label().to_string())
+                .collect(),
             appearance_ix,
             false,
             &theme,
@@ -1270,18 +1638,27 @@ impl MainView {
         );
         let chroma_no_hevc = s.hevc == Some(false);
         let chroma_h264 = st.codec == CodecPref::H264;
-        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
+        let chroma_pyrowave = st.codec.is_pyrowave();
+        let chroma_disabled = busy || chroma_no_hevc || chroma_h264 || chroma_pyrowave;
         let chroma_tip = if chroma_no_hevc {
             "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
         } else if chroma_h264 {
             "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"
+        } else if chroma_pyrowave {
+            "PyroWave 当前只编码 4:2:0，不支持 4:4:4"
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
         let (swap_title, swap_tip) = if cfg!(target_os = "macos") {
-            ("⌘ 与 Control 互换", "控制 Windows 时，⌘C/V/Z 等快捷键自动变成对方的 Ctrl+C/V/Z")
+            (
+                "⌘ 与 Control 互换",
+                "控制 Windows 时，⌘C/V/Z 等快捷键自动变成对方的 Ctrl+C/V/Z",
+            )
         } else {
-            ("Ctrl 与 Command 互换", "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control")
+            (
+                "Ctrl 与 Command 互换",
+                "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control",
+            )
         };
         let fullscreen_tip = if cfg!(target_os = "macos") {
             "连接后直接无边框全屏（⌃⌥⇧F 切换）"
@@ -1315,7 +1692,7 @@ impl MainView {
                             "4:4:4 清晰文字（办公/代码）",
                             Some(chroma_tip.into()),
                             Switch::new("chroma_444")
-                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264)
+                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264 && !chroma_pyrowave)
                                 .small()
                                 .disabled(chroma_disabled)
                                 .on_click(cx.listener(|this, c: &bool, _, cx| {
@@ -1392,7 +1769,9 @@ impl MainView {
 
     fn about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let dir = uulan_core::config::data_dir().map(|d| d.display().to_string()).unwrap_or_default();
+        let dir = uulan_core::config::data_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
         let keys = [
             ('F', "全屏 / 退出全屏"),
             ('G', "游戏模式（锁定鼠标，发送相对位移）"),
@@ -1405,9 +1784,16 @@ impl MainView {
         let mut shortcuts = group(&theme);
         for (i, (k, d)) in keys.iter().enumerate() {
             // Mac writes a shortcut as one key cap (⌃⌥⇧F), Windows as one per key.
-            let caps: Vec<String> =
-                if cfg!(target_os = "macos") { vec![format!("⌃⌥⇧{k}")] } else { ["Ctrl", "Alt", "Shift", &k.to_string()].map(String::from).to_vec() };
-            let combo = h_flex().gap_1().children(caps.into_iter().map(|c| kbd(c, &theme)));
+            let caps: Vec<String> = if cfg!(target_os = "macos") {
+                vec![format!("⌃⌥⇧{k}")]
+            } else {
+                ["Ctrl", "Alt", "Shift", &k.to_string()]
+                    .map(String::from)
+                    .to_vec()
+            };
+            let combo = h_flex()
+                .gap_1()
+                .children(caps.into_iter().map(|c| kbd(c, &theme)));
             shortcuts = shortcuts.child(
                 h_flex()
                     .px_4()
@@ -1420,29 +1806,46 @@ impl MainView {
         }
         v_flex()
             .gap_5()
-            .child(page_header(
-                "关于",
-                "局域网低延迟远程桌面",
-                None,
-                &theme,
-            ))
+            .child(page_header("关于", "局域网低延迟远程桌面", None, &theme))
             .child(
                 group(&theme).child(
                     v_flex()
                         .px_4()
                         .py_3()
                         .gap_0p5()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("uulan {}", app_version())))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("uulan {}", app_version())),
+                        )
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("协议 v{}  ·  {}", uulan_core::proto::VERSION, if cfg!(target_os = "macos") { "macOS" } else { "Windows" })),
+                                .child(format!(
+                                    "协议 v{}  ·  {}",
+                                    uulan_core::proto::VERSION,
+                                    if cfg!(target_os = "macos") {
+                                        "macOS"
+                                    } else {
+                                        "Windows"
+                                    }
+                                )),
                         ),
                 ),
             )
-            .child(v_flex().gap_2().child(section("更新", &theme)).child(group(&theme).child(self.update_row(cx))))
-            .child(v_flex().gap_2().child(section("远程窗口快捷键", &theme)).child(shortcuts))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("更新", &theme))
+                    .child(group(&theme).child(self.update_row(cx))),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("远程窗口快捷键", &theme))
+                    .child(shortcuts),
+            )
             .child(
                 v_flex().gap_2().child(section("配置和日志", &theme)).child(
                     group(&theme)
@@ -1452,14 +1855,23 @@ impl MainView {
                                 .py_2()
                                 .gap_2()
                                 .justify_between()
-                                .child(div().text_sm().font_family(theme.mono_font_family.clone()).child(dir.clone()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .child(dir.clone()),
+                                )
                                 .child(
                                     Button::new("copy-dir")
                                         .icon(IconName::Copy)
                                         .ghost()
                                         .xsmall()
                                         .tooltip("复制路径")
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone()))),
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                dir.clone(),
+                                            ))
+                                        }),
                                 ),
                         )
                         .child(self.log_export_row(cx)),
@@ -1499,12 +1911,21 @@ impl MainView {
                             .min_w(px(0.))
                             .gap_0p5()
                             .child(div().child("导出日志"))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(hint)),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(hint),
+                            ),
                     )
                     .child(
                         Button::new("export-logs")
                             .icon(IconName::FileText)
-                            .label(if running { "正在导出" } else { "导出日志" })
+                            .label(if running {
+                                "正在导出"
+                            } else {
+                                "导出日志"
+                            })
                             .small()
                             .loading(running)
                             .disabled(running)
@@ -1532,7 +1953,11 @@ impl MainView {
                             d.child(
                                 Button::new("reveal-logs")
                                     .icon(IconName::FolderOpen)
-                                    .label(if cfg!(target_os = "macos") { "在访达中显示" } else { "在文件夹中显示" })
+                                    .label(if cfg!(target_os = "macos") {
+                                        "在访达中显示"
+                                    } else {
+                                        "在文件夹中显示"
+                                    })
                                     .ghost()
                                     .xsmall()
                                     .on_click(move |_, _, cx| cx.reveal_path(&p)),
@@ -1566,15 +1991,23 @@ impl MainView {
         let theme = cx.theme().clone();
         let can_install = crate::update::can_auto_install(&u);
         let busy = stage.is_busy();
-        let title = if u.nightly { format!("有新的测试版（{}）", u.version) } else { format!("uulan 有新版本 {}", u.version) };
+        let title = if u.nightly {
+            format!("有新的测试版（{}）", u.version)
+        } else {
+            format!("uulan 有新版本 {}", u.version)
+        };
         let mut detail = format!("当前是 {}", app_version());
         if !u.date.is_empty() {
             detail += &format!("，新版 {} 发布", u.date);
         }
         if can_install {
-            detail += "。点击「立即更新」会自动下载校验并启动安装程序，设置和连接过的电脑都会保留。";
+            detail +=
+                "。点击「立即更新」会自动下载校验并启动安装程序，设置和连接过的电脑都会保留。";
         } else {
-            detail += &format!("。到 GitHub 下载 {} 安装就行，设置和连接过的电脑都会保留。", crate::update::asset(&u));
+            detail += &format!(
+                "。到 GitHub 下载 {} 安装就行，设置和连接过的电脑都会保留。",
+                crate::update::asset(&u)
+            );
         }
         let feedback = match &stage {
             crate::update::InstallStage::Launched(msg) => Some((msg.clone(), theme.success)),
@@ -1590,14 +2023,23 @@ impl MainView {
             .border_1()
             .border_color(theme.primary.opacity(0.3))
             .bg(theme.primary.opacity(0.07))
-            .child(div().pt(px(2.)).child(Icon::new(IconName::ArrowUp).text_color(theme.primary)))
+            .child(
+                div()
+                    .pt(px(2.))
+                    .child(Icon::new(IconName::ArrowUp).text_color(theme.primary)),
+            )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w(px(0.))
                     .gap_1()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(detail))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(detail),
+                    )
                     .when_some(feedback, |d, (text, color)| {
                         d.child(div().text_sm().text_color(color).child(text))
                     })
@@ -1609,7 +2051,11 @@ impl MainView {
                                 Button::new("update-install")
                                     .primary()
                                     .small()
-                                    .icon(if can_install { IconName::ArrowUp } else { IconName::ExternalLink })
+                                    .icon(if can_install {
+                                        IconName::ArrowUp
+                                    } else {
+                                        IconName::ExternalLink
+                                    })
                                     .label(install_button_label(&stage, can_install))
                                     .loading(busy)
                                     .disabled(busy)
@@ -1630,7 +2076,9 @@ impl MainView {
                                         .small()
                                         .icon(IconName::ExternalLink)
                                         .label("发布页")
-                                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |s, cx| s.open_update(cx))
+                                        })),
                                 )
                             })
                             .child(
@@ -1639,7 +2087,9 @@ impl MainView {
                                     .small()
                                     .label("跳过这个版本")
                                     .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.skip_update(cx)))),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.skip_update(cx))
+                                    })),
                             ),
                     ),
             )
@@ -1649,7 +2099,9 @@ impl MainView {
                     .ghost()
                     .xsmall()
                     .tooltip("稍后再说")
-                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.dismiss_update(cx)))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| s.dismiss_update(cx))
+                    })),
             );
         Some(banner.into_any_element())
     }
@@ -1659,14 +2111,31 @@ impl MainView {
         let theme = cx.theme().clone();
         let s = self.state.read(cx);
         let st = s.update.clone();
-        let skipped = st.found.as_ref().is_some_and(|u| u.version == s.cfg.ui.skipped_update);
-        let can_install = st.found.as_ref().is_some_and(crate::update::can_auto_install);
+        let skipped = st
+            .found
+            .as_ref()
+            .is_some_and(|u| u.version == s.cfg.ui.skipped_update);
+        let can_install = st
+            .found
+            .as_ref()
+            .is_some_and(crate::update::can_auto_install);
         let busy = st.install.is_busy();
         let (status, color) = if st.checking {
             ("正在检查…".to_string(), theme.muted_foreground)
         } else if let Some(u) = &st.found {
-            let date = if u.date.is_empty() { String::new() } else { format!("（{} 发布）", u.date) };
-            (format!("有新版本 {}{date}{}", u.label(), if skipped { "，已跳过" } else { "" }), theme.primary)
+            let date = if u.date.is_empty() {
+                String::new()
+            } else {
+                format!("（{} 发布）", u.date)
+            };
+            (
+                format!(
+                    "有新版本 {}{date}{}",
+                    u.label(),
+                    if skipped { "，已跳过" } else { "" }
+                ),
+                theme.primary,
+            )
         } else if let Some(e) = &st.error {
             (format!("检查失败：{e}"), theme.danger)
         } else if st.checked_at.is_some() {
@@ -1680,7 +2149,11 @@ impl MainView {
             crate::update::InstallStage::Error(e) => Some((e.clone(), theme.danger)),
             _ => None,
         };
-        let notes = st.found.as_ref().map(|u| u.notes.clone()).unwrap_or_default();
+        let notes = st
+            .found
+            .as_ref()
+            .map(|u| u.notes.clone())
+            .unwrap_or_default();
         let found = st.found.is_some();
         let checking = st.checking;
         let stage = st.install;
@@ -1830,7 +2303,11 @@ fn segmented(
     on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let on_pick = std::rc::Rc::new(on_pick);
-    let chip = if theme.is_dark() { theme.secondary_active } else { theme.popover };
+    let chip = if theme.is_dark() {
+        theme.secondary_active
+    } else {
+        theme.popover
+    };
     h_flex()
         .p(px(2.))
         .gap(px(2.))
@@ -1866,15 +2343,30 @@ fn segmented(
         }))
 }
 
-fn page_header(title: &'static str, desc: &'static str, action: Option<AnyElement>, theme: &Theme) -> impl IntoElement {
+fn page_header(
+    title: &'static str,
+    desc: &'static str,
+    action: Option<AnyElement>,
+    theme: &Theme,
+) -> impl IntoElement {
     h_flex()
         .justify_between()
         .items_end()
         .child(
             v_flex()
                 .gap_0p5()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_sm().text_color(theme.muted_foreground).child(desc)),
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(desc),
+                ),
         )
         .children(action)
 }
@@ -1897,7 +2389,12 @@ fn img_el(i: Arc<Image>) -> Img {
 }
 
 fn section(t: &'static str, theme: &Theme) -> impl IntoElement {
-    div().px_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(t)
+    div()
+        .px_1()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.muted_foreground)
+        .child(t)
 }
 
 fn section_with_hint(t: &'static str, hint: &'static str, theme: &Theme) -> impl IntoElement {
@@ -1905,13 +2402,28 @@ fn section_with_hint(t: &'static str, hint: &'static str, theme: &Theme) -> impl
         .px_1()
         .gap_2()
         .items_baseline()
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(t))
-        .child(div().text_size(px(12.)).text_color(theme.muted_foreground.opacity(0.75)).child(hint))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(t),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground.opacity(0.75))
+                .child(hint),
+        )
 }
 
 /// A bordered box of rows (settings, form).
 fn group(theme: &Theme) -> Div {
-    v_flex().rounded(px(8.)).border_1().border_color(theme.border).bg(theme.colors.list)
+    v_flex()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.colors.list)
 }
 
 /// A group for a list: rows get their own rounded highlight.
@@ -1927,7 +2439,13 @@ fn list_row(id: impl Into<ElementId>, selected: bool, theme: &Theme) -> Stateful
         .py_2()
         .rounded(px(6.))
         .cursor_pointer()
-        .map(|d| if selected { d.bg(theme.list_active) } else { d.hover(|d| d.bg(theme.list_hover)) })
+        .map(|d| {
+            if selected {
+                d.bg(theme.list_active)
+            } else {
+                d.hover(|d| d.bg(theme.list_hover))
+            }
+        })
 }
 
 /// Title (and description) on the left, a control on the right; a divider above unless first.
@@ -1950,19 +2468,33 @@ fn setting_row(
                 .min_w(px(0.))
                 .gap_0p5()
                 .child(div().child(title.into()))
-                .children(desc.map(|t| div().text_sm().text_color(theme.muted_foreground).child(t))),
+                .children(
+                    desc.map(|t| div().text_sm().text_color(theme.muted_foreground).child(t)),
+                ),
         )
         .child(div().flex_none().child(control))
 }
 
 /// Label on the left (fixed width), value next to it; a divider above unless first.
-fn info_row(label: &'static str, value: impl IntoElement, first: bool, theme: &Theme) -> impl IntoElement {
+fn info_row(
+    label: &'static str,
+    value: impl IntoElement,
+    first: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     h_flex()
         .px_4()
         .py_2p5()
         .gap_4()
         .when(!first, |d| d.border_t_1().border_color(theme.border))
-        .child(div().w(px(LABEL_W)).flex_none().text_sm().text_color(theme.muted_foreground).child(label))
+        .child(
+            div()
+                .w(px(LABEL_W))
+                .flex_none()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
         .child(value)
 }
 
@@ -1970,7 +2502,14 @@ fn form_row(label: &'static str, field: impl IntoElement, theme: &Theme) -> impl
     h_flex()
         .gap_4()
         .items_center()
-        .child(div().w(px(LABEL_W)).flex_none().text_sm().text_color(theme.muted_foreground).child(label))
+        .child(
+            div()
+                .w(px(LABEL_W))
+                .flex_none()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
         .child(field)
 }
 
@@ -1987,13 +2526,22 @@ fn warning_banner(title: &'static str, detail: &'static str, theme: &Theme) -> i
         .py_3()
         .rounded_t(px(7.))
         .bg(theme.warning.opacity(0.12))
-        .child(div().pt(px(2.)).child(Icon::new(IconName::TriangleAlert).text_color(theme.warning)))
+        .child(
+            div()
+                .pt(px(2.))
+                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning)),
+        )
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(0.))
                 .gap_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.warning).child(title))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.warning)
+                        .child(title),
+                )
                 .child(div().text_sm().text_color(theme.foreground).child(detail)),
         )
 }
@@ -2031,7 +2579,13 @@ fn kbd(text: String, theme: &Theme) -> impl IntoElement {
         .child(text)
 }
 
-fn card_text(title: String, sub: String, os: &'static str, online: bool, theme: &Theme) -> impl IntoElement {
+fn card_text(
+    title: String,
+    sub: String,
+    os: &'static str,
+    online: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     v_flex()
         .flex_1()
         .min_w(px(0.))
@@ -2042,12 +2596,21 @@ fn card_text(title: String, sub: String, os: &'static str, online: bool, theme: 
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if online { theme.foreground } else { theme.muted_foreground })
+                        .text_color(if online {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
                         .child(title),
                 )
                 .when(!os.is_empty(), |d| d.child(tag(os, theme))),
         )
-        .child(div().text_sm().text_color(theme.muted_foreground).child(sub))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(sub),
+        )
 }
 
 fn format_app_version(pkg: &str, nightly_sha: Option<&str>) -> String {
@@ -2071,6 +2634,9 @@ mod tests {
         assert_eq!(format_app_version("0.4.0", None), "0.4.0");
         assert_eq!(format_app_version("0.4.0", Some("")), "0.4.0");
         assert_eq!(format_app_version("0.4.0", Some("  ")), "0.4.0");
-        assert_eq!(format_app_version("0.4.0", Some("c103bfa")), "0.4.0-nightly (c103bfa)");
+        assert_eq!(
+            format_app_version("0.4.0", Some("c103bfa")),
+            "0.4.0-nightly (c103bfa)"
+        );
     }
 }

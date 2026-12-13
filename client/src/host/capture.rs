@@ -17,7 +17,7 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -28,7 +28,54 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+
+/// High-resolution waitable timer (Windows 10 1803+) for sub-millisecond capture polling
+/// without busy-spinning CPU or suffering Windows' 1–2 ms `thread::sleep` overshoot.
+struct HighResTimer(HANDLE);
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        unsafe {
+            let h = CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()?;
+            if h.is_invalid() {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+    }
+
+    fn wait(&self, d: Duration) {
+        let ticks = (d.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+        let due = -ticks; // negative = relative 100 ns intervals
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, None, false).is_ok() {
+                let _ = WaitForSingleObject(self.0, (d.as_millis() as u32).saturating_add(5));
+            } else {
+                std::thread::sleep(d.min(Duration::from_millis(1)));
+            }
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 /// NV12 surfaces handed to the encoder in turn (an async encoder may still read the previous ones).
 const RING: usize = 6;
@@ -157,6 +204,7 @@ struct Vp {
     rotated: bool,
     input: ID3D11VideoProcessorInputView,
     outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    ext_views: HashMap<usize, ID3D11VideoProcessorOutputView>,
     next: usize,
 }
 
@@ -193,8 +241,11 @@ pub struct Capture {
     /// Draw the mouse pointer into the picture (the viewer asked for F_CURSOR_IN_VIDEO).
     pub cursor_in_video: bool,
     pointer: Pointer,
-    /// CPU path: full-size readback texture and the NV12 picture made from it.
+    /// CPU path: full-size BGRA readback texture (fallback when no GPU video processor).
     staging: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
+    /// Fast path for CPU/PyroWave encoders: 2-slot target-size NV12 staging ring filled by GPU VP.
+    nv12_staging: Option<([ID3D11Texture2D; 2], u32, u32, usize)>,
+    nv12_gpu_fallback_logged: bool,
     nv12: Vec<u8>,
     /// True when `src` came from GDI snapshot (already rotated to desktop orientation).
     src_rotated: bool,
@@ -209,6 +260,7 @@ pub struct Capture {
     pub secure_desktop: bool,
     /// For the log: how setup went ("device reused, duplication 40 ms").
     pub setup: String,
+    wait_timer: Option<HighResTimer>,
 }
 
 impl Capture {
@@ -251,6 +303,8 @@ impl Capture {
                 cursor_in_video: false,
                 pointer: Pointer::default(),
                 staging: None,
+                nv12_staging: None,
+                nv12_gpu_fallback_logged: false,
                 nv12: Vec::new(),
                 src_rotated: false,
                 vp: None,
@@ -261,6 +315,7 @@ impl Capture {
                 lost_logged: false,
                 secure_desktop: false,
                 setup: String::new(),
+                wait_timer: HighResTimer::new(),
             };
             super::desktop::follow();
             if let Err(e) = c.duplicate() {
@@ -303,13 +358,13 @@ impl Capture {
         Ok(())
     }
 
-    /// Waits up to `timeout_ms` for a new desktop image. Some(capture time) when one was copied.
-    pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<u64>> {
+    /// Waits up to `timeout` for a new desktop image. `Some(capture_us)` when one was copied.
+    pub fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>> {
         unsafe {
             if self.dup.is_none() {
                 // Lost (mode change, UAC / lock screen, exclusive fullscreen): retry every 250 ms.
                 if self.retry_at.is_some_and(|t| Instant::now() < t) {
-                    std::thread::sleep(Duration::from_millis(timeout_ms.min(20) as u64));
+                    std::thread::sleep(timeout.min(Duration::from_millis(20)));
                     return Ok(None);
                 }
                 // The system host: the lock screen / UAC prompt is on another desktop.
@@ -332,7 +387,7 @@ impl Capture {
             let mut res: Option<IDXGIResource> = None;
             // Poll instead of blocking: AcquireNextFrame holds the device lock while it waits,
             // which stalls the encoder (it shares this device) until a new frame shows up.
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            let deadline = Instant::now() + timeout;
             let ar = loop {
                 match dup.AcquireNextFrame(0, &mut info, &mut res) {
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -340,7 +395,25 @@ impl Capture {
                         if now >= deadline {
                             break Err(e);
                         }
-                        std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+                        let rem = deadline - now;
+                        if let Some(timer) = self.wait_timer.as_ref() {
+                            if rem > Duration::from_micros(600) {
+                                // Leave a tiny tail so timer wakeup jitter doesn't overshoot deadline.
+                                let step = (rem - Duration::from_micros(400))
+                                    .min(Duration::from_millis(1));
+                                timer.wait(step);
+                                continue;
+                            }
+                        } else if rem > Duration::from_micros(1_500) {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        // Sub-millisecond tail: poll AcquireNextFrame at ~250 us granularity until deadline.
+                        let probe_at = (now + Duration::from_micros(250)).min(deadline);
+                        while Instant::now() < probe_at {
+                            std::thread::yield_now();
+                            std::hint::spin_loop();
+                        }
                     }
                     r => break r,
                 }
@@ -546,10 +619,91 @@ impl Capture {
         Ok(())
     }
 
-    /// The newest desktop image as NV12 of `w`×`h` in memory, converted on the CPU (no GPU video
-    /// processor, see `software`). Valid until the next call.
+    /// Converts on GPU via `VideoProcessorBlt` into target-size NV12 and reads back only 1.5 B/px,
+    /// avoiding full-resolution BGRA readback and scalar CPU scaling/colour conversion.
+    unsafe fn convert_nv12_gpu(&mut self, w: u32, h: u32) -> Result<()> {
+        let tex = self.convert(w, h, false)?;
+        if self.nv12_staging.as_ref().map(|s| (s.1, s.2)) != Some((w, h)) {
+            self.nv12_staging = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut ring = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let mut t = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut t))
+                    .context("NV12 readback texture")?;
+                ring.push(t.unwrap());
+            }
+            let ring: [ID3D11Texture2D; 2] = ring.try_into().unwrap();
+            self.nv12_staging = Some((ring, w, h, 0));
+        }
+        let staging = {
+            let entry = self.nv12_staging.as_mut().unwrap();
+            let idx = entry.3;
+            entry.3 = (idx + 1) & 1;
+            entry.0[idx].clone()
+        };
+        self.ctx.CopyResource(&staging, &tex);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+            .context("map NV12 readback texture")?;
+        let (wu, hu) = (w as usize, h as usize);
+        let ch = hu / 2;
+        let luma_len = wu * hu;
+        let uv_len = wu * ch;
+        let total = luma_len + uv_len;
+        if self.nv12.len() != total {
+            self.nv12.resize(total, 0);
+        }
+        let pitch = m.RowPitch as usize;
+        let base = m.pData as *const u8;
+        if pitch == wu {
+            std::ptr::copy_nonoverlapping(base, self.nv12.as_mut_ptr(), total);
+        } else {
+            let dst_y = self.nv12.as_mut_ptr();
+            for row in 0..hu {
+                std::ptr::copy_nonoverlapping(base.add(row * pitch), dst_y.add(row * wu), wu);
+            }
+            let src_uv = base.add(pitch * hu);
+            let dst_uv = self.nv12.as_mut_ptr().add(luma_len);
+            for row in 0..ch {
+                std::ptr::copy_nonoverlapping(src_uv.add(row * pitch), dst_uv.add(row * wu), wu);
+            }
+        }
+        self.ctx.Unmap(&staging, 0);
+        Ok(())
+    }
+
+    /// The newest desktop image as NV12 of `w`×`h` in memory (valid until the next call).
+    /// Prefers GPU scaling + colour conversion (`VideoProcessorBlt`) with target-size NV12 readback;
+    /// falls back to full-size BGRA readback + CPU conversion when no GPU video processor is available.
     pub fn convert_cpu(&mut self, w: u32, h: u32) -> Result<&[u8]> {
         unsafe {
+            if self.video.is_some() && w >= 2 && h >= 2 && w % 2 == 0 && h % 2 == 0 {
+                match self.convert_nv12_gpu(w, h) {
+                    Ok(()) => return Ok(&self.nv12),
+                    Err(e) => {
+                        if !self.nv12_gpu_fallback_logged {
+                            super::log(format!(
+                                "GPU NV12 readback unavailable ({e:#}): falling back to CPU BGRA conversion"
+                            ));
+                            self.nv12_gpu_fallback_logged = true;
+                        }
+                    }
+                }
+            }
             let (src, sw, sh) = self.src.clone().ok_or_else(|| anyhow!("no desktop image yet"))?;
             self.update_pointer();
             if self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM && self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
@@ -689,6 +843,101 @@ impl Capture {
         }
     }
 
+    /// Whether `copy_bgra_to(target, w, h)` can populate a shared BGRA8 texture for zero-copy PyroWave.
+    pub fn can_copy_bgra(&self, w: u32, h: u32) -> bool {
+        if self.video.is_some() {
+            return true;
+        }
+        let unrotated = self.src_rotated
+            || matches!(
+                self.rotation,
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+            );
+        unrotated
+            && self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM
+            && self.src.as_ref().map(|s| (s.1, s.2)) == Some((w, h))
+    }
+
+    /// Copies or blits the newest desktop image directly into a caller-supplied `BGRA8_UNORM`
+    /// texture (`w`×`h`) without flushing (caller signals a shared fence and flushes).
+    ///
+    /// Fast path: when unrotated, `BGRA8_UNORM`, and already `(w, h)`, issues a single GPU
+    /// `CopyResource` (~0.05 ms, bypassing the D3D11 VideoProcessor entirely).
+    pub fn copy_bgra_to(&mut self, target: &ID3D11Texture2D, w: u32, h: u32) -> Result<()> {
+        unsafe {
+            let (src_tex, sw, sh) = self
+                .src
+                .as_ref()
+                .map(|s| (s.0.clone(), s.1, s.2))
+                .ok_or_else(|| anyhow!("no desktop image yet"))?;
+            self.update_pointer();
+            let unrotated = self.src_rotated
+                || matches!(
+                    self.rotation,
+                    DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+                );
+            if unrotated
+                && self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM
+                && sw == w
+                && sh == h
+            {
+                self.ctx.CopyResource(target, &src_tex);
+                return Ok(());
+            }
+            let (vdev, vctx) = self
+                .video
+                .as_ref()
+                .map(|v| (v.0.clone(), v.1.clone()))
+                .ok_or_else(|| anyhow!("no GPU video processor for BGRA scale/rotate"))?;
+            let rotated = self.src_rotated;
+            if self
+                .vp
+                .as_ref()
+                .map(|v| (v.in_size, v.out_size, v.format, v.rotated))
+                != Some(((sw, sh), (w, h), DXGI_FORMAT_B8G8R8A8_UNORM, rotated))
+            {
+                self.vp = None;
+                self.vp =
+                    Some(self.make_vp((sw, sh), (w, h), DXGI_FORMAT_B8G8R8A8_UNORM, rotated)?);
+            }
+            let vp = self.vp.as_mut().unwrap();
+            let key = target.as_raw() as usize;
+            if !vp.ext_views.contains_key(&key) {
+                if vp.ext_views.len() > 16 {
+                    vp.ext_views.clear();
+                }
+                let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut view = None;
+                vdev.CreateVideoProcessorOutputView(target, &vp._en, &ovd, Some(&mut view))
+                    .context("CreateVideoProcessorOutputView(shared BGRA8)")?;
+                vp.ext_views.insert(key, view.unwrap());
+            }
+            let view = vp.ext_views[&key].clone();
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: ManuallyDrop::new(Some(vp.input.clone())),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            };
+            let r = vctx.VideoProcessorBlt(&vp.vp, &view, 0, std::slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            r.context("VideoProcessorBlt(shared BGRA8)")?;
+            Ok(())
+        }
+    }
+
     /// Converts the newest desktop image to NV12 or AYUV (`chroma_444`) of `w`×`h` for the encoder.
     pub fn convert(&mut self, w: u32, h: u32, chroma_444: bool) -> Result<ID3D11Texture2D> {
         unsafe {
@@ -806,16 +1055,29 @@ impl Capture {
             outs.push((t, view.unwrap()));
         }
 
+        let is_rgb_out = matches!(
+            format,
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM
+        );
         let v = vctx;
         v.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         v.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         if let Ok(v1) = v.cast::<ID3D11VideoContext1>() {
             v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            v1.VideoProcessorSetOutputColorSpace1(
+                &vp,
+                if is_rgb_out {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                },
+            );
         } else {
-            // Input: full-range RGB. Output: YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1).
+            // Input: full-range RGB. Output: RGB Full (0) or YCbCr BT.709 16-235.
             let stream = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-            let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
+            let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: if is_rgb_out { 0 } else { (1 << 2) | (1 << 4) },
+            };
             v.VideoProcessorSetStreamColorSpace(&vp, 0, &stream);
             v.VideoProcessorSetOutputColorSpace(&vp, &output);
         }
@@ -837,6 +1099,6 @@ impl Capture {
                 v.VideoProcessorSetStreamRotation(&vp, 0, true, r);
             }
         }
-        Ok(Vp { _en: en, vp, in_size, out_size, format, rotated, input: input.unwrap(), outs, next: 0 })
+        Ok(Vp { _en: en, vp, in_size, out_size, format, rotated, input: input.unwrap(), outs, ext_views: HashMap::new(), next: 0 })
     }
 }

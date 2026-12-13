@@ -1,0 +1,432 @@
+#version 450
+// PyroWave GPU 端 32x32 块熵打包内核：直接生成 v1 码流（本仓库正式优化版）。
+//
+// 流水线位置与核心职责：
+// - 位于编码端最末段（`rdo_resolve.comp` 之后），一次 1D dispatch 打包全帧所有子带的 32x32 块；
+// - 读取每块经 RDO 选定的最终量化档位 `quant[block_index]` 与 `quant.comp` 产出的 `SlotMeta` / `payload` / `SlotStats`，
+//   按需截断低 q 个位平面，重算各 8x8 槽位控制字与活跃掩码，并在全局 v1 码流缓冲中紧凑写出完整数据包：
+//   `[8 B 块头] [2*N B 活跃槽 16-bit 控制字] [1*N B 活跃槽 8-bit qscale] [位平面字节流] [紧致符号位流] [0..3 B 零填充]`。
+//
+// 工作组与调度映射：
+// - `local_size_x = 64`（要求 subgroup size >= 16），1D 调度 `dispatch(ceil(block_count / 4), 1, 1)`；
+// - 每个 workgroup 处理 4 个连续的 32x32 块（`bank = 0..3`），每块分配 1 个 16-lane 簇，
+//   簇内 16 条线程分别对应块内 4x4 排列的 16 个 8x8 槽位，每条线程顺序遍历自身 8x8 槽位内的 8 个 4x2 子块。
+//
+// Binding 与参数布局（无 Push Constants，运行期参数通过 `binding=5` SSBO 传入）：
+// - `binding=0`（slot_meta）：只读 8 B/槽 `SlotMeta(code_word, payload_offset)`；
+// - `binding=1`（quant）：只读每 32x32 块经 RDO 确定的最终量化档位 `q ∈ [0, 15]`；
+// - `binding=2`（meta）：输出每 32x32 块 `BlockMeta(offset_words, payload_words)` 索引表；
+// - `binding=3`（bitstream32 / bitstream16 / bitstream8）：同一输出码流缓冲的 32/16/8-bit 别名视图；
+// - `binding=4`（counter）：`counter[0]` 为全局 32-bit 字分配游标，`counter[1]` 置位表示容量溢出；
+// - `binding=5`（params）：`params[2]=capacity_words`、`params[3]=block_count`、`params[4]=sequence`（4-bit 帧序号）；
+// - `binding=6`（payload）：只读 `quant.comp` 生成的 q=0 符号+位平面暂存缓冲；
+// - `binding=7`（slot_stats）：只读 64 B `SlotStats`（用于 O(1) 读取 `cost[q]` 反推符号位数）；
+// - `binding=8`（base_codes）：只读每 32x32 块的原始 8-bit 频带基础量化码。
+//
+// 与上游参考实现 `orig_pack.comp` 的核心区别：
+// - 调度方式：`pack.comp` 按全帧线性块号 1D 一次调度（每组 4 块），`orig_pack.comp` 按单子带 2D 网格（2x2 个 32x32 块）逐子带调度；
+// - 前缀扫描：`pack.comp` 将 plane_bytes/sign_bits/slot_live 三量打包进单个 uint 仅扫一次 `cluster_scan`，`orig_pack.comp` 分次调用扫描与归约；
+// - 全局分配：`pack.comp` 采用工作组两级合并分配（单组 4 块只做 1 次全局 atomicAdd + 溢出保护），`orig_pack.comp` 每块各自 atomicAdd；
+// - 符号压紧：`pack.comp` 先在私有寄存器按 `findLSB` 稀疏压紧 64 位符号再按 32-bit 字 `atomicOr` 写入 SLM，`orig_pack.comp` 在循环内逐 bit 做 `atomicAnd`/`atomicOr`；
+// - 数据格式：`pack.comp` 适配新版 64 B `SlotStats` 并显式清零块尾 32-bit 对齐填充字节，`orig_pack.comp` 依赖 `constants.h` 与旧版 `BlockStats/QuantStats` 结构体。
+//
+// 关键实现点：
+// 1. `uint8_t` / `uint16_t` 存储缓冲：位平面、控制字、符号按字节/半字直接
+//    写进码流，不需要「先拼 32 位字、再整字拷出」的第二趟；
+// 2. 块级三个统计量（平面字节、符号位、活跃计数）打包进一个 32 位值，
+//    16-lane 前缀和只扫一次，块总量只广播一次；
+// 3. 全局码流偏移按工作组两级分配：4 个块的 lane 15 先把字数交到 shared，
+//    0 号线程向全局计数器申请一次，再在组内做前缀。相比每块一次原子，
+//    1080p 下省约 19 µs；
+// 4. 位平面从 payload 读取，每 8x8 槽起点直接由 `slot_meta.offset` 给出。
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64) in;
+
+const uint CLUSTER = 16u;     // 一个 32x32 块 = 16 个 8x8 槽位
+
+// quant.comp 产出的 8x8 槽位元数据：q=0 控制字与暂存 payload 字节偏移。
+struct SlotMeta {
+    uint code_word;
+    uint offset;
+};
+
+// quant.comp 产出的 64 B 槽位 RD 统计块（此处读取 words[q] 低 16 位码率成本）。
+struct SlotStats {
+    uint words[16];
+};
+
+// 输出给宿主/解包器的 32x32 块索引项（以 32-bit 字为单位）。
+struct BlockMeta {
+    uint offset_words;  // 本块在 bitstream32 中的起始字偏移
+    uint payload_words; // 本块占用的 32-bit 总字数（0 表示整块为空）
+};
+
+layout(std430, binding = 0) readonly buffer SlotMetas { SlotMeta meta[]; } slot_meta;
+layout(std430, binding = 1) readonly buffer Quant { uint quant[]; } quant;
+layout(std430, binding = 2) writeonly buffer Meta { BlockMeta meta[]; } meta;
+// 同一块缓冲的 32 位视图与字节/半字视图：头部用 u32、控制字用 u16、其余按 u8 直写。
+layout(std430, binding = 3) writeonly buffer Bitstream32 { uint data[]; } bitstream32;
+layout(std430, binding = 3) writeonly buffer Bitstream16 { uint16_t data[]; } bitstream16;
+layout(std430, binding = 3) writeonly buffer Bitstream8 { uint8_t data[]; } bitstream8;
+layout(std430, binding = 4) buffer Counter { uint counter[]; } counter;
+layout(std430, binding = 5) readonly buffer Params { uint params[]; } params;
+layout(std430, binding = 6) readonly buffer Payload {
+    layout(offset = 0) uint alloc_counter;
+    layout(offset = 8) uint8_t data[];
+} payload;
+layout(std430, binding = 7) readonly buffer SlotStatsBuf { SlotStats stats[]; } slot_stats;
+layout(std430, binding = 8) readonly buffer BaseCodes { uint codes[]; } base_codes;
+layout(std430, binding = 9) readonly buffer BlockState { uint state[]; } block_state;
+layout(std430, binding = 10) buffer PrevHash { uvec2 hashes[]; } prev_hash;
+
+// 每块 1024 bit 的符号位暂存区（4 块 × 32 字 = 512 B；每 32x32 块最多 1024 个系数符号位）。
+shared uint sign_bank[4][32];
+// 两级分配：4 个簇先在工作组内汇总，再由单一线程向全局计数器申请，
+// 把单地址全局原子数降为 1/4。
+shared uint wg_words[4];
+shared uint wg_base;
+shared uint wg_overflow;
+
+// 把 RDO 选出的量化档 q 作用到 q=0 控制字上（与 CPU `quantize_code_word` 等价）：
+// 先从公共基础位平面 `q_bits`（bits[16..19]）扣除，不够再对低 16 位中 8 个 2-bit 子块额外平面码统一饱和减 1。
+uint quantize_code_word(uint control_word, uint q) {
+    if (q == 0u || control_word == 0u) {
+        return control_word;
+    }
+    uint q_bits = (control_word >> 16u) & 0xfu;
+    uint sub_quant = min(q_bits, q);
+    q_bits -= sub_quant;
+    q -= sub_quant;
+
+    uint word = control_word;
+    if (q != 0u) {
+        // 公共位平面耗尽后，2-bit 字段最多再剥 3 层；将 8 个 2-bit 值拆为“>=1 / >=2 / ==3”三张位平面并整体下移。
+        q = min(q, 3u);
+        uint plane0 = control_word & 0x5555u;
+        uint plane1 = (control_word & 0xaaaau) >> 1u;
+        uint plane2 = plane0 & plane1;
+        while (q != 0u) {
+            plane0 = plane1;
+            plane1 = plane2;
+            plane2 = 0u;
+            q--;
+        }
+        // 只保留“当前层为 1 且下一层为 0”的位，再与下一层拼回控制字。
+        plane0 &= ~plane1;
+        uint new_control = plane0 | (plane1 << 1u);
+        word = (word & ~0xffffu) | (new_control & 0xffffu);
+    }
+    return (word & ~(0xfu << 16u)) | (q_bits << 16u);
+}
+
+// 修改基础量化码的指数域：低 3 位尾数、高 5 位指数；步长乘以 2^q 对应编码指数减 q（下限 0）。
+uint modify_quant_code(uint code, uint q) {
+    int e = max(int((code >> 3u) & 0x1fu) - int(q), 0);
+    return (code & 7u) | (uint(e) << 3u);
+}
+
+// 16-lane 簇内的 inclusive 前缀和（4 步 Hillis-Steele 树扫描）。
+//
+// 注意：GLSL 的 `subgroupClusteredAdd` 是**归约**（返回簇内总和），不是
+// 扫描；前缀必须用 `subgroupShuffleUp` 自己做，和原版 PyroWave 的做法一致。
+uint cluster_scan(uint value) {
+    uint v = value;
+    uint lane = gl_SubgroupInvocationID & 15u;
+    for (uint i = 1u; i < 16u; i <<= 1u) {
+        uint up = subgroupShuffleUp(v, i);
+        v += (lane >= i) ? up : 0u;
+    }
+    return v;
+}
+
+// 从 subgroupBallot 结果里取出「本 16-lane 簇」对应的 16 位活跃槽位掩码（兼容 SIMD16/32/64）。
+uint cluster_ballot(uvec4 b, uint offset) {
+    uint word = (gl_SubgroupSize >= 64u && offset >= 32u) ? b.y : b.x;
+    return gl_SubgroupSize >= 32u ? bitfieldExtract(word, int(offset & 31u), 16) : (word & 0xffffu);
+}
+
+// 闭式求 8 个 2 位字段之和：Σv = Σ(bit0) + 2·Σ(bit1)。
+// 原版用 `bitCount` 闭式求平面数，这里同理——避免 8 次迭代的循环。
+uint sum_fields(uint word) {
+    uint x = word & 0xffffu;
+    return uint(bitCount(x & 0x5555u)) + 2u * uint(bitCount((x >> 1u) & 0x5555u));
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint block_index = gid >> 4u;                  // 当前线程所属的全局 32x32 块号
+    uint slot = gid & 15u;                         // 0..15：块内 8x8 槽位（行优先）
+    uint cluster = gl_SubgroupInvocationID & ~15u; // 本簇在子组内的起始 lane
+    uint lane_in_cluster = gl_SubgroupInvocationID & 15u;
+    uint bank = (gid >> 4u) & 3u;                  // 0..3：本工作组 4 个块各自的共享内存 bank 索引
+
+    uint capacity_words = params.params[2];
+    uint block_count = params.params[3];
+    uint sequence = params.params[4];
+    bool is_delta = params.params[5] != 0u;
+    bool in_range = block_index < block_count;
+    uint st = in_range ? block_state.state[block_index] : 0u; // 0=SKIP, 1=UPDATE(prev empty), 2=CLEAR, 3=UPDATE(prev nonempty)
+    bool is_update = (st & 1u) != 0u;
+    bool prev_emitted = st >= 2u;
+
+    // A) 解析本 8x8 槽位在最终档位 q 下的控制字、位平面字节数与符号位数。
+    uint q = 0u;
+    uint raw = 0u;
+    uint payload_offset = 0u;
+    uint code = 0u;
+    uint qscale = 0u;
+    uint plane_bytes = 0u;
+    uint sign_bits = 0u;
+    uint slot_live = 0u;
+    if (in_range && is_update) {
+        uint record = block_index * 16u + slot;
+        q = quant.quant[block_index];
+        SlotMeta sm = slot_meta.meta[record];
+        raw = sm.code_word;
+        payload_offset = sm.offset;
+        code = quantize_code_word(raw, q);
+        slot_live = (code & 0xffffu) != 0u ? 1u : 0u;
+        qscale = (code >> 16u) & 0xffu;
+        uint out_q = slot_live != 0u ? ((code >> 16u) & 0xfu) : 0u;
+        plane_bytes = 8u * out_q + sum_fields(code);
+        if (slot_live != 0u) {
+            // quant 阶段按同一公式算过 cost[q] = 8*平面字节 + 符号位数，存于 words[q] 低 16 位。
+            uint cost = slot_stats.stats[record].words[min(q, 15u)] & 0xffffu;
+            if (cost >= 8u * plane_bytes) {
+                sign_bits = cost - 8u * plane_bytes;
+            }
+        }
+    }
+
+    // B) 16-lane 簇内的前缀和与块汇总：全部是硬件子组指令。
+    //    三个量打成一个 32 位值只扫一次：
+    //    低 12 位 plane_bytes（16 槽总计 ≤ 2304），
+    //    12..22 位 sign_bits（≤ 1024，占 11 位），
+    //    24..28 位 active 计数（≤ 16）。
+    //    字段之间留了空位，前缀相加不会互相进位。
+    uint packed = plane_bytes | (sign_bits << 12u) | (slot_live << 24u);
+    uint packed_scan = cluster_scan(packed);
+    uint plane_scan = packed_scan & 0xfffu;
+    uint sign_scan = (packed_scan >> 12u) & 0x7ffu;
+    uint act_scan = packed_scan >> 24u;
+    // 整簇总量只需要一次广播（从簇末 lane 15 取出）。
+    uint packed_total = subgroupShuffle(packed_scan, cluster | 15u);
+    uint nactive = packed_total >> 24u;
+    uint plane_total = packed_total & 0xfffu;
+    uint sign_total = (packed_total >> 12u) & 0x7ffu;
+    uint rank = act_scan - slot_live;             // 本槽位之前的 slot_live 数（用于紧凑写入控制字/qscale）
+    uint plane_start = plane_scan - plane_bytes;  // 本槽位之前的位平面字节数
+    uint sign_start = sign_scan - sign_bits;      // 本槽位在块符号位流中的起始 bit 偏移
+
+    uint sign_bytes = (sign_total + 7u) / 8u;
+    // 8 B 块头 + 每 active 槽 3 B（2 B 控制字 + 1 B qscale）+ 位平面 + 符号位，补齐到 32 位字。
+    // - UPDATE 且非空：按实际字节打包；
+    // - CLEAR，或增量帧下 UPDATE 被 RDO 裁空：发 8 B 显式清零头（words=2, ballot=0）防残影；
+    // - SKIP 或全量帧空块：不占码流空间（words=0）。
+    uint raw_bytes = 8u + 3u * nactive + plane_total + sign_bytes;
+    bool pruned_to_empty = in_range && is_update && (nactive == 0u);
+    bool emit_clear = in_range && (st == 2u || (pruned_to_empty && is_delta && prev_emitted));
+    uint words = 0u;
+    if (in_range && is_update && nactive != 0u) {
+        words = (raw_bytes + 3u) / 4u;
+    } else if (emit_clear) {
+        words = 2u;
+    }
+    if (pruned_to_empty && lane_in_cluster == 15u) {
+        // 本块被 RDO 裁空：保留 63-bit 满质量内容指纹，仅把 bit0 (emitted_nonempty) 清回 0，
+        // 避免下一帧静止微弱块重复进入 UPDATE/CLEAR 乒乓循环。
+        prev_hash.hashes[block_index].y &= ~1u;
+    }
+
+    // C) 两级全局码流偏移分配：4 个簇的 lane 15 汇总字数到 shared，0 号线程一次性向全局计数器申请，
+    //    校验缓冲容量并在溢出时置 `counter[1]`，再按组内前缀拆分各块起点，显著缓解高并发原子争用。
+    if (lane_in_cluster == 15u) {
+        wg_words[bank] = in_range ? words : 0u;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        uint total = wg_words[0] + wg_words[1] + wg_words[2] + wg_words[3];
+        uint reserved = 0u;
+        if (total != 0u) {
+            reserved = atomicAdd(counter.counter[0], total);
+            if (reserved + total > capacity_words) {
+                atomicOr(counter.counter[1], 1u);
+                wg_overflow = 1u;
+            } else {
+                wg_overflow = 0u;
+            }
+        } else {
+            wg_overflow = 0u;
+        }
+        wg_base = reserved;
+    }
+    barrier();
+    uint base = wg_base;
+    for (uint b = 0u; b < 3u; ++b) {
+        if (bank > b) {
+            base += wg_words[b];
+        }
+    }
+    if (wg_overflow != 0u) {
+        words = 0u;
+    }
+    if (lane_in_cluster == 15u && in_range) {
+        meta.meta[block_index] = BlockMeta(base, words);
+    }
+    // 整块为空时不占码流空间；但后面的 barrier 必须由所有线程执行，
+    // 所以这里只置标志、不提前 return（子组/工作组屏障分歧是未定义行为）。
+    bool work = in_range && words != 0u;
+
+    uint group_base = base * 4u; // 本块 payload 的起始字节偏移
+    uint plane_off = 8u + 3u * nactive;
+    uint sign_off = plane_off + plane_total;
+
+    // D) 仅对有符号位的非空块清零所需的 SLM 字数；空块跳过清零。
+    //    subgroupBarrier 放在分支外，确保 SIMD32 下全子组一致到达。
+    if (work && sign_bytes != 0u) {
+        uint sign_words = (sign_bytes + 3u) >> 2u;
+        for (uint i = lane_in_cluster; i < sign_words; i += 16u) {
+            sign_bank[bank][i] = 0u;
+        }
+    }
+    subgroupBarrier();
+
+    // E) 写出 8 B 块头与尾部对齐零填充：lane 15 用 32 位视图写两个头字。
+    //    subgroupBallot 必须在簇内一致的路径上执行，否则只会统计当前 active 的 lane。
+    uvec4 ballot = subgroupBallot(slot_live != 0u);
+    uint vote = cluster_ballot(ballot, cluster);
+    if (work && lane_in_cluster == 15u) {
+        if (emit_clear) {
+            bitstream32.data[base] = (2u << 16u) | (sequence << 28u);
+            bitstream32.data[base + 1u] = (block_index << 8u);
+        } else {
+            bitstream32.data[base] = vote | (words << 16u) | (sequence << 28u);
+            bitstream32.data[base + 1u] =
+                modify_quant_code(base_codes.codes[block_index], q) | (block_index << 8u);
+            // 块尾补齐到 32 位字的填充字节必须写零：字节直写不会自动补零，
+            // 否则会残留上一帧同一位置的数据。
+            for (uint p = raw_bytes; p < words * 4u; ++p) {
+                bitstream8.data[group_base + p] = uint8_t(0u);
+            }
+        }
+    }
+
+    // F) 拷贝有效位平面、写出槽位控制字/qscale，并把非零系数的符号位压紧后并入 sign_bank。
+    if (work && slot_live != 0u) {
+        uint sig_lo = 0u;
+        uint sig_hi = 0u;
+        uint slot_signs_lo = 0u;
+        uint slot_signs_hi = 0u;
+        uint out_q = (code >> 16u) & 0xfu;
+        uint in_q = (raw >> 16u) & 0xfu;
+        uint in_off = payload_offset;
+        uint out_off = group_base + plane_off + plane_start;
+        // 顺序遍历本 8x8 槽位内的 8 个 4x2 子块：只拷贝最高的 out_planes 个位平面，
+        // 同时逐字节按位或出非零掩码 `sum`（任意保留位平面为 1 则该系数未被量化归零，需要写出符号位）。
+        for (uint sub = 0u; sub < 8u; ++sub) {
+            uint in_planes = in_q + ((raw >> (2u * sub)) & 0x3u);
+            uint out_planes = out_q + ((code >> (2u * sub)) & 0x3u);
+            if (out_planes != 0u) {
+                uint sign_byte = uint(payload.data[in_off]);
+                uint sum = 0u;
+                for (uint j = 0u; j < out_planes; ++j) {
+                    uint8_t byte = payload.data[in_off + 1u + j];
+                    sum |= uint(byte);
+                    bitstream8.data[out_off + j] = byte;
+                }
+                if (sub < 4u) {
+                    slot_signs_lo |= sign_byte << (8u * sub);
+                    sig_lo |= sum << (8u * sub);
+                } else {
+                    slot_signs_hi |= sign_byte << (8u * (sub - 4u));
+                    sig_hi |= sum << (8u * (sub - 4u));
+                }
+                out_off += out_planes;
+            }
+            if (in_planes != 0u) {
+                in_off += in_planes + 1u;
+            }
+        }
+
+        // 控制字按 slot_live rank 紧凑存放，qscale 段紧跟其后。
+        // 16 位控制字用一条 u16 存储写出（组内偏移 8 + 2*rank，2 B 对齐）。
+        bitstream16.data[(group_base >> 1u) + 4u + rank] = uint16_t(code & 0xffffu);
+        bitstream8.data[group_base + 8u + 2u * nactive + rank] = uint8_t(qscale);
+
+        // 符号位：按有效掩码做 findLSB 稀疏遍历，低/高 32 位各自无分支压紧成连续位流 (acc0, acc1)，
+        // 避免固定 64 步嵌套分支循环带来的指令膨胀与 SIMD 发散。
+        uint acc0 = 0u;
+        uint acc1 = 0u;
+        uint pos = 0u;
+        uint m = sig_lo;
+        while (m != 0u) {
+            int bit = findLSB(m);
+            m &= m - 1u;
+            acc0 |= bitfieldExtract(slot_signs_lo, bit, 1) << pos;
+            pos++;
+        }
+        uint hi_acc = 0u;
+        uint hi_pos = 0u;
+        m = sig_hi;
+        while (m != 0u) {
+            int bit = findLSB(m);
+            m &= m - 1u;
+            hi_acc |= bitfieldExtract(slot_signs_hi, bit, 1) << hi_pos;
+            hi_pos++;
+        }
+        if (pos == 0u) {
+            acc0 = hi_acc;
+        } else if (pos < 32u) {
+            acc0 |= hi_acc << pos;
+            acc1 = hi_acc >> (32u - pos);
+        } else {
+            acc1 = hi_acc;
+        }
+
+        // 按本槽起始 bit 偏移 `sign_start` 移位对齐到至多 3 个连续 32 位字并原子或进 SLM；
+        // 跳过全零字以减少不必要的 SLM 原子竞争。
+        uint word_index = sign_start >> 5u;
+        uint shift = sign_start & 31u;
+        if (shift == 0u) {
+            if (acc0 != 0u) {
+                atomicOr(sign_bank[bank][word_index], acc0);
+            }
+            if (acc1 != 0u) {
+                atomicOr(sign_bank[bank][word_index + 1u], acc1);
+            }
+        } else {
+            uint w0 = acc0 << shift;
+            uint w1 = (acc0 >> (32u - shift)) | (acc1 << shift);
+            uint w2 = acc1 >> (32u - shift);
+            if (w0 != 0u) {
+                atomicOr(sign_bank[bank][word_index], w0);
+            }
+            if (w1 != 0u) {
+                atomicOr(sign_bank[bank][word_index + 1u], w1);
+            }
+            if (w2 != 0u) {
+                atomicOr(sign_bank[bank][word_index + 2u], w2);
+            }
+        }
+    }
+    // 一个 bank 只被本簇访问，子组屏障足够；不做工作组级同步。
+    subgroupBarrier();
+
+    // G) 符号区按字节拷出到全局码流；16 个槽位轮流覆盖 sign_bytes 个字节。
+    if (work) {
+        for (uint i = lane_in_cluster; i < sign_bytes; i += 16u) {
+            bitstream8.data[group_base + sign_off + i] =
+                uint8_t(sign_bank[bank][i >> 2u] >> ((i & 3u) * 8u));
+        }
+    }
+}

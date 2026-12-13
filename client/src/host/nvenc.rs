@@ -1140,10 +1140,15 @@ impl NvencEncoder {
         }
     }
 
-    pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+    pub fn submit(
+        &self,
+        tex: &ID3D11Texture2D,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         let t0 = Instant::now();
-        let submit_us = now_us();
 
         let now_idx = st.frame_idx;
         let reg_ptr = if let Some((_, r, used)) = st.sess.registered.iter_mut().find(|(t, _, _)| t.as_raw() == tex.as_raw()) {
@@ -1266,9 +1271,19 @@ impl NvencEncoder {
         if key {
             self.stats.keyframes.fetch_add(1, Relaxed);
         }
-        self.stats.encode_us_sum.fetch_add(now_us().saturating_sub(submit_us), Relaxed);
+        let enc_done_us = now_us();
+        let encode_us = enc_done_us.saturating_sub(enc_in_us);
+        self.stats.encode_us_sum.fetch_add(encode_us, Relaxed);
         let id = self.next_id.fetch_add(1, Relaxed);
-        (self.out)(Encoded { data, key, capture_us: (out_ts / 10).max(0) as u64, id });
+        (self.out)(Encoded {
+            data,
+            key,
+            capture_us: (out_ts / 10).max(0) as u64,
+            id,
+            encode_us: encode_us.min(u32::MAX as u64) as u32,
+            enc_done_us,
+            cap_wait_us,
+        });
         Ok(())
     }
 }

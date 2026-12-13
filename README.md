@@ -26,7 +26,7 @@
 | 发现 | UDP 广播列出局域网里的设备；可以记住密码，一键连接 |
 | 分辨率 | 原生、4K、1944p、1800p、2K、1080p、720p。按被控端屏幕比例适配，不放大；窗口模式下流的尺寸跟着窗口走 |
 | 帧率 | 30 / 60 / 90 / 120 / 144，命令行可以给任意值 |
-| 编码 | 自动（4K 及以上或开启 4:4:4 时用 HEVC，其余 H.264）/ H.264 / HEVC；可选「4:4:4 清晰文字（办公/代码）」模式（需双方硬件支持） |
+| 编码 | 自动（4K 及以上或开启 4:4:4 时用 HEVC，其余 H.264）/ H.264 / HEVC；可选「4:4:4 清晰文字（办公/代码）」模式（需双方硬件支持）；Windows 两端可实验 PyroWave CPU / GPU (Vulkan) 编码（4:2:0） |
 | 画质 | 流畅 / 高清 / 超清 / 原画，或者自定义码率 2–400 Mbit/s |
 | 多显示器 | 会话窗口里每块屏一个标签，点一下原地切过去 |
 | 声音 | 被控端的系统声音，48 kHz 立体声，5 ms 一包 |
@@ -330,7 +330,7 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 ```
 
 常用参数：`--res native|4k|1944p|1800p|2k|1080p|720p`、`--width W --height H`、`--fps N`、`--bitrate KBPS`、
-`--codec auto|h264|hevc`、`--display ID`、`--no-audio`、`--no-clipboard`、`--cursor-in-video`、`--fullscreen`、`--vsync`、
+`--codec auto|h264|hevc|pyrowave|pyrowave-gpu`、`--display ID`、`--no-audio`、`--no-clipboard`、`--cursor-in-video`、`--fullscreen`、`--vsync`、
 `--discover`（列出局域网里的被控端）、`--headless --seconds N --dump FILE`。没给 `--password` 时用主窗口里记住的密码。
 完整说明见 `uulan --help`。
 

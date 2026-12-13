@@ -1,0 +1,293 @@
+#version 450
+// PyroWave 8x8 块自适应量化 + 16 档率失真（RD）曲线统计内核（零 SLM、零 workgroup barrier）。
+//
+// 流水线位置与核心职责：
+// - 位于编码端中段（dwt 之后、rdo_analyze 与 pack 之前），按子带逐个调度；
+// - 对每个 8x8 槽位完成：频带基础量化 → 4-bit 块自适应增益缩放 → 死区截断（dead-zone `trunc(|x|)`）→
+//   生成控制字（control_word）与 q=0 位平面/符号暂存载荷（payload）→ 计算 q=0..qmax 及整槽丢弃档的
+//   码率成本与重建失真曲线（写入 `SlotStats` 供 RDO 搜索最优量化档位）。
+//
+// 工作组与调度映射：
+// - `local_size_x = 128`（要求 subgroup size >= 8，支持 16/32/64），2D 调度 `dispatch(bx32, by32, 1)`；
+// - 一个 workgroup 覆盖一个 32x32 宏观块 = 16 个 8x8 槽位（行优先 4x4）× 8 个 4x2 子块（8-lane 簇）；
+// - 每条线程持有一个 4x2 子块的 8 个系数（存放在寄存器 `v0`/`v1` 中），全过程仅使用子组簇内操作。
+//
+// Binding 与 Push Constants 布局：
+// - `binding=0`（uBand）：当前子带只读 2D 纹理采样器（越界由 border=0 采样器自动补零）；
+// - `binding=1`（slot_meta）：输出每 8x8 槽位 8 B 元数据（`code_word` + `payload` 起始字节偏移）；
+// - `binding=2`（payload）：全局暂存字节缓冲，offset=0 为原子分配计数器，offset=8 起存放各活跃子块的
+//   [1 B 符号字节 + planes B 从高位到低位的位平面字节]；
+// - `binding=3`（slot_stats）：输出每 8x8 槽位 64 B `SlotStats`（16 个 uint 对应各量化档位的 cost 与 fp16 dist）；
+// - Push Constants（Registers）：子带尺寸 `bw/bh`、8x8 块数 `bx8/by8`、32x32 横向块数 `bx32`、
+//   全局 32x32 块起始编号 `block32_start`、频带基础量化分辨率 `quant_resolution`（1/step）、
+//   子带 RDO 权重 `rdo_scale`、采样倒数分辨率 `inv_res`。
+//
+// 关键实现要点：
+// 1. 2 条 textureGatherOffset 读本 4x2 子块并乘频带基础分辨率；
+// 2. 8-lane subgroupClusteredMax 求槽位最大值与 4 位块自适应缩放；
+// 3. 空槽仅写 8 B SlotMeta + 4 B num_planes，全子组为空时立刻提前返回；
+// 4. 子组级合并 payload 分配：一个 subgroup（2 或 4 个槽位）只发一次全局 atomicAdd，
+//    不需要任何 shared 内存或工作组 barrier；
+// 5. q = 1..msb 融合计算成本与失真：8 个 lane 各自在寄存器内用整数移位 `mag >> q`
+//    算 8 系数误差后 8-lane 树归约，直接写回有效档位（q > msb 零写入）。
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+const uint SUB = 8u; // 每个 8x8 槽位划分为 8 个 4x2 子块 = 8 个连续 lane
+
+// 4 位块自适应缩放的精确 IEEE-754 f32 倒数表：1.0 / (code / 8.0 + 0.25)。
+// 编码端乘以该表把槽位最大幅值拉满到 2^e 边界以充分利用位平面动态范围，解码端对应乘以 (code/8 + 0.25) 还原。
+const float INV_QUANT_SCALE[16] = float[16](
+    4.0, 2.66666675, 2.0, 1.60000002,
+    1.33333337, 1.14285719, 1.0, 0.888888896,
+    0.800000012, 0.727272749, 0.666666687, 0.615384638,
+    0.571428597, 0.533333361, 0.5, 0.470588237
+);
+
+// 8x8 槽位元数据（8 B）：
+// - code_word: bits[0..15]=8×2-bit 子块额外平面码, bits[16..19]=4-bit 公共平面数 quality, bits[20..23]=4-bit scale_code；
+// - offset   : 该槽位在 payload.data[] 中的起始字节偏移。
+struct SlotMeta {
+    uint code_word;
+    uint offset;
+};
+
+// 64 B 单缓存行对齐统计块（单 SSBO、全 32-bit 对齐写）：
+// - words[0]  : (num_planes << 16) | cost[0]（q=0 失真恒为 0.0，高 16 位存 num_planes）
+// - words[q]  : (f16(dist[q]) << 16) | cost[q]（q = 1..qmax）
+// - words[np] : (f16(discard_dist) << 16) | 0（1 <= num_planes <= 15 时整槽丢弃档）
+struct SlotStats {
+    uint words[16];
+};
+
+layout(set = 0, binding = 0) uniform sampler2D uBand;
+layout(std430, binding = 1) writeonly buffer SlotMetas { SlotMeta meta[]; } slot_meta;
+layout(std430, binding = 2) buffer Payload {
+    layout(offset = 0) uint alloc_counter; // 全局字节分配游标（供子组合并 atomicAdd）
+    layout(offset = 8) uint8_t data[];     // q=0 符号字节 + 位平面字节暂存区
+} payload;
+layout(std430, binding = 3) writeonly buffer SlotStatsBuf { SlotStats stats[]; } slot_stats;
+
+layout(push_constant) uniform Registers {
+    uint bw;               // 子带像素宽
+    uint bh;               // 子带像素高
+    uint bx8;              // 子带横向 8x8 槽位数 ceil(bw/8)
+    uint by8;              // 子带纵向 8x8 槽位数 ceil(bh/8)
+    uint bx32;             // 子带横向 32x32 块数 ceil(bw/32)
+    uint block32_start;    // 本子带在全帧线性 32x32 块表中的起始偏移
+    float quant_resolution;// 频带基础量化分辨率（即基础量化步长的倒数 1/base_quant）
+    float rdo_scale;       // 子带能量/视觉权重（将量化平方误差折算为全局可比失真）
+    vec2 inv_res;          // 1.0 / vec2(bw, bh)
+} pc;
+
+// 8-lane 确定性二叉树浮点归约：((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))，与 CPU `block.rs` 顺序一致。
+float cluster_add8f(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void main() {
+    uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint slot = lid >> 3u; // 0..15：本 32x32 块内的 8x8 槽位（行优先）
+    uint sub = lid & 7u;   // 0..7：槽位内的 4x2 子块（sub>>2 选左右 4 列，sub&3 选上下 4 行对）
+
+    uint gx = gl_WorkGroupID.x * 4u + (slot & 3u);
+    uint gy = gl_WorkGroupID.y * 4u + (slot >> 2u);
+    bool in_range = gx < pc.bx8 && gy < pc.by8;
+
+    // 1) 单次算 uv + 2 条 textureGatherOffset 读本 4x2 子块（越界由 border_sampler 自动补 0），
+    //    并乘以频带基础量化分辨率 `quant_resolution`。
+    //    v0 覆盖左侧 2x2，v1 覆盖右侧 2x2，分量重排 `.wxzy` 对应 (0,0),(0,1),(1,0),(1,1)。
+    uint px0 = gx * 8u + 4u * (sub >> 2u);
+    uint py0 = gy * 8u + 2u * (sub & 3u);
+    vec2 uv = vec2(float(px0), float(py0)) * pc.inv_res;
+    vec4 v0 = textureGatherOffset(uBand, uv, ivec2(1, 1)).wxzy * pc.quant_resolution;
+    vec4 v1 = textureGatherOffset(uBand, uv, ivec2(3, 1)).wxzy * pc.quant_resolution;
+
+    vec4 av0 = abs(v0);
+    vec4 av1 = abs(v1);
+    vec4 m4 = max(av0, av1);
+    vec2 m2 = max(m4.xy, m4.zw);
+    float local_max = max(m2.x, m2.y);
+
+    // 2) 4 位块自适应缩放：先在 8 个子块间归约出槽位最大幅值 `max_scaled`；
+    //    若 max < 1（全部落入死区），使用恒等码 6（quant_scale = 1.0）；
+    //    否则选取最小整数步进 `scale_code`，使缩放后峰值紧贴 2^e - 0.25，避免最高位平面浪费。
+    float max_scaled = subgroupClusteredMax(local_max, SUB);
+    uint scale_code = 6u;
+    float quant_scale = 1.0;
+    if (max_scaled >= 1.0) {
+        // max_scaled - 0.25 >= 0.75，恒为正规正数，直接读指数域，无分支。
+        int e = int((floatBitsToUint(max_scaled - 0.25) >> 23u) & 0xffu) - 126;
+        float target_max = exp2(float(e)) - 0.25;
+        if (target_max > 0.0) {
+            float inv_scale = max_scaled / target_max;
+            scale_code = uint(clamp(ceil((inv_scale - 0.25) * 8.0), 0.0, 15.0));
+            quant_scale = INV_QUANT_SCALE[scale_code];
+        }
+    }
+    v0 *= quant_scale;
+    v1 *= quant_scale;
+    av0 = abs(v0);
+    av1 = abs(v1);
+
+    // 3) 死区量化（dead-zone）：对缩放后的绝对值向零截断 `trunc(|v|)`，(-1, 1) 区间全部归零，
+    //    再统计子块峰值 `sub_max` 与 8x8 槽位峰值 `max_mag`。
+    uvec4 m0 = uvec4(trunc(min(av0, vec4(4294967040.0))));
+    uvec4 m1 = uvec4(trunc(min(av1, vec4(4294967040.0))));
+    uvec4 um4 = max(m0, m1);
+    uvec2 um2 = max(um4.xy, um4.zw);
+    uint sub_max = max(um2.x, um2.y);
+    uint max_mag = subgroupClusteredMax(sub_max, SUB);
+
+    uint block_index = pc.block32_start + gl_WorkGroupID.y * pc.bx32 + gl_WorkGroupID.x;
+    uint out_index = block_index * 16u + slot;
+    bool active_slot = (max_mag != 0u) && in_range;
+
+    // 空槽仅写 8 B SlotMeta + 4 B words[0]=0；全子组为空直接返回。
+    if (!active_slot && sub == 0u && in_range) {
+        slot_meta.meta[out_index] = SlotMeta(0u, 0u);
+        slot_stats.stats[out_index].words[0] = 0u;
+    }
+    if (subgroupAll(!active_slot)) {
+        return;
+    }
+
+    // 4) 构造 24-bit 有效控制字与 q=0 位平面字节数，再在子组内一次性合并申请 payload 空间（0 SLM / 0 barrier）：
+    //    - 若 max_mag >= 8（msb >= 3），提取公共基础位平面数 quality = msb - 2，
+    //      每个 4x2 子块只需用 2 bit（plane_code ∈ 0..3）编码超出 quality 的高位平面数；
+    //    - 拼装 code_word = (scale_code << 20) | (quality << 16) | Σ(plane_code << (2*sub))；
+    //    - 每个非零子块在 payload 中占 1 字节符号 + `planes` 字节位平面。
+    uint msb = active_slot ? uint(findMSB(max_mag)) : 0u;
+    uint quality = (active_slot && max_mag >= 8u) ? (msb - 2u) : 0u;
+    uint shifted = active_slot ? (sub_max >> quality) : 0u;
+    uint plane_code = shifted > 0u ? (uint(findMSB(shifted)) + 1u) : 0u;
+    uint packed_fields = subgroupClusteredAdd(active_slot ? (plane_code << (2u * sub)) : 0u, SUB);
+    uint code_word = (quality << 16u) | ((scale_code & 0xfu) << 20u) | packed_fields;
+
+    uint planes = active_slot ? (quality + plane_code) : 0u;
+    uint sub_bytes = planes != 0u ? (planes + 1u) : 0u;
+    // 8-lane 簇内 inclusive 前缀和算出本 4x2 子块在当前 8x8 槽位 payload 中的局部字节偏移 `local_off`。
+    uint scan = sub_bytes;
+    for (uint i = 1u; i < 8u; i <<= 1u) {
+        uint up = subgroupShuffleUp(scan, i);
+        scan += (sub >= i) ? up : 0u;
+    }
+    uint local_off = scan - sub_bytes;
+
+    // 各活跃槽位的最后一个 lane（sub==7）携带整槽字节数，在 subgroup 内做一次前缀和并由 lane 0 统一 atomicAdd。
+    uint slot_total = (sub == 7u && active_slot) ? scan : 0u;
+    uint sg_scan = subgroupInclusiveAdd(slot_total);
+    uint sg_total = subgroupShuffle(sg_scan, gl_SubgroupSize - 1u);
+    uint sg_base = 0u;
+    if (gl_SubgroupInvocationID == 0u && sg_total != 0u) {
+        sg_base = atomicAdd(payload.alloc_counter, sg_total);
+    }
+    sg_base = subgroupShuffle(sg_base, 0u);
+    uint slot_base = sg_base + subgroupShuffle(sg_scan - slot_total, gl_SubgroupInvocationID | 7u);
+
+    // 后续仅使用 8-lane 簇内指令，空槽（8 lane 一致）可在此直接退出。
+    if (!active_slot) {
+        return;
+    }
+
+    // 5) 写出 q=0 元数据与码率成本（q=0 的平面字节数即 planes，无需额外循环；cost = 8*平面字节 + 非零符号位数）。
+    uint sign_bits0 = uint(m0.x != 0u) + uint(m0.y != 0u) + uint(m0.z != 0u) + uint(m0.w != 0u)
+                    + uint(m1.x != 0u) + uint(m1.y != 0u) + uint(m1.z != 0u) + uint(m1.w != 0u);
+    uint total0 = subgroupClusteredAdd(planes | (sign_bits0 << 16u), SUB);
+    uint num_planes = min(msb + 1u, 255u);
+    if (sub == 0u) {
+        slot_meta.meta[out_index] = SlotMeta(code_word, slot_base);
+        uint pb0 = total0 & 0xffffu;
+        uint sb0 = total0 >> 16u;
+        slot_stats.stats[out_index].words[0] = (num_planes << 16u) | (pb0 * 8u + sb0);
+    }
+
+    // 6) 融合循环计算 q = 1..qmax 的码率成本与重建失真：
+    //    - 右移 `m >> q` 等价于步长放大 2^q，重建值按非零中点 `(qm + 0.5) * 2^q`（与 dequant 一致），零值保持 0；
+    //    - 将量化域平方误差乘以 `rdo_scale / (quant_resolution * quant_scale)^2` 还原至加权原信号域，
+    //      打包为 fp16 写入 words[q] 高 16 位，低 16 位存 bit 成本（8*plane_bytes + sign_bits）。
+    float overall = pc.quant_resolution * quant_scale;
+    float inv_quant = overall > 0.0 ? 1.0 / overall : 0.0;
+    float factor = pc.rdo_scale * inv_quant * inv_quant;
+
+    uint qmax = min(msb, 15u);
+    for (uint q = 1u; q <= qmax; ++q) {
+        uvec4 qm0 = m0 >> q;
+        uvec4 qm1 = m1 >> q;
+        bvec4 nz0 = notEqual(qm0, uvec4(0u));
+        bvec4 nz1 = notEqual(qm1, uvec4(0u));
+        uint sign_bits = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
+                       + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+
+        float scale_q = exp2(float(q));
+        vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + 0.5) * scale_q, nz0);
+        vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + 0.5) * scale_q, nz1);
+        vec4 err0 = av0 - rec0;
+        vec4 err1 = av1 - rec1;
+        vec4 sq0 = err0 * err0;
+        vec4 sq1 = err1 * err1;
+        float lane_err = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
+
+        // 统计右移 q 位后本 4x2 子块剩余需要编码的位平面字节数（与 quantize_code_word 规则严格一致）。
+        uint b4 = sub_max >> q;
+        int msb_shift = int(msb) - int(q);
+        uint early = b4 > 0u ? 1u : 0u;
+        if (msb_shift >= 3) {
+            uint sub_quality = uint(msb_shift - 2);
+            early = sub_quality + 1u;
+            b4 >>= sub_quality;
+        }
+        if (b4 > 0u) {
+            early += uint(findMSB(b4)) + 1u;
+        }
+        uint plane_bytes = early > 0u ? early - 1u : 0u;
+
+        uint total_c = subgroupClusteredAdd(plane_bytes | (sign_bits << 16u), SUB);
+        float total_d = cluster_add8f(lane_err);
+        if (sub == 0u) {
+            uint pb = total_c & 0xffffu;
+            uint sb = total_c >> 16u;
+            uint d_hi = packHalf2x16(vec2(0.0, min(total_d * factor, 60000.0)));
+            slot_stats.stats[out_index].words[q] = d_hi | (pb * 8u + sb);
+        }
+    }
+
+    // 7) 整槽丢弃失真（q = msb + 1，全部系数置零，位于 words[num_planes] 高 16 位，低 16 位 cost=0）。
+    if (num_planes <= 15u) {
+        vec4 sq0 = v0 * v0;
+        vec4 sq1 = v1 * v1;
+        float lane_e = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
+        float total_e = cluster_add8f(lane_e);
+        if (sub == 0u) {
+            slot_stats.stats[out_index].words[num_planes] =
+                packHalf2x16(vec2(0.0, min(total_e * factor, 60000.0)));
+        }
+    }
+
+    // 8) 写出 q=0 的符号字节与 MSB→LSB 位平面到 payload 暂存区，供后续 pack.comp 按最终 RDO 选定的 q 截取高位平面。
+    if (planes != 0u) {
+        uvec4 s0 = uvec4(lessThan(v0, vec4(0.0))) << uvec4(0u, 1u, 2u, 3u);
+        uvec4 s1 = uvec4(lessThan(v1, vec4(0.0))) << uvec4(4u, 5u, 6u, 7u);
+        uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+        uint dst = slot_base + local_off;
+        payload.data[dst++] = uint8_t(s);
+        for (int p = int(planes) - 1; p >= 0; --p) {
+            uvec4 b0 = ((m0 >> uint(p)) & 1u) << uvec4(0u, 1u, 2u, 3u);
+            uvec4 b1 = ((m1 >> uint(p)) & 1u) << uvec4(4u, 5u, 6u, 7u);
+            uint byte = b0.x | b0.y | b0.z | b0.w | b1.x | b1.y | b1.z | b1.w;
+            payload.data[dst++] = uint8_t(byte);
+        }
+    }
+}

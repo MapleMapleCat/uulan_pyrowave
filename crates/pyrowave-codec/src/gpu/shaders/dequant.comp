@@ -1,0 +1,270 @@
+#version 450
+// PyroWave GPU 端 v1 码流熵解码 + 反量化内核（128 线程 + 32-bit 批量位平面加载 + 2D Tiled Image）。
+//
+// 流水线位置与核心职责：
+// - 位于解码端最前端（idwt 之前），按子带逐个调度；
+// - 读取 v1 块数据包（8 B 块头 + 活跃槽 16-bit 控制字 + 8-bit qscale + 位平面字节流 + 紧致符号位流），
+//   还原整数幅值，执行中点反量化 `(mag + 0.5) * base_quant * quant_scale` 并施加符号位，直接写入子带系数纹理。
+//
+// 工作组与调度映射：
+// - `local_size_x = 128`（要求 subgroup size >= 16），2D 调度 `dispatch(blocks_x_32, blocks_y_32, 1)`；
+// - 一个 workgroup 覆盖一个 32x32 块 = 16 个 8x8 槽位 × 8 个 4x2 子块，每线程解码并写出自己 4x2 子块的 8 个系数。
+//
+// Binding 与 Push Constants 布局：
+// - `binding=0`（payload32 / payload16 / payload8）：同一只读 v1 码流 SSBO 的 32/16/8-bit 别名视图；
+// - `binding=1`（offsets）：全帧每个 32x32 块在码流中的起始字节偏移表（`0xffffffffu` 表示空块/缺失块），
+//   末尾 `offsets[pc.block_count]` 存放总有效字节数 `payload_bytes`；
+// - `binding=2`（uCoeff）：输出 2D 小波子带系数图像（兼容 R16_SFLOAT / R32_SFLOAT）；
+// - Push Constants（Registers）：子带尺寸 `band_width/band_height`、全局起始块号 `block32_start`、
+//   本子带横向 32x32 块数 `blocks_x_32`、全帧总块数 `block_count`（用于索引总字节长度哨兵）。
+//
+// 设计要点（与原版 PyroWave `wavelet_dequant.comp` 对齐）：
+// - 前 16 线程并行解包控制字/qscale 并用 `subgroupInclusiveAdd` 一步算出各槽位平面起点与符号起点；
+// - 位平面解包在入口处做单次范围裁剪，内层用 `payload32` 每 4 字节批量加载（零单字节循环分支、
+//   定长左移 + `uvec4` 寄存器向量化）；
+// - 符号位施加采用无分支 IEEE-754 符号位异或，最终按行优先发出 8 次紧邻 2D `imageStore`。
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Payload32 { uint data[]; } payload32;
+layout(std430, binding = 0) readonly buffer Payload16 { uint16_t data[]; } payload16;
+layout(std430, binding = 0) readonly buffer Payload8 { uint8_t data[]; } payload8;
+layout(std430, binding = 1) readonly buffer Offsets { uint offsets[]; } offsets;
+// 省略格式限定符（shaderStorageImageWriteWithoutFormat），兼容 R16_SFLOAT 与 R32_SFLOAT 金字塔。
+layout(set = 0, binding = 2) writeonly uniform image2D uCoeff;
+
+layout(push_constant) uniform Registers {
+    uint band_width;    // 当前子带像素宽
+    uint band_height;   // 当前子带像素高
+    uint block32_start; // 当前子带在全帧线性 32x32 块索引中的起始编号
+    uint blocks_x_32;   // 当前子带横向 32x32 块数
+    uint block_count;   // 全帧 32x32 块总数（offsets[block_count] 存码流总字节数）
+} pc;
+
+// 工作组共享缓存：供前 16 线程解包块级头信息后广播给全部 128 线程，并做跨子组符号位前缀和。
+shared uint shared_sign_offset;             // 本 32x32 块符号位流在 payload 中的起始 bit 偏移
+shared uint shared_code_words[16];          // 16 个 8x8 槽位各自的 16-bit 子块平面控制字
+shared uint shared_qscales[16];             // 16 个 8x8 槽位各自的 8-bit (scale_code<<4 | q_bits)
+shared uint shared_plane_byte_offsets[16];  // 16 个 8x8 槽位各自位平面段的起始字节偏移
+shared uint shared_sign_scan[8];            // 128 线程且要求 subgroup >= 16，最多 8 个子组的非零计数前缀
+
+// 把 8 位块量化码精确构造为 IEEE-754 f32 量化步长：
+// (1 / 2^23) * (8 + m) * 2^(20 + e) = (1 + m/8) * 2^e，其中 e = 4 - (code >> 3) ∈ [-27, 4]。
+float decode_quant(uint code) {
+    return uintBitsToFloat(((131u - (code >> 3u)) << 23u) | ((code & 7u) << 20u));
+}
+
+// 4 位块自适应缩放反函数：code/8 + 0.25，范围 [0.25, 2.125)，与 quant.comp 的 INV_QUANT_SCALE 互逆。
+float decode_quant_scale(uint code) {
+    return float(code & 0xfu) * 0.125 + 0.25;
+}
+
+// 无分支符号施加：仅当系数 v != 0 时消费 sign_word 当前 cursor 位并通过异或最高位翻转 IEEE-754 符号位。
+float apply_sign_branchless(float v, uint sign_word, inout uint cursor) {
+    uint nz = uint(v != 0.0);
+    uint flip = ((sign_word >> cursor) & nz) << 31u;
+    cursor += nz;
+    return uintBitsToFloat(floatBitsToUint(v) ^ flip);
+}
+
+void main() {
+    uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint slot = lid >> 3u; // 0..15：32x32 块内的 8x8 槽位
+    uint sub = lid & 7u;   // 0..7：槽位内的 4x2 子块
+
+    uint slot_x = slot & 3u;
+    uint slot_y = slot >> 2u;
+    uint base_x = 4u * (sub >> 2u);
+    uint base_y = 2u * (sub & 3u);
+    ivec2 coord = ivec2(gl_WorkGroupID.xy) * 32
+                + ivec2(int(slot_x * 8u + base_x), int(slot_y * 8u + base_y));
+
+    uint block_index = pc.block32_start + gl_WorkGroupID.y * pc.blocks_x_32 + gl_WorkGroupID.x;
+    uint offset = offsets.offsets[block_index];
+    // 增量帧未变化块哨兵（0xfffffffeu）：零显存写入，原地保留上一帧小波金字塔系数。
+    if (offset == 0xfffffffeu) {
+        return;
+    }
+    uint payload_bytes = offsets.offsets[pc.block_count];
+
+    // 1) 全组一致校验 8 B 块头：
+    //    - word0: [0..15]=16-bit 活跃槽位掩码 ballot, [16..27]=块字数 words, [28..31]=帧序号 sequence；
+    //    - word1: [0..7]=最终 8-bit 量化码 quant_code, [8..31]=block_index；
+    //    缺失块或损坏包直接由 128 线程行优先清零输出后返回（0 barrier）。
+    bool valid = (offset != 0xffffffffu) && (offset + 8u <= payload_bytes);
+    uint word0 = 0u;
+    uint word1 = 0u;
+    uint packet_end = 0u;
+    if (valid) {
+        word0 = payload32.data[offset >> 2u];
+        word1 = payload32.data[(offset + 4u) >> 2u];
+        uint words = (word0 >> 16u) & 0xfffu;
+        packet_end = offset + words * 4u;
+        valid = (words >= 2u) && (packet_end <= payload_bytes) && ((word1 >> 8u) == block_index);
+    }
+
+    if (!valid) {
+        for (int i = 0; i < 4; ++i) {
+            imageStore(uCoeff, coord + ivec2(i, 0), vec4(0.0));
+        }
+        for (int i = 0; i < 4; ++i) {
+            imageStore(uCoeff, coord + ivec2(i, 1), vec4(0.0));
+        }
+        return;
+    }
+
+    // 块内区段字节起点：[8 B 块头] [2*N B 控制字] [1*N B qscale] [位平面字节流] [紧致符号位流]。
+    uint ballot = word0 & 0xffffu;
+    uint quant_code = word1 & 0xffu;
+    float base_quant = decode_quant(quant_code);
+    uint num_active = uint(bitCount(ballot));
+    uint code_word_base_u16 = (offset >> 1u) + 4u;
+    uint qscale_base = offset + 8u + 2u * num_active;
+    uint plane_base = offset + 8u + 3u * num_active;
+
+    // 2) 前 16 线程并行解包控制字/qscale，利用位计数闭式算出每个 8x8 槽位的位平面总字节数，
+    //    并通过 subgroupInclusiveAdd 一步求得各槽位平面起点以及紧随其后的符号区起始 bit 偏移（要求 subgroup >= 16）。
+    if (lid < 16u) {
+        uint cw = 0u;
+        uint qs = 0u;
+        if ((ballot & (1u << lid)) != 0u) {
+            uint rank = uint(bitCount(ballot & ((1u << lid) - 1u)));
+            cw = uint(payload16.data[code_word_base_u16 + rank]);
+            qs = uint(payload8.data[qscale_base + rank]);
+        }
+        shared_code_words[lid] = cw;
+        shared_qscales[lid] = qs;
+
+        // 闭式求 8 个 2-bit 额外平面码之和：bitCount(偶位) + bitCount(奇位复制到两位) = Σv，再加 8*q_bits。
+        uint lsbs = cw & 0x5555u;
+        uint msbs = cw & 0xaaaau;
+        msbs |= msbs >> 1u;
+        uint byte_cost = uint(bitCount(lsbs)) + uint(bitCount(msbs)) + (qs & 0xfu) * 8u;
+
+        uint byte_scan = plane_base + subgroupInclusiveAdd(byte_cost);
+        if (lid == 15u) {
+            shared_sign_offset = 8u * byte_scan;
+        }
+        shared_plane_byte_offsets[lid] = byte_scan - byte_cost;
+    }
+    barrier();
+
+    // 3) 128 线程各自解码自己 4x2 子块的 8 个幅值：
+    //    先用前缀位掩码算出本子块在槽位内的起始字节偏移，再用 payload32 每 4 字节批量加载，
+    //    从 MSB 到 LSB 逐平面移入 uvec4 寄存器（零内层边界分支），最后执行中点反量化 `(mag + 0.5) * scale`。
+    vec4 v0 = vec4(0.0);
+    vec4 v1 = vec4(0.0);
+    uint significant_count = 0u;
+
+    if ((ballot & (1u << slot)) != 0u) {
+        uint cw = shared_code_words[slot];
+        uint qs = shared_qscales[slot];
+        uint q_bits = qs & 0xfu;
+        uint extra = (cw >> (2u * sub)) & 0x3u;
+        uint planes = q_bits + extra;
+
+        if (planes > 0u) {
+            uint lsbs = cw & 0x5555u;
+            uint msbs = cw & 0xaaaau;
+            msbs |= msbs >> 1u;
+            uint prev_mask = (1u << (2u * sub)) - 1u;
+            uint byte_offset = shared_plane_byte_offsets[slot]
+                             + uint(bitCount(lsbs & prev_mask))
+                             + uint(bitCount(msbs & prev_mask))
+                             + q_bits * sub;
+
+            // 入口单次防越界裁剪，若码流截断则缺失低位平面按 0 左移补齐。
+            uint safe_planes = (byte_offset < packet_end)
+                ? min(planes, packet_end - byte_offset)
+                : 0u;
+            uvec4 m_lo = uvec4(0u);
+            uvec4 m_hi = uvec4(0u);
+            if (safe_planes > 0u) {
+                uint w_idx = byte_offset >> 2u;
+                uint b_in_w = byte_offset & 3u;
+                uint word = payload32.data[w_idx] >> (b_in_w * 8u);
+                uint rem_in_word = 4u - b_in_w;
+                for (uint p = 0u; p < safe_planes; ++p) {
+                    if (rem_in_word == 0u) {
+                        word = payload32.data[++w_idx];
+                        rem_in_word = 4u;
+                    }
+                    uint b = word & 0xffu;
+                    word >>= 8u;
+                    rem_in_word--;
+                    m_lo = (m_lo << 1u) | ((uvec4(b) >> uvec4(0u, 1u, 2u, 3u)) & 1u);
+                    m_hi = (m_hi << 1u) | ((uvec4(b) >> uvec4(4u, 5u, 6u, 7u)) & 1u);
+                }
+                if (safe_planes < planes) {
+                    uint pad_shift = planes - safe_planes;
+                    m_lo <<= pad_shift;
+                    m_hi <<= pad_shift;
+                }
+            }
+
+            // 死区零值保持 0.0，非零整数幅值按区间中点 (m + 0.5) 乘以总步长重建。
+            float scale = base_quant * decode_quant_scale(qs >> 4u);
+            bvec4 nz0 = notEqual(m_lo, uvec4(0u));
+            bvec4 nz1 = notEqual(m_hi, uvec4(0u));
+            v0 = mix(vec4(0.0), (vec4(m_lo) + 0.5) * scale, nz0);
+            v1 = mix(vec4(0.0), (vec4(m_hi) + 0.5) * scale, nz1);
+            significant_count = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
+                              + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+        }
+    }
+
+    // 4) 128 线程两级并行前缀和算出本子块在紧致符号位流中的起始 bit 偏移（gl_NumSubgroups <= 8 <= gl_SubgroupSize）。
+    uint sig_scan = subgroupInclusiveAdd(significant_count);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+        shared_sign_scan[gl_SubgroupID] = sig_scan;
+    }
+    barrier();
+
+    if (lid < gl_NumSubgroups) {
+        shared_sign_scan[lid] = subgroupInclusiveAdd(shared_sign_scan[lid]);
+    }
+    barrier();
+
+    // 5) 一次读相邻 2 个 u32 拼接出不跨界窗口，抽出至多 8 个符号位并无分支异或施加到非零系数。
+    if (significant_count != 0u) {
+        uint sign_offset = shared_sign_offset + sig_scan - significant_count;
+        if (gl_SubgroupID != 0u) {
+            sign_offset += shared_sign_scan[gl_SubgroupID - 1u];
+        }
+        uint word_idx = sign_offset >> 5u;
+        uint bit_in_word = sign_offset & 31u;
+        uint sign_lo = (word_idx * 4u < packet_end) ? payload32.data[word_idx] : 0u;
+        uint sign_hi = ((word_idx + 1u) * 4u < packet_end) ? payload32.data[word_idx + 1u] : 0u;
+        uint sign_word = sign_lo;
+        if (bit_in_word != 0u) {
+            sign_word = (sign_lo >> bit_in_word) | (sign_hi << (32u - bit_in_word));
+        }
+
+        uint cursor = 0u;
+        v0.x = apply_sign_branchless(v0.x, sign_word, cursor);
+        v0.y = apply_sign_branchless(v0.y, sign_word, cursor);
+        v0.z = apply_sign_branchless(v0.z, sign_word, cursor);
+        v0.w = apply_sign_branchless(v0.w, sign_word, cursor);
+        v1.x = apply_sign_branchless(v1.x, sign_word, cursor);
+        v1.y = apply_sign_branchless(v1.y, sign_word, cursor);
+        v1.z = apply_sign_branchless(v1.z, sign_word, cursor);
+        v1.w = apply_sign_branchless(v1.w, sign_word, cursor);
+    }
+
+    // 6) 行优先写出紧邻 4x2 共 8 个系数（与 quant.comp `.wxzy` 顺序镜像对应，越界像素由 Vulkan imageStore 规范静默丢弃）。
+    imageStore(uCoeff, coord + ivec2(0, 0), vec4(v0.x));
+    imageStore(uCoeff, coord + ivec2(1, 0), vec4(v0.z));
+    imageStore(uCoeff, coord + ivec2(2, 0), vec4(v1.x));
+    imageStore(uCoeff, coord + ivec2(3, 0), vec4(v1.z));
+    imageStore(uCoeff, coord + ivec2(0, 1), vec4(v0.y));
+    imageStore(uCoeff, coord + ivec2(1, 1), vec4(v0.w));
+    imageStore(uCoeff, coord + ivec2(2, 1), vec4(v1.y));
+    imageStore(uCoeff, coord + ivec2(3, 1), vec4(v1.w));
+}

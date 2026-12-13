@@ -16,6 +16,7 @@ mod hevc;
 pub(crate) mod instance;
 mod renderer;
 pub(crate) mod shell;
+pub(crate) mod vk_interop;
 mod window;
 
 pub use decode_test::run as decode_test;
@@ -28,7 +29,10 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::AcqRel, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel,
+    Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
+};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -37,14 +41,17 @@ use windows::Win32::Foundation::{
     CloseHandle, EXCEPTION_ACCESS_VIOLATION, GENERIC_WRITE, HANDLE, HMODULE, HWND, LPARAM,
     STATUS_FATAL_USER_CALLBACK_EXCEPTION, WPARAM,
 };
-use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION};
+use windows::Win32::Media::MediaFoundation::{
+    MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
+};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, WriteFile, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, RtlCaptureStackBackTrace, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    AddVectoredExceptionHandler, RtlCaptureStackBackTrace, EXCEPTION_CONTINUE_SEARCH,
+    EXCEPTION_POINTERS,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -53,7 +60,9 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, PostMessageW, MB_ICONERROR, MB_OK, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, PostMessageW, MB_ICONERROR, MB_OK, WM_APP,
+};
 
 /// now_us() at the top of the last render loop iteration (stall watchdog).
 static HB_RENDER: AtomicU64 = AtomicU64::new(0);
@@ -114,7 +123,10 @@ struct StackBuf {
 
 impl StackBuf {
     fn new() -> Self {
-        Self { buf: [0; 4096], len: 0 }
+        Self {
+            buf: [0; 4096],
+            len: 0,
+        }
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -184,7 +196,11 @@ impl StackBuf {
 
     fn push_utf16_ascii(&mut self, units: &[u16]) {
         for &u in units {
-            let b = if (0x20..=0x7E).contains(&u) { u as u8 } else { b'?' };
+            let b = if (0x20..=0x7E).contains(&u) {
+                u as u8
+            } else {
+                b'?'
+            };
             self.push_byte(b);
         }
     }
@@ -195,8 +211,11 @@ unsafe fn push_module_addr(out: &mut StackBuf, addr: usize) {
     out.push_str(" (");
     if addr != 0 {
         let mut hmod = HMODULE::default();
-        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        if GetModuleHandleExW(flags, PCWSTR(addr as *const u16), &mut hmod).is_ok() && !hmod.is_invalid() {
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, PCWSTR(addr as *const u16), &mut hmod).is_ok()
+            && !hmod.is_invalid()
+        {
             let mut path = [0u16; 260];
             let n = GetModuleFileNameW(hmod, &mut path) as usize;
             let slice = &path[..n.min(path.len())];
@@ -240,7 +259,10 @@ unsafe extern "system" fn veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code != EXCEPTION_ACCESS_VIOLATION && code != STATUS_FATAL_USER_CALLBACK_EXCEPTION {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if VEH_ACTIVE.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+    if VEH_ACTIVE
+        .compare_exchange(false, true, Acquire, Relaxed)
+        .is_err()
+    {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let _active = VehActiveGuard;
@@ -338,6 +360,8 @@ unsafe extern "system" fn veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         3 => "(kb_hook)",
         4 => "(video_proc)",
         5 => "(edge_proc)",
+        6 => "(xfer_proc)",
+        7 => "(lat_proc)",
         _ => "(none)",
     });
     out.push_str(" in_cb=");
@@ -463,7 +487,10 @@ fn watchdog(shared: &Shared, hwnd: isize) {
         } else if !bad && in_episode {
             in_episode = false;
             logs += 1;
-            log_crumb(&format!("watchdog recovered after {} ms", now.saturating_sub(episode_start) / 1000));
+            log_crumb(&format!(
+                "watchdog recovered after {} ms",
+                now.saturating_sub(episode_start) / 1000
+            ));
         }
     }
 }
@@ -495,20 +522,32 @@ pub(crate) fn log_reset() {
             prev(info);
         }));
     });
-    let state = CLIENT_LOG.get_or_init(|| Mutex::new(LogState { start: Instant::now(), file: None }));
+    let state = CLIENT_LOG.get_or_init(|| {
+        Mutex::new(LogState {
+            start: Instant::now(),
+            file: None,
+        })
+    });
     if let Ok(mut g) = state.lock() {
         g.start = Instant::now();
         g.file = log_path().and_then(|p| {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            OpenOptions::new().create(true).write(true).truncate(true).open(p).ok()
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(p)
+                .ok()
         });
     }
 }
 
 pub(crate) fn log_crumb(msg: &str) {
-    let Some(state) = CLIENT_LOG.get() else { return };
+    let Some(state) = CLIENT_LOG.get() else {
+        return;
+    };
     if let Ok(mut g) = state.lock() {
         let ms = g.start.elapsed().as_millis();
         if let Some(f) = g.file.as_mut() {
@@ -614,6 +653,8 @@ pub struct Stream {
     pub frames: Receiver<Frame>,
     pub video: (u32, u32),
     pub hevc: bool,
+    pub pyrowave: bool,
+    pub pyrowave_gpu: bool,
     pub fps: u32,
     pub stats: Arc<Stats>,
     pub input: Arc<InputSender>,
@@ -643,7 +684,8 @@ pub struct Shared {
 
 impl Shared {
     pub fn set_size(&self, w: u32, h: u32) {
-        self.client_size.store(((w as u64) << 32) | h as u64, Relaxed);
+        self.client_size
+            .store(((w as u64) << 32) | h as u64, Relaxed);
         self.resized.store(true, Relaxed);
     }
     pub fn size(&self) -> (u32, u32) {
@@ -654,7 +696,12 @@ impl Shared {
 
 pub fn error_box(msg: &str) {
     unsafe {
-        MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from("uulan"), MB_ICONERROR | MB_OK);
+        MessageBoxW(
+            None,
+            &HSTRING::from(msg),
+            &HSTRING::from("uulan"),
+            MB_ICONERROR | MB_OK,
+        );
     }
 }
 
@@ -692,7 +739,10 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     let mut params = if req.settings.chroma_444 && !can_444 {
         let mut r = req.clone();
         r.settings.chroma_444 = false;
-        log_crumb(&format!("4:4:4 not requested on connect: this GPU can't ({})", d3d11va::describe_444()));
+        log_crumb(&format!(
+            "4:4:4 not requested on connect: this GPU can't ({})",
+            d3d11va::describe_444()
+        ));
         r.params(false)
     } else {
         req.params(false)
@@ -700,7 +750,10 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     if !params.hevc {
         params.chroma_444 = false;
     }
-    log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
+    log_crumb(&format!(
+        "connect_start {}:{} screen {:?}",
+        req.addr, req.port, req.screen
+    ));
     let client = match crate::net::connect(&req.addr, req.port, &params) {
         Ok(c) => c,
         Err(e) => {
@@ -711,8 +764,15 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         }
     };
     log_crumb(&format!(
-        "connect_ok {}x{}@{} {} kbps hevc={} telem={}",
-        client.info.width, client.info.height, client.info.fps, client.info.bitrate_kbps, client.info.hevc, client.info.telemetry
+        "connect_ok {}x{}@{} {} kbps hevc={} pyrowave={} pyrowave_gpu={} telem={}",
+        client.info.width,
+        client.info.height,
+        client.info.fps,
+        client.info.bitrate_kbps,
+        client.info.hevc,
+        client.info.pyrowave,
+        client.info.pyrowave_gpu,
+        client.info.telemetry
     ));
     end.host_name = Some(client.info.host_name.clone());
     end.displays = client.info.displays.clone();
@@ -753,7 +813,11 @@ fn decoder_error(e: anyhow::Error, hevc: bool) -> anyhow::Error {
     if !e.to_string().is_ascii() {
         return e; // already says why (no HEVC decoder or extension)
     }
-    let (codec, other) = if hevc { ("HEVC", "H.264") } else { ("H.264", "HEVC") };
+    let (codec, other) = if hevc {
+        ("HEVC", "H.264")
+    } else {
+        ("H.264", "HEVC")
+    };
     e.context(format!(
         "这台电脑打不开 {codec} 硬件解码，没法显示画面：显卡驱动没装好，或显卡不支持（没有显卡的电脑、虚拟机）。\
          更新显卡驱动，或在连接设置里把编码换成 {other} 试试"
@@ -784,14 +848,25 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
     });
     let (stream_tx, stream_rx) = channel::<Stream>();
     log_crumb("window_create_start");
-    let ui = window::create(window::Config { req, ctl: ctl.clone(), shared: shared.clone(), streams: stream_tx }, client)?;
+    let ui = window::create(
+        window::Config {
+            req,
+            ctl: ctl.clone(),
+            shared: shared.clone(),
+            streams: stream_tx,
+        },
+        client,
+    )?;
     log_crumb("window_create_ok");
 
     // Create the D3D11 device and DXGI swap chain on the HWND owner thread BEFORE showing the
     // window, installing WH_KEYBOARD_LL, or minimizing eframe's OpenGL launcher window.
     log_crumb("renderer_new_start");
-    let renderer = renderer::Renderer::new(ui.video_hwnd(), shared.size(), shared.vsync.load(Relaxed))
-        .context("这台电脑没法用 Direct3D 11 显示画面：显卡驱动没装好，或是在远程桌面 / 虚拟机里")?;
+    let renderer =
+        renderer::Renderer::new(ui.video_hwnd(), shared.size(), shared.vsync.load(Relaxed))
+            .context(
+                "这台电脑没法用 Direct3D 11 显示画面：显卡驱动没装好，或是在远程桌面 / 虚拟机里",
+            )?;
     shared.tearing.store(renderer.tearing(), Relaxed);
     log_crumb("renderer_new_ok");
 
@@ -804,24 +879,31 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
 
     let render = {
         let shared = shared.clone();
-        std::thread::Builder::new().name("render".into()).spawn(move || {
-            if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd) {
-                log_crumb(&format!("render_fatal {e:#}"));
-                let msg = in_words(&e, "显示画面时");
-                if !shared.quit.load(Relaxed) {
-                    *shared.fatal.lock().unwrap() = Some(msg);
-                    post(hwnd, WM_APP_FATAL, 0);
+        std::thread::Builder::new()
+            .name("render".into())
+            .spawn(move || {
+                if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd) {
+                    log_crumb(&format!("render_fatal {e:#}"));
+                    let msg = in_words(&e, "显示画面时");
+                    if !shared.quit.load(Relaxed) {
+                        *shared.fatal.lock().unwrap() = Some(msg);
+                        post(hwnd, WM_APP_FATAL, 0);
+                    }
                 }
-            }
-        })?
+            })?
     };
     let audio = {
         let shared = shared.clone();
-        std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(&shared))?
+        std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || audio::run(&shared))?
     };
     let watchdog_h = {
         let shared = shared.clone();
-        std::thread::Builder::new().name("watchdog".into()).spawn(move || watchdog(&shared, hwnd)).ok()
+        std::thread::Builder::new()
+            .name("watchdog".into())
+            .spawn(move || watchdog(&shared, hwnd))
+            .ok()
     };
 
     let out = ui.message_loop();
@@ -838,6 +920,7 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
 struct FrameTiming {
     id: u32,
     capture_us: Option<u64>,
+    decode_in_us: u64,
 }
 
 struct Current {
@@ -874,15 +957,21 @@ impl Current {
     }
 }
 
-fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>, hwnd: isize) -> Result<()> {
+fn render_thread(
+    renderer: renderer::Renderer,
+    shared: &Shared,
+    streams: Receiver<Stream>,
+    hwnd: isize,
+) -> Result<()> {
     unsafe {
         RENDER_TID.store(GetCurrentThreadId(), Relaxed);
     }
     // Declare COM/MF guards first so `last`, `cur`, and `renderer` drop BEFORE MFShutdown/CoUninitialize
     // on both normal exit and early `?` error returns.
     let _com = ComGuard::init();
-    let _mf = MfGuard::startup()
-        .context("这台电脑的 Windows 缺少媒体功能（N / KN 版系统），装上「媒体功能包」才能显示画面")?;
+    let _mf = MfGuard::startup().context(
+        "这台电脑的 Windows 缺少媒体功能（N / KN 版系统），装上「媒体功能包」才能显示画面",
+    )?;
     let mut renderer = renderer;
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -901,16 +990,33 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         while let Ok(s) = streams.try_recv() {
             drop(cur.take());
             renderer.invalidate_inputs();
-            log_crumb(&format!("decoder_new_start {}x{}@{} hevc={}", s.video.0, s.video.1, s.fps, s.hevc));
-            let decoder = decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)
-                .map_err(|e| decoder_error(e, s.hevc))?;
+            log_crumb(&format!(
+                "decoder_new_start {}x{}@{} hevc={} pyrowave={} pyrowave_gpu={}",
+                s.video.0, s.video.1, s.fps, s.hevc, s.pyrowave, s.pyrowave_gpu
+            ));
+            let decoder = if s.pyrowave {
+                decoder::Decoder::new_pyrowave(
+                    &renderer.device,
+                    s.video.0,
+                    s.video.1,
+                    s.pyrowave_gpu,
+                )
+                .map_err(|e| e.context("PyroWave 解码器初始化失败"))?
+            } else {
+                decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)
+                    .map_err(|e| decoder_error(e, s.hevc))?
+            };
             log_crumb(&format!("decoder_new_ok {}", decoder.name));
             *shared.decoder_name.lock().unwrap() = decoder.name.to_string();
-            s.stats.flag_vsync.store(shared.vsync.load(Relaxed), Relaxed);
+            s.stats
+                .flag_vsync
+                .store(shared.vsync.load(Relaxed), Relaxed);
             s.stats.flag_tearing.store(renderer.tearing(), Relaxed);
             // Release UdpRx to send U_HELLO only now that both renderer and decoder are ready.
             s.stats.video_ready.store(true, Relaxed);
-            shared.stream_size.store((s.video.0 as u64) << 32 | s.video.1 as u64, Relaxed);
+            shared
+                .stream_size
+                .store((s.video.0 as u64) << 32 | s.video.1 as u64, Relaxed);
             first_decode_logged = false;
             first_present_logged = false;
             cur = Some(Current {
@@ -954,7 +1060,19 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 let backlog_limit_us = (2 * frame_interval_us).max(35_000);
                 let now = now_us();
 
-                if c.skip_until_key {
+                if c.s.pyrowave && batch.last().is_some_and(|f| f.key) {
+                    // When the latest queued PyroWave frame is an independent full keyframe, jump
+                    // straight to it. Delta frames (key == false) fall through to ordered/keyframe
+                    // backlog handling below so wavelet pyramid state never drifts.
+                    if batch.len() > 1 {
+                        let drop_n = batch.len() - 1;
+                        c.s.stats.record_drop_decode(drop_n as u64);
+                        for f in batch.drain(..drop_n) {
+                            c.s.stats.recycle_frame_buf(f.data);
+                        }
+                    }
+                    c.skip_until_key = false;
+                } else if c.skip_until_key {
                     if let Some(k) = batch.iter().rposition(|f| f.key) {
                         let behind = batch.len() - 1 - k;
                         let key_age = now.saturating_sub(batch[k].assembled_us);
@@ -980,7 +1098,10 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     if oldest_age > backlog_limit_us || batch.len() > 6 {
                         if let Some(k) = batch.iter().rposition(|f| f.key) {
                             let behind = batch.len() - 1 - k;
-                            if k == 0 && behind > 3 && (oldest_age > backlog_limit_us || batch.len() > 6) {
+                            if k == 0
+                                && behind > 3
+                                && (oldest_age > backlog_limit_us || batch.len() > 6)
+                            {
                                 c.s.stats.record_drop_decode(batch.len() as u64);
                                 batch.clear();
                                 c.flush_decoder();
@@ -1012,20 +1133,38 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         continue;
                     }
                     let (w, h) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
-                    log_crumb(&format!("stream_resize {}x{} -> {}x{} at frame {}", c.s.video.0, c.s.video.1, w, h, f.id));
-                    let d = decoder::Decoder::new(&renderer.device, c.s.hevc, w, h, c.s.fps)?;
+                    log_crumb(&format!(
+                        "stream_resize {}x{} -> {}x{} at frame {}",
+                        c.s.video.0, c.s.video.1, w, h, f.id
+                    ));
+                    let d = if c.s.pyrowave {
+                        decoder::Decoder::new_pyrowave(
+                            &renderer.device,
+                            w,
+                            h,
+                            c.s.pyrowave_gpu,
+                        )
+                        .map_err(|e| e.context("PyroWave 解码器初始化失败"))?
+                    } else {
+                        decoder::Decoder::new(&renderer.device, c.s.hevc, w, h, c.s.fps)?
+                    };
                     *shared.decoder_name.lock().unwrap() = d.name.to_string();
                     c.decoder = d;
                     c.s.video = (w, h);
                     video = (w, h);
-                    shared.stream_size.store((w as u64) << 32 | h as u64, Relaxed);
+                    shared
+                        .stream_size
+                        .store((w as u64) << 32 | h as u64, Relaxed);
                     post(hwnd, WM_APP_STREAM_SIZE, 0);
                     newest = None;
                     renderer.invalidate_inputs();
                     c.pending.clear();
                     c.last_id = None;
                     c.skip_until_key = false;
-                    let _ = c.s.stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
+                    let _ =
+                        c.s.stats
+                            .pending_size
+                            .compare_exchange(ps, 0, Relaxed, Relaxed);
                 }
                 if c.skip_until_key {
                     if !f.key {
@@ -1039,24 +1178,48 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 }
                 c.last_id = Some(f.id);
                 let decode_start = now_us();
-                c.s.stats.record_queue_wait(decode_start.saturating_sub(f.assembled_us));
-                let timing = FrameTiming { id: f.id, capture_us: f.capture_us };
+                c.s.stats
+                    .record_queue_wait(decode_start.saturating_sub(f.assembled_us));
+                let timing = FrameTiming {
+                    id: f.id,
+                    capture_us: f.capture_us,
+                    decode_in_us: decode_start,
+                };
                 let sample_time = (f.id as i64) * 10_000;
                 c.pending.push_back((sample_time, timing));
                 while c.pending.len() > 32 {
                     c.pending.pop_front();
                 }
                 let decoded = c.decoder.decode(&f.data, f.id);
+                let frame_bytes = f.data.len();
+                c.s.stats.recycle_frame_buf(f.data);
                 let took = now_us().saturating_sub(decode_start);
                 if took > 50_000 {
-                    log_crumb(&format!("slow decode: frame {} key={} {} bytes took {} ms", f.id, f.key, f.data.len(), took / 1000));
+                    log_crumb(&format!(
+                        "slow decode: frame {} key={} {} bytes took {} ms",
+                        f.id,
+                        f.key,
+                        frame_bytes,
+                        took / 1000
+                    ));
                 }
                 match decoded {
                     Ok(Some(d)) => {
                         let decode_end = now_us();
                         let out_timing = c.match_output(d.sample_time, timing);
-                        c.s.stats.record_mft_queued(f.id.saturating_sub(out_timing.id));
-                        c.s.stats.record_decode(decode_end.saturating_sub(decode_start));
+                        c.s.stats
+                            .record_mft_queued(f.id.saturating_sub(out_timing.id));
+                        // True frame decode latency: residency from this frame's decoder input to
+                        // output (captures MFT internal buffering), or async Vulkan GPU execution
+                        // time + CPU prep for zero-copy PyroWave without double-counting.
+                        let cpu_residency_us = decode_end.saturating_sub(out_timing.decode_in_us);
+                        let decode_us = match d.gpu_decode_us {
+                            Some(gpu_us) => {
+                                cpu_residency_us.max(d.cpu_prep_us.saturating_add(gpu_us))
+                            }
+                            None => cpu_residency_us,
+                        };
+                        c.s.stats.record_decode(decode_us);
                         if !first_decode_logged {
                             first_decode_logged = true;
                             log_crumb(&format!("first_decode frame_id={}", out_timing.id));
@@ -1065,13 +1228,16 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         c.errors = 0;
                     }
                     Ok(None) => {
-                        let decode_end = now_us();
-                        c.s.stats.record_decode(decode_end.saturating_sub(decode_start));
+                        // Frame buffered inside decoder (no output yet): its residency will be
+                        // measured accurately via `out_timing.decode_in_us` when it emerges.
                     }
                     Err(e) => {
                         c.errors += 1;
                         eprintln!("decode error: {e:#}");
-                        log_crumb(&format!("decode error (frame {} key={}): {e:#}", f.id, f.key));
+                        log_crumb(&format!(
+                            "decode error (frame {} key={}): {e:#}",
+                            f.id, f.key
+                        ));
                         c.flush_decoder();
                         c.skip_until_key = true;
                         // A 4:4:4 stream that keeps failing (no decoder for its size, or the video
@@ -1109,7 +1275,9 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 if !cur.as_ref().is_some_and(|c| c.decoder.is_444()) {
                     return Err(e);
                 }
-                log_crumb(&format!("4:4:4 picture can't be shown ({e:#}): reconnecting in 4:2:0"));
+                log_crumb(&format!(
+                    "4:4:4 picture can't be shown ({e:#}): reconnecting in 4:2:0"
+                ));
                 post(hwnd, WM_APP_NO_444, 0);
                 cur = None;
                 renderer.invalidate_inputs();
@@ -1117,14 +1285,24 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             }
             let draw_end = now_us();
             if draw_end.saturating_sub(draw_start) > 50_000 {
-                log_crumb(&format!("slow present: {} ms", (draw_end - draw_start) / 1000));
+                log_crumb(&format!(
+                    "slow present: {} ms",
+                    (draw_end - draw_start) / 1000
+                ));
             }
             if !first_present_logged {
                 first_present_logged = true;
                 log_crumb(&format!("first_present frame_id={}", out_timing.id));
             }
             if let Some(cur) = cur.as_ref() {
-                cur.s.stats.record_present(draw_end.saturating_sub(draw_start));
+                let draw_cpu_us = draw_end.saturating_sub(draw_start);
+                // Reflect true GPU VideoProcessorBlt execution when VSync is off (Present returns
+                // asynchronously on CPU), while preserving VSync wait time when VSync is on.
+                let render_us = match renderer.last_gpu_blt_us() {
+                    Some(gpu_blt_us) => draw_cpu_us.max(gpu_blt_us),
+                    None => draw_cpu_us,
+                };
+                cur.s.stats.record_present(render_us);
                 if let Some(cap) = out_timing.capture_us {
                     cur.s.stats.record_end_to_end(draw_end.saturating_sub(cap));
                 }

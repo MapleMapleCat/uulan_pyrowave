@@ -1,0 +1,301 @@
+#version 450
+// PyroWave CDF 9/7 逆二维离散小波变换（2D Tiled Image + 64 线程寄存器提升版）。
+//
+// 流水线位置与核心职责：
+// - 位于解码端（dequant 之后），自粗到细逐级把 4 个半分辨率子带（LL/HL/LH/HH）合成为上一级 LL 或最终像素平面；
+// - 末级合成时开启 `DCShift`，直接还原 +0.5 直流偏移并写入 R8_UNORM 输出图像。
+//
+// 工作组与调度映射：
+// - `local_size_x = 64`（2 个 SIMD32 warp），注意本内核在加载阶段做了转置，因此 2D 调度维度为
+//   `dispatch(ceil(H/32), ceil(W/32), 1)`（即 `gl_WorkGroupID.x` 对应原图 Y 块，`gl_WorkGroupID.y` 对应原图 X 块）；
+// - 每个 workgroup 读取 16x16（含各向 2 子带样本 apron，共 20x20）× 4 子带，合成 32x32 输出样本。
+//
+// Binding 与常量布局：
+// - `set=0, binding=0`（uTexture）：输入 2D 纹理数组采样器（4 层：0=LL, 1=HL, 2=LH, 3=HH），配 `MIRRORED_REPEAT`；
+// - `set=0, binding=1`（uOutput）：输出 2D 图像（中间级为金字塔 LL，末级为最终 R8_UNORM 平面）；
+// - `constant_id=0`（DCShift）：末级设为 true，融合 `+0.5`（R8_UNORM 硬件自动饱和裁剪到 [0, 1]）；
+// - Push Constants（Registers）：`resolution` 已转置的 `(band_height, band_width)`、`inv_resolution` 其倒数。
+//
+// 设计要点（对齐原版 PyroWave PRECISION=0/1/2 三档精度架构）：
+// - PRECISION=2（Fp32）：全 FP32 算术与共享内存；
+// - PRECISION=1（Mixed）：FP32 算术 + FP16 共享内存（packHalf2x16/unpackHalf2x16，无需 shaderFloat16）；
+// - PRECISION=0（Fp16）：全 FP16 算术与共享内存（需 shaderFloat16）；
+// - 加载阶段用 4 条无分支 `textureGather` 同时读取 LL/LH/HL/HH（零 warp 发散、
+//   硬件 `MIRRORED_REPEAT` 镜像），并转置装入 `shared SHARED_VEC2 shared_block[20][41]`；
+// - 先垂直、再水平，每方向 4 步逆提升（delta → gamma → beta → alpha）全部在
+//   私有寄存器 `VEC2 values[16]` 中展开执行，0 次 SLM 访问、0 次中间 barrier；
+// - specialization constant `DCShift` 在末级融合 `+0.5` 与 `clamp(0,1)`，直接
+//   `imageStore` 到显示尺寸输出图（越界补边区域由 Vulkan 规范静默丢弃），彻底省去
+//   独立的 `finish.comp` pass。
+
+// 编译期精度档位：0=全 FP16，1=FP32 运算 + FP16 打包共享内存，2=全 FP32（默认）。
+#ifndef PRECISION
+#define PRECISION 2
+#endif
+
+#if PRECISION == 0
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define FLOAT float16_t
+#define VEC2 f16vec2
+#define VEC4 f16vec4
+#define SHARED_VEC2 f16vec2
+#elif PRECISION == 1
+#define FLOAT float
+#define VEC2 vec2
+#define VEC4 vec4
+// Mixed 模式下共享内存以 uint 存放 packHalf2x16 压缩后的两路半精度浮点，降低 SLM 带宽与占用。
+#define SHARED_VEC2 uint
+#else
+#define FLOAT float
+#define VEC2 vec2
+#define VEC4 vec4
+#define SHARED_VEC2 vec2
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const bool DCShift = false;
+
+layout(set = 0, binding = 0) uniform sampler2DArray uTexture;
+// 省略格式限定符（shaderStorageImageWriteWithoutFormat），使同一管线既可写
+// 中间 R16_SFLOAT / R32_SFLOAT 金字塔 LL，也可写末级 R8_UNORM 输出图像。
+layout(set = 0, binding = 1) writeonly uniform image2D uOutput;
+
+layout(push_constant) uniform Registers {
+    // 注意：已转置 —— resolution = (band_height, band_width)，与转置加载坐标系一致。
+    ivec2 resolution;
+    vec2 inv_resolution;
+};
+
+// 合成尺寸与光环常量：全分辨率两侧各 4 样本 apron，对应每个半分辨率子带两侧各 2 样本（APRON_HALF）。
+const int APRON = 4;
+const int APRON_HALF = 2;
+const int BLOCK_SIZE = 32;
+const int BLOCK_SIZE_HALF = 16;
+
+// 与正向 dwt.comp 完全对应的 CDF 9/7 提升与归一化常数。
+const FLOAT ALPHA = FLOAT(-1.5861343);
+const FLOAT BETA  = FLOAT(-0.052980117);
+const FLOAT GAMMA = FLOAT( 0.8829111);
+const FLOAT DELTA = FLOAT( 0.44350687);
+const FLOAT K     = FLOAT( 1.2301741);
+const FLOAT INV_K = FLOAT( 0.8128931);
+
+// 共享内存 tile 布局：[20][41]：
+// - 纵轴 20 组 VEC2（覆盖 40 列/行交织样本），横轴 40 样本 +1 填充为奇数跨距 41 以消除 bank conflict。
+shared SHARED_VEC2 shared_block[(BLOCK_SIZE + 2 * APRON) / 2][(BLOCK_SIZE + 2 * APRON) + 1];
+
+// 从共享内存读取一对样本（Mixed 模式下自动解包 FP16）。
+VEC2 load_shared(uint y, uint x) {
+#if PRECISION == 1
+    return unpackHalf2x16(shared_block[y][x]);
+#else
+    return shared_block[y][x];
+#endif
+}
+
+// 将一对样本写入共享内存（Mixed 模式下自动打包 FP16）。
+void store_shared(uint y, uint x, VEC2 v) {
+#if PRECISION == 1
+    shared_block[y][x] = packHalf2x16(v);
+#else
+    shared_block[y][x] = v;
+#endif
+}
+
+// 逐分量布尔与（GLSL 不支持 bvec2 直接按位 &）。
+bvec2 band(bvec2 a, bvec2 b) {
+    return bvec2(a.x && b.x, a.y && b.y);
+}
+
+// 将 0..63 线性线程号解交织为 8x8 局部坐标，优化纹理 gather 局部性与写出合并。
+ivec2 unswizzle8x8(uint index) {
+    uint y = bitfieldExtract(index, 0, 1);
+    uint x = bitfieldExtract(index, 1, 2);
+    y |= bitfieldExtract(index, 3, 2) << 1;
+    x |= bitfieldExtract(index, 5, 1) << 2;
+    return ivec2(x, y);
+}
+
+// 计算单子带（LL/LH/HL/HH 具有不同奇偶对称性）的硬件 MIRRORED_REPEAT 镜像采样 UV：
+// - even_x/even_y 标明该子带在对应轴是偶相（低通，左端整样本对称）还是奇相（高通，右端整样本对称）；
+// - 负边界仅偶相减 1，超右边界仅奇相加 1，以严格复现整样本对称边界条件（WSSE）；
+// - 返回 `uv.yx` 实现加载期转置，使后续第一趟一维逆变换直接沿原图垂直方向执行。
+vec2 generate_mirror_uv(ivec2 coord, bool even_x, bool even_y) {
+    coord -= ivec2(band(bvec2(even_x, even_y), lessThan(coord, ivec2(0))));
+    coord += 1;
+    coord += ivec2(band(bvec2(!even_x, !even_y), greaterThanEqual(coord, resolution)));
+    vec2 uv = vec2(coord) * inv_resolution;
+    return uv.yx; // 加载时转置：先沿原图垂直方向做逆提升。
+}
+
+// 将四个子带各自的 2x2 gather 结果（texels0=LL, 1=LH, 2=HL, 3=HH）交织拼装为 4x4 空间样本写入共享内存：
+// 横向奇偶交替排布低通/高通（供先做的垂直逆变换消费），VEC2 的 (x, y) 存放相邻的 (低通, 高通) 列。
+void write_shared_4x4(ivec2 coord, VEC4 texels0, VEC4 texels1, VEC4 texels2, VEC4 texels3) {
+    store_shared(coord.y + 0, 2 * coord.x + 0, VEC2(texels0.x, texels2.x));
+    store_shared(coord.y + 0, 2 * coord.x + 1, VEC2(texels1.x, texels3.x));
+    store_shared(coord.y + 0, 2 * coord.x + 2, VEC2(texels0.y, texels2.y));
+    store_shared(coord.y + 0, 2 * coord.x + 3, VEC2(texels1.y, texels3.y));
+    store_shared(coord.y + 1, 2 * coord.x + 0, VEC2(texels0.z, texels2.z));
+    store_shared(coord.y + 1, 2 * coord.x + 1, VEC2(texels1.z, texels3.z));
+    store_shared(coord.y + 1, 2 * coord.x + 2, VEC2(texels0.w, texels2.w));
+    store_shared(coord.y + 1, 2 * coord.x + 3, VEC2(texels1.w, texels3.w));
+}
+
+// 64 线程协作加载 20x20 × 4 子带（含每侧 2 子带样本 apron）并交织写入 shared_block[20][41]。
+void load_image_with_apron(uint local_index) {
+    ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE_HALF) - APRON_HALF;
+    ivec2 local_coord0 = 2 * unswizzle8x8(local_index);
+    ivec2 coord0 = base_coord + local_coord0;
+
+    // 主体 16x16 子带块（对应 32x32 全分辨率）：4 个子带无分支并行 gather（0=LL, 2=LH, 1=HL, 3=HH）。
+    VEC4 texels0 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, true,  true),  0.0), 0).wxzy);
+    VEC4 texels1 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, false, true),  2.0), 0).wxzy);
+    VEC4 texels2 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, true,  false), 1.0), 0).wxzy);
+    VEC4 texels3 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, false, false), 3.0), 0).wxzy);
+    write_shared_4x4(local_coord0, texels0, texels1, texels2, texels3);
+
+    // 右侧 apron（含右下角，共 4x20 子带样本）。
+    ivec2 local_coord_horiz = ivec2(BLOCK_SIZE_HALF + 2 * (local_index % 2u), 2 * (local_index / 2u));
+    if (local_coord_horiz.y < BLOCK_SIZE_HALF + 2 * APRON_HALF) {
+        ivec2 c = base_coord + local_coord_horiz;
+        texels0 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, true,  true),  0.0), 0).wxzy);
+        texels1 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, false, true),  2.0), 0).wxzy);
+        texels2 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, true,  false), 1.0), 0).wxzy);
+        texels3 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, false, false), 3.0), 0).wxzy);
+        write_shared_4x4(local_coord_horiz, texels0, texels1, texels2, texels3);
+    }
+
+    // 底部 apron（16x4 子带样本）。
+    ivec2 local_coord_vert = local_coord_horiz.yx;
+    if (local_coord_vert.x < BLOCK_SIZE_HALF) {
+        ivec2 c = base_coord + local_coord_vert;
+        texels0 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, true,  true),  0.0), 0).wxzy);
+        texels1 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, false, true),  2.0), 0).wxzy);
+        texels2 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, true,  false), 1.0), 0).wxzy);
+        texels3 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(c, false, false), 3.0), 0).wxzy);
+        write_shared_4x4(local_coord_vert, texels0, texels1, texels2, texels3);
+    }
+
+    barrier();
+}
+
+// 1D 逆向 CDF 9/7 提升内核（每线程处理 8 样本 × 2 行，含左右各 4 样本 apron，共 16 个 VEC2）。
+// 顺序严格与正向相反：先撤销缩放（偶*K, 奇*INV_K），再依次撤销 DELTA → GAMMA → BETA → ALPHA，
+// 完成后剥离 apron 并原地转置写回 shared_block。
+void inverse_transform8x2(uint local_index) {
+    const int SIZE = 8;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
+
+    // 读入并撤销归一化缩放系数：低通(偶)乘 K，高通(奇)乘 INV_K。
+    for (int i = 0; i < PADDED_SIZE; i += 2) {
+        values[i + 0] = load_shared(local_coord.y, local_coord.x + i + 0) * K;
+        values[i + 1] = load_shared(local_coord.y, local_coord.x + i + 1) * INV_K;
+    }
+
+    // 4 步逆向提升全部在私有寄存器内完成：Undo Update 2 → Undo Predict 2 → Undo Update 1 → Undo Predict 1。
+    for (int i = 2; i < PADDED_SIZE - 1; i += 2)
+        values[i] -= DELTA * (values[i - 1] + values[i + 1]);
+    for (int i = 3; i < PADDED_SIZE - 2; i += 2)
+        values[i] -= GAMMA * (values[i - 1] + values[i + 1]);
+    for (int i = 4; i < PADDED_SIZE - 3; i += 2)
+        values[i] -= BETA * (values[i - 1] + values[i + 1]);
+    for (int i = 5; i < PADDED_SIZE - 4; i += 2)
+        values[i] -= ALPHA * (values[i - 1] + values[i + 1]);
+
+    // 避免转置写回覆盖其他线程尚未读取的 shared_block 数据（WAR 冒险）。
+    barrier();
+
+    for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++) {
+        VEC2 a = values[2 * i + 0];
+        VEC2 b = values[2 * i + 1];
+
+        VEC2 t0 = VEC2(a.x, b.x);
+        VEC2 t1 = VEC2(a.y, b.y);
+
+        int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+        store_shared(y_coord, 2 * local_coord.y + 0, t0);
+        store_shared(y_coord, 2 * local_coord.y + 1, t1);
+    }
+}
+
+// 补齐底部 8 行 apron 的垂直逆向 CDF 9/7 提升内核（每活跃线程处理 4 样本 × 2 行，32 线程参与）。
+// 转置写回至 shared_block 右侧列 [32..39]，供随后的水平逆变换作为边界 halo。
+void inverse_transform4x2(uint local_index, bool active_lane, int y_offset) {
+    const int SIZE = 4;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(4 * (local_index % 8u), local_index / 8u + y_offset);
+
+    if (active_lane) {
+        for (int i = 0; i < PADDED_SIZE; i += 2) {
+            values[i + 0] = load_shared(local_coord.y, local_coord.x + i + 0) * K;
+            values[i + 1] = load_shared(local_coord.y, local_coord.x + i + 1) * INV_K;
+        }
+
+        // 与 inverse_transform8x2 相同的 4 步逆向提升。
+        for (int i = 2; i < PADDED_SIZE - 1; i += 2)
+            values[i] -= DELTA * (values[i - 1] + values[i + 1]);
+        for (int i = 3; i < PADDED_SIZE - 2; i += 2)
+            values[i] -= GAMMA * (values[i - 1] + values[i + 1]);
+        for (int i = 4; i < PADDED_SIZE - 3; i += 2)
+            values[i] -= BETA * (values[i - 1] + values[i + 1]);
+        for (int i = 5; i < PADDED_SIZE - 4; i += 2)
+            values[i] -= ALPHA * (values[i - 1] + values[i + 1]);
+    }
+
+    // 屏障位于分支外，保证全部 64 线程一致同步。
+    barrier();
+
+    if (active_lane) {
+        for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++) {
+            VEC2 a = values[2 * i + 0];
+            VEC2 b = values[2 * i + 1];
+
+            VEC2 t0 = VEC2(a.x, b.x);
+            VEC2 t1 = VEC2(a.y, b.y);
+
+            int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+            store_shared(y_coord, 2 * local_coord.y + 0, t0);
+            store_shared(y_coord, 2 * local_coord.y + 1, t1);
+        }
+    }
+}
+
+void main() {
+    uint local_index = gl_LocalInvocationIndex;
+
+    // 1) 从 4 子带纹理数组转置加载 20x20（全分辨率 40x40）并交织存入共享内存。
+    load_image_with_apron(local_index);
+
+    // 2) 垂直逆变换（因为加载时已转置，行方向即原图垂直方向）+ 底部 apron 同步转置回水平方向。
+    inverse_transform8x2(local_index);
+    inverse_transform4x2(local_index, local_index < 32u, BLOCK_SIZE_HALF);
+    barrier();
+
+    // 3) 水平逆变换并转置：完成后 shared_block[y][x] 的 (x, y) 对应最终像素 (2*y, x) 与 (2*y+1, x)。
+    inverse_transform8x2(local_index);
+    barrier();
+
+    // 4) 写出 32x32 合成结果；因为加载期交换了 XY，此处用 `gl_WorkGroupID.yx` 还原正常图像坐标。
+    ivec2 local_coord = unswizzle8x8(local_index);
+    ivec2 wg_origin = BLOCK_SIZE * ivec2(gl_WorkGroupID.yx);
+
+    for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8) {
+        for (int x = local_coord.x; x < BLOCK_SIZE; x += 8) {
+            VEC2 v = load_shared(y, x);
+            if (DCShift) {
+                // 末级写入 R8_UNORM 图像，硬件自动完成 [0, 1] 裁剪与 8-bit 舍入。
+                v += VEC2(0.5);
+            }
+            imageStore(uOutput, ivec2(2 * y + 0, x) + wg_origin, vec4(v.xxxx));
+            imageStore(uOutput, ivec2(2 * y + 1, x) + wg_origin, vec4(v.yyyy));
+        }
+    }
+}

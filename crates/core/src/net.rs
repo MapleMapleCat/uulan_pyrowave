@@ -28,6 +28,10 @@ pub struct Params {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    /// Ask for the native PyroWave intra codec (Windows host and viewer).
+    pub pyrowave: bool,
+    /// Prefer Vulkan GPU acceleration for PyroWave (falls back to CPU if unavailable).
+    pub pyrowave_gpu: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     pub audio: bool,
@@ -55,6 +59,10 @@ pub struct SessionInfo {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    /// The host is sending native PyroWave packets instead of H.264/HEVC.
+    pub pyrowave: bool,
+    /// The host is encoding PyroWave on the Vulkan GPU.
+    pub pyrowave_gpu: bool,
     pub chroma_444: bool,
     pub audio: bool,
     pub clipboard: bool,
@@ -99,7 +107,14 @@ pub struct Frame {
 }
 
 pub enum Event {
-    CursorShape { id: u32, hot_x: u16, hot_y: u16, w: u16, h: u16, bgra: Vec<u8> },
+    CursorShape {
+        id: u32,
+        hot_x: u16,
+        hot_y: u16,
+        w: u16,
+        h: u16,
+        bgra: Vec<u8>,
+    },
     CursorSet(u32),
     Clipboard(String),
     /// Files were copied on the host (F_FILE_CLIP).
@@ -125,7 +140,10 @@ pub enum Event {
     InputBlocked(Option<String>),
     /// The host is ending the session because of a problem on its side (T_HOST_ERROR): what to
     /// tell the user, and whether reconnecting may help.
-    HostError { retry: bool, text: String },
+    HostError {
+        retry: bool,
+        text: String,
+    },
     /// The host's chroma subsampling changed mid-session (T_CHROMA): false = 4:2:0, true = 4:4:4.
     Chroma(bool),
     Disconnected(String),
@@ -170,7 +188,10 @@ impl AudioQueue {
             }
         }
         i.last_seq = seq;
-        i.samples.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        i.samples.extend(
+            pcm.chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+        );
         // Never let latency build up: keep at most ~120 ms queued.
         let max = (rate as usize * channels as usize) * 120 / 1000;
         let len = i.samples.len();
@@ -208,7 +229,11 @@ impl AudioQueue {
     pub fn queued_ms(&self) -> u32 {
         let i = self.inner.lock().unwrap();
         let per_ms = (i.rate as usize * i.channels as usize) / 1000;
-        if per_ms == 0 { 0 } else { (i.samples.len() / per_ms) as u32 }
+        if per_ms == 0 {
+            0
+        } else {
+            (i.samples.len() / per_ms) as u32
+        }
     }
 }
 
@@ -290,6 +315,20 @@ pub struct Stats {
     pub decode_n: AtomicU64,
     pub present_sum: AtomicU64,
     pub present_n: AtomicU64,
+    pub encode_sum: AtomicU64,
+    pub encode_n: AtomicU64,
+    pub tx_queue_sum: AtomicU64,
+    pub tx_queue_n: AtomicU64,
+    pub tx_pace_sum: AtomicU64,
+    pub tx_pace_n: AtomicU64,
+    pub reasm_sum: AtomicU64,
+    pub reasm_n: AtomicU64,
+    pub transfer_sum: AtomicU64,
+    pub transfer_n: AtomicU64,
+    pub cap_wait_sum: AtomicU64,
+    pub cap_wait_n: AtomicU64,
+    /// True once the host has sent at least one per-frame timing trailer (HB_F_TIMING).
+    pub has_host_timing: AtomicBool,
     pub rtt_us: AtomicU64,
 
     // Live adaptive targets from host (T_STREAM_TARGETS) & display flags
@@ -319,8 +358,11 @@ pub struct Stats {
     telem_mft_queued_max: AtomicU32,
     telem_decode_queue_max: AtomicU32,
     telem_samples: Mutex<TelemetrySamples>,
+    /// Recycled frame payload buffers for `Asm::init` (avoids per-frame VirtualAlloc + zero-fill).
+    frame_buf_pool: Mutex<Vec<Vec<u8>>>,
 }
 
+#[derive(Clone, Debug)]
 pub struct StatsSnapshot {
     pub frames: u64,
     pub bytes: u64,
@@ -338,6 +380,18 @@ pub struct StatsSnapshot {
     pub decode_avg_ms: f64,
     #[allow(dead_code)]
     pub present_avg_ms: f64,
+    /// True when the host supplies per-frame encode & tx-queue timings (HB_F_TIMING).
+    pub has_host_timing: bool,
+    pub encode_avg_ms: f64,
+    #[allow(dead_code)]
+    pub tx_queue_avg_ms: f64,
+    #[allow(dead_code)]
+    pub tx_pace_avg_ms: f64,
+    #[allow(dead_code)]
+    pub reasm_avg_ms: f64,
+    pub transfer_avg_ms: f64,
+    #[allow(dead_code)]
+    pub cap_wait_avg_ms: f64,
     pub rtt_ms: f64,
     #[allow(dead_code)]
     pub target_fps: u32,
@@ -345,10 +399,53 @@ pub struct StatsSnapshot {
     pub target_kbps: u32,
 }
 
+impl StatsSnapshot {
+    /// Full client decode stage: decode queue wait + decoder execution / internal buffering.
+    pub fn decode_stage_ms(&self) -> f64 {
+        self.queue_avg_ms + self.decode_avg_ms
+    }
+
+    /// 4-stage streaming pipeline latency (ms), independent of FPS and cross-machine ClockSync:
+    /// Encode + Transfer (TxQueue + RTT/2 + Reasm/Pacing/NACK) + Decode (Queue + Exec) + Render.
+    pub fn pipeline_latency_ms(&self) -> f64 {
+        self.encode_avg_ms + self.transfer_avg_ms + self.decode_stage_ms() + self.present_avg_ms
+    }
+}
+
 impl Stats {
-    pub fn record_rtt(&self, us: u64) {
-        self.rtt_us.store(us, Relaxed);
-        push_capped(&mut self.telem_samples.lock().unwrap().rtt, us);
+    pub fn take_frame_buf(&self, need: usize) -> Vec<u8> {
+        let mut pool = self.frame_buf_pool.lock().unwrap();
+        if !pool.is_empty() {
+            // Prefer the largest already-initialized buffer to minimize any resize zero-fill.
+            let mut best = 0usize;
+            for i in 1..pool.len() {
+                if (pool[i].len(), pool[i].capacity()) > (pool[best].len(), pool[best].capacity()) {
+                    best = i;
+                }
+            }
+            let mut buf = pool.swap_remove(best);
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            return buf;
+        }
+        vec![0u8; need]
+    }
+
+    pub fn recycle_frame_buf(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap < 16_384 || cap > (4 << 20) {
+            return;
+        }
+        let mut pool = self.frame_buf_pool.lock().unwrap();
+        if pool.len() < 8 {
+            pool.push(buf);
+        }
+    }
+
+    pub fn record_rtt(&self, raw_us: u64, smooth_us: u64) {
+        self.rtt_us.store(smooth_us, Relaxed);
+        push_capped(&mut self.telem_samples.lock().unwrap().rtt, raw_us);
     }
 
     pub fn record_cap_to_rx(&self, us: u64) {
@@ -356,6 +453,8 @@ impl Stats {
     }
 
     pub fn record_reasm(&self, us: u64) {
+        self.reasm_sum.fetch_add(us, Relaxed);
+        self.reasm_n.fetch_add(1, Relaxed);
         push_capped(&mut self.telem_samples.lock().unwrap().reasm, us);
     }
 
@@ -385,6 +484,31 @@ impl Stats {
         self.present_sum.fetch_add(us, Relaxed);
         self.present_n.fetch_add(1, Relaxed);
         push_capped(&mut self.telem_samples.lock().unwrap().present, us);
+    }
+
+    pub fn record_host_timing(
+        &self,
+        encode_us: u64,
+        tx_queue_us: u64,
+        tx_pace_us: u64,
+        cap_wait_us: Option<u64>,
+    ) {
+        self.has_host_timing.store(true, Relaxed);
+        self.encode_sum.fetch_add(encode_us, Relaxed);
+        self.encode_n.fetch_add(1, Relaxed);
+        self.tx_queue_sum.fetch_add(tx_queue_us, Relaxed);
+        self.tx_queue_n.fetch_add(1, Relaxed);
+        self.tx_pace_sum.fetch_add(tx_pace_us, Relaxed);
+        self.tx_pace_n.fetch_add(1, Relaxed);
+        if let Some(cw) = cap_wait_us {
+            self.cap_wait_sum.fetch_add(cw, Relaxed);
+            self.cap_wait_n.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn record_transfer(&self, us: u64) {
+        self.transfer_sum.fetch_add(us, Relaxed);
+        self.transfer_n.fetch_add(1, Relaxed);
     }
 
     pub fn record_frame_rx(&self) {
@@ -452,8 +576,14 @@ impl Stats {
 
     fn drain_telemetry_samples(&self) -> (TelemetrySamples, u16, u16) {
         let samples = std::mem::take(&mut *self.telem_samples.lock().unwrap());
-        let mft_max = self.telem_mft_queued_max.swap(0, Relaxed).min(u16::MAX as u32) as u16;
-        let q_max = self.telem_decode_queue_max.swap(0, Relaxed).min(u16::MAX as u32) as u16;
+        let mft_max = self
+            .telem_mft_queued_max
+            .swap(0, Relaxed)
+            .min(u16::MAX as u32) as u16;
+        let q_max = self
+            .telem_decode_queue_max
+            .swap(0, Relaxed)
+            .min(u16::MAX as u32) as u16;
         (samples, mft_max, q_max)
     }
 
@@ -461,7 +591,11 @@ impl Stats {
         let avg = |s: &AtomicU64, n: &AtomicU64| {
             let s = s.swap(0, Relaxed);
             let n = n.swap(0, Relaxed);
-            if n == 0 { 0.0 } else { s as f64 / n as f64 / 1000.0 }
+            if n == 0 {
+                0.0
+            } else {
+                s as f64 / n as f64 / 1000.0
+            }
         };
         StatsSnapshot {
             frames: self.frames.swap(0, Relaxed),
@@ -476,6 +610,13 @@ impl Stats {
             queue_avg_ms: avg(&self.queue_sum, &self.queue_n),
             decode_avg_ms: avg(&self.decode_sum, &self.decode_n),
             present_avg_ms: avg(&self.present_sum, &self.present_n),
+            has_host_timing: self.has_host_timing.load(Relaxed),
+            encode_avg_ms: avg(&self.encode_sum, &self.encode_n),
+            tx_queue_avg_ms: avg(&self.tx_queue_sum, &self.tx_queue_n),
+            tx_pace_avg_ms: avg(&self.tx_pace_sum, &self.tx_pace_n),
+            reasm_avg_ms: avg(&self.reasm_sum, &self.reasm_n),
+            transfer_avg_ms: avg(&self.transfer_sum, &self.transfer_n),
+            cap_wait_avg_ms: avg(&self.cap_wait_sum, &self.cap_wait_n),
             rtt_ms: self.rtt_us.load(Relaxed) as f64 / 1000.0,
             target_fps: self.target_fps.load(Relaxed),
             target_kbps: self.target_kbps.load(Relaxed),
@@ -544,7 +685,10 @@ pub fn read_msg(s: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     s.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
     if len == 0 || len > 1 << 20 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad message length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad message length",
+        ));
     }
     let mut body = vec![0u8; len];
     s.read_exact(&mut body)?;
@@ -587,7 +731,10 @@ impl InputSender {
     pub fn mouse_move(&self, x: u16, y: u16) {
         let seq = self.seq.fetch_add(1, Relaxed).wrapping_add(1);
         let mut w = Writer::with_capacity(16);
-        w.udp_header(U_MOUSE_MOVE, 0, self.token).u32(seq).u16(x).u16(y);
+        w.udp_header(U_MOUSE_MOVE, 0, self.token)
+            .u32(seq)
+            .u16(x)
+            .u16(y);
         let _ = self.udp.send_to(&w.0, self.host_udp);
     }
 
@@ -613,7 +760,10 @@ impl InputSender {
             dy -= sy;
             let seq = self.seq.fetch_add(1, Relaxed).wrapping_add(1);
             let mut w = Writer::with_capacity(16);
-            w.udp_header(U_MOUSE_REL, 0, self.token).u32(seq).i16(sx as i16).i16(sy as i16);
+            w.udp_header(U_MOUSE_REL, 0, self.token)
+                .u32(seq)
+                .i16(sx as i16)
+                .i16(sy as i16);
             let _ = self.udp.send_to(&w.0, self.host_udp);
         }
     }
@@ -683,8 +833,13 @@ impl InputSender {
                     // Auto-repeat comes every <= 0.5 s after <= 1 s delay. An older entry means the
                     // key-up was lost (window switch, swallowed by another hook): lift it first so the
                     // Mac sees a fresh press instead of a "repeat" that input methods ignore.
-                    Some(prev) if now.duration_since(prev) > std::time::Duration::from_millis(1100) => {
-                        let msg = format!("key heal: sc=0x{sc:x} stuck {} ms", now.duration_since(prev).as_millis());
+                    Some(prev)
+                        if now.duration_since(prev) > std::time::Duration::from_millis(1100) =>
+                    {
+                        let msg = format!(
+                            "key heal: sc=0x{sc:x} stuck {} ms",
+                            now.duration_since(prev).as_millis()
+                        );
                         crate::crumb(&msg);
                         let mut w = Writer::with_capacity(3);
                         w.u16(sc).u8(0);
@@ -713,7 +868,13 @@ impl InputSender {
 
     /// Lift every key we pressed (focus lost) so nothing sticks on the Mac.
     pub fn release_all(&self) {
-        let keys: Vec<u16> = self.pressed.lock().unwrap().drain().map(|(k, _)| k).collect();
+        let keys: Vec<u16> = self
+            .pressed
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(k, _)| k)
+            .collect();
         for sc in keys {
             let mut w = Writer::with_capacity(3);
             w.u16(sc).u8(0);
@@ -754,7 +915,9 @@ impl InputSender {
                 self.tcp_send(T_PRIVACY_IMAGE, &w.0);
             }
             Some(b) => {
-                if b.len() as u64 > crate::config::PRIVACY_IMAGE_MAX || crate::config::picture_kind(b).is_none() {
+                if b.len() as u64 > crate::config::PRIVACY_IMAGE_MAX
+                    || crate::config::picture_kind(b).is_none()
+                {
                     return;
                 }
                 let total = b.len() as u32;
@@ -812,7 +975,11 @@ impl InputSender {
             if prev != 0 && now.saturating_sub(prev) < KEYFRAME_COOLDOWN_US {
                 return false;
             }
-            if self.last_kf_req_us.compare_exchange_weak(prev, now, Relaxed, Relaxed).is_ok() {
+            if self
+                .last_kf_req_us
+                .compare_exchange_weak(prev, now, Relaxed, Relaxed)
+                .is_ok()
+            {
                 self.tcp_send(T_REQUEST_KEYFRAME, &[]);
                 self.stats.record_keyframe_req();
                 return true;
@@ -872,7 +1039,9 @@ impl Client {
 pub fn raise_thread_priority() {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -886,19 +1055,29 @@ pub fn raise_thread_priority() {
 }
 
 /// A HelloAck too short to parse: not a uulan host of a compatible version.
-const SHORT_HELLO_ACK: &str = "被控端的回复不完整：它可能不是 uulan，或两边的 uulan 版本不一致，请都更新到最新版";
+const SHORT_HELLO_ACK: &str =
+    "被控端的回复不完整：它可能不是 uulan，或两边的 uulan 版本不一致，请都更新到最新版";
 /// No HelloAck in 15 s.
-const HELLO_ACK_TIMEOUT: &str = "等了 15 秒被控端还没有回应：对方电脑可能卡住了或网络很差，请稍后再试";
+const HELLO_ACK_TIMEOUT: &str =
+    "等了 15 秒被控端还没有回应：对方电脑可能卡住了或网络很差，请稍后再试";
 /// Closed without a HelloAck: hosts before the refusal reasons, or not uulan at all.
-const HELLO_ACK_CLOSED: &str = "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
+const HELLO_ACK_CLOSED: &str =
+    "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
 
 /// The Hello message. After the password, optional and in this order (older hosts stop reading
 /// early): the window's video area (0×0 = none), then the screen it is shown on.
 fn hello(p: &Params) -> Vec<u8> {
     let pw = p.password.as_bytes();
-    let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
-        | if p.audio { F_AUDIO } else { 0 }
-        | if p.clipboard { F_CLIPBOARD | F_FILE_CLIP | F_FILE_CLIP_BIDIR } else { 0 }
+    let flags = if p.cursor_in_video {
+        F_CURSOR_IN_VIDEO
+    } else {
+        0
+    } | if p.audio { F_AUDIO } else { 0 }
+        | if p.clipboard {
+            F_CLIPBOARD | F_FILE_CLIP | F_FILE_CLIP_BIDIR
+        } else {
+            0
+        }
         | F_TELEMETRY
         | F_FILE_BROWSE
         | if p.chroma_444 { F_CHROMA_444 } else { 0 };
@@ -908,7 +1087,15 @@ fn hello(p: &Params) -> Vec<u8> {
         .u16(p.height)
         .u16(p.fps)
         .u32(p.bitrate_kbps)
-        .u8(p.hevc as u8)
+        .u8(if p.pyrowave {
+            if p.pyrowave_gpu {
+                3
+            } else {
+                2
+            }
+        } else {
+            p.hevc as u8
+        })
         .u8(flags)
         .u32(p.display_id)
         .u16(pw.len() as u16)
@@ -946,15 +1133,24 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     }
     let parse = || -> Option<SessionInfo> {
         let mut r = Reader::new(&body[1..]);
+        let token = r.u32()?;
+        let udp_port = r.u16()?;
+        let width = r.u16()? as u32;
+        let height = r.u16()? as u32;
+        let fps = r.u16()? as u32;
+        let bitrate_kbps = r.u32()?;
+        let codec = r.u8()?;
         Some(SessionInfo {
             addr,
-            token: r.u32()?,
-            udp_port: r.u16()?,
-            width: r.u16()? as u32,
-            height: r.u16()? as u32,
-            fps: r.u16()? as u32,
-            bitrate_kbps: r.u32()?,
-            hevc: r.u8()? == 1,
+            token,
+            udp_port,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            hevc: codec == 1,
+            pyrowave: codec == 2 || codec == 3,
+            pyrowave_gpu: codec == 3,
             chroma_444: false,
             audio: false,
             clipboard: false,
@@ -987,7 +1183,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     };
     let info = parse().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))?;
 
-    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
     // Big enough for a 4K keyframe burst; macOS caps it at kern.ipc.maxsockbuf (8 MB).
     for mb in [16, 8, 6, 4, 2] {
         if sock.set_recv_buffer_size(mb << 20).is_ok() {
@@ -1006,24 +1206,29 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     stats.target_kbps.store(info.bitrate_kbps, Relaxed);
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
-    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()? };
+    let closer = Closer {
+        stop: stop.clone(),
+        tcp: tcp.try_clone()?,
+    };
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
     {
         let mut w = tcp.try_clone()?;
-        std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
-            while let Ok(msg) = tcp_rx.recv() {
-                let t0 = Instant::now();
-                if w.write_all(&msg).is_err() {
-                    // Wake tcp-rx immediately instead of leaving it blocked on silent link loss.
-                    let _ = w.shutdown(std::net::Shutdown::Both);
-                    break;
+        std::thread::Builder::new()
+            .name("tcp-tx".into())
+            .spawn(move || {
+                while let Ok(msg) = tcp_rx.recv() {
+                    let t0 = Instant::now();
+                    if w.write_all(&msg).is_err() {
+                        // Wake tcp-rx immediately instead of leaving it blocked on silent link loss.
+                        let _ = w.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                    let ms = t0.elapsed().as_millis();
+                    if ms >= 50 {
+                        crumb(&format!("tcp write of {} bytes took {ms} ms", msg.len()));
+                    }
                 }
-                let ms = t0.elapsed().as_millis();
-                if ms >= 50 {
-                    crumb(&format!("tcp write of {} bytes took {ms} ms", msg.len()));
-                }
-            }
-        })?;
+            })?;
     }
     let input_bind: SocketAddr = match host_udp {
         SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -1054,56 +1259,88 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         let mut tcp = tcp;
         let stop = stop.clone();
         let stats = stats.clone();
-        std::thread::Builder::new().name("tcp-rx".into()).spawn(move || {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            raise_thread_priority();
-            let mut last_targets_rev: Option<u32> = None;
-            let reason = loop {
-                if stop.load(Relaxed) {
-                    return; // closed on purpose: no Disconnected event
-                }
-                match read_msg(&mut tcp) {
-                    Ok((ty, body)) => {
-                        if ty == T_STREAM_SIZE && body.len() >= 8 {
-                            let mut r = Reader::new(&body);
-                            if let (Some(w), Some(h), Some(id)) = (r.u16(), r.u16(), r.u32()) {
-                                stats.pending_size.store((w as u64) << 48 | (h as u64) << 32 | id as u64, Relaxed);
+        std::thread::Builder::new()
+            .name("tcp-rx".into())
+            .spawn(move || {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                raise_thread_priority();
+                let mut last_targets_rev: Option<u32> = None;
+                let reason = loop {
+                    if stop.load(Relaxed) {
+                        return; // closed on purpose: no Disconnected event
+                    }
+                    match read_msg(&mut tcp) {
+                        Ok((ty, body)) => {
+                            if ty == T_STREAM_SIZE && body.len() >= 8 {
+                                let mut r = Reader::new(&body);
+                                if let (Some(w), Some(h), Some(id)) = (r.u16(), r.u16(), r.u32()) {
+                                    stats.pending_size.store(
+                                        (w as u64) << 48 | (h as u64) << 32 | id as u64,
+                                        Relaxed,
+                                    );
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        if let Some(ev) = parse_event(ty, &body) {
-                            if let Event::StreamTargets { fps, kbps, revision, .. } = &ev {
-                                let accept = last_targets_rev.map_or(true, |prev| *revision >= prev);
-                                if accept {
-                                    last_targets_rev = Some(*revision);
-                                    if *fps > 0 {
-                                        stats.target_fps.store(*fps as u32, Relaxed);
-                                    }
-                                    if *kbps > 0 {
-                                        stats.target_kbps.store(*kbps, Relaxed);
+                            if let Some(ev) = parse_event(ty, &body) {
+                                if let Event::StreamTargets {
+                                    fps,
+                                    kbps,
+                                    revision,
+                                    ..
+                                } = &ev
+                                {
+                                    let accept =
+                                        last_targets_rev.map_or(true, |prev| *revision >= prev);
+                                    if accept {
+                                        last_targets_rev = Some(*revision);
+                                        if *fps > 0 {
+                                            stats.target_fps.store(*fps as u32, Relaxed);
+                                        }
+                                        if *kbps > 0 {
+                                            stats.target_kbps.store(*kbps, Relaxed);
+                                        }
                                     }
                                 }
-                            }
-                            if ev_tx.send(ev).is_err() {
-                                break "receiver gone".to_string();
+                                if ev_tx.send(ev).is_err() {
+                                    break "receiver gone".to_string();
+                                }
                             }
                         }
+                        Err(e) => break crate::session::connection_broke(&e),
                     }
-                    Err(e) => break crate::session::connection_broke(&e),
+                };
+                if stop.swap(true, Relaxed) {
+                    return;
                 }
-            };
-            if stop.swap(true, Relaxed) {
-                return;
-            }
-            let _ = ev_tx.send(Event::Disconnected(reason));
-        })?;
+                let _ = ev_tx.send(Event::Disconnected(reason));
+            })?;
     }
 
-    let (rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop);
+    let (rx, frame_rx) = UdpRx::new(
+        udp,
+        host_udp,
+        info.token,
+        info.telemetry,
+        info.pyrowave,
+        input.clone(),
+        audio.clone(),
+        stop,
+    );
     let frame_sink = rx.sink_slot.clone();
-    std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
+    std::thread::Builder::new()
+        .name("udp-rx".into())
+        .spawn(move || rx.run())?;
 
-    Ok(Client { info, input, stats, audio, frames: frame_rx, frame_sink, events: ev_rx, closer })
+    Ok(Client {
+        info,
+        input,
+        stats,
+        audio,
+        frames: frame_rx,
+        frame_sink,
+        events: ev_rx,
+        closer,
+    })
 }
 
 fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
@@ -1115,7 +1352,10 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
     let mut early = Vec::new();
     let mut skipped = 0usize;
     let res = loop {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
             break Err(anyhow!(HELLO_ACK_TIMEOUT));
         };
         tcp.set_read_timeout(Some(rem))?;
@@ -1123,7 +1363,9 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
             Ok(m) => m,
             Err(e) => {
                 break Err(match e.kind() {
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => anyhow!(HELLO_ACK_TIMEOUT),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                        anyhow!(HELLO_ACK_TIMEOUT)
+                    }
                     io::ErrorKind::UnexpectedEof => anyhow!(HELLO_ACK_CLOSED),
                     io::ErrorKind::InvalidData => anyhow!(SHORT_HELLO_ACK),
                     _ => anyhow!(crate::session::connection_broke(&e)),
@@ -1156,7 +1398,14 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             let w = r.u16()?;
             let h = r.u16()?;
             let bgra = r.bytes(w as usize * h as usize * 4)?.to_vec();
-            Some(Event::CursorShape { id, hot_x, hot_y, w, h, bgra })
+            Some(Event::CursorShape {
+                id,
+                hot_x,
+                hot_y,
+                w,
+                h,
+                bgra,
+            })
         }
         T_CURSOR_SET => Some(Event::CursorSet(r.u32()?)),
         T_BYE => Some(Event::Bye(r.u8()?)),
@@ -1172,10 +1421,17 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             let fps = r.u16()?;
             let kbps = r.u32()?;
             let revision = r.u32()?;
-            Some(Event::StreamTargets { reason, fps, kbps, revision })
+            Some(Event::StreamTargets {
+                reason,
+                fps,
+                kbps,
+                revision,
+            })
         }
         T_CLIPBOARD => match r.u8()? {
-            CLIP_TEXT => Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned())),
+            CLIP_TEXT => Some(Event::Clipboard(
+                String::from_utf8_lossy(r.rest()).into_owned(),
+            )),
             CLIP_FILES => crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles),
             _ => None,
         },
@@ -1195,10 +1451,54 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
     }
 }
 
+/// QUIC RFC 9002 §6.1.1 packet reordering threshold for event-driven instant NACK.
+const K_PACKET_THRESHOLD: u16 = 3;
+/// Tighter reordering threshold for UEP-protected critical PyroWave packets.
+const K_CRIT_THRESHOLD: u16 = 2;
+
+/// One RS FEC group inside an `Asm` frame (allocated only when `U_FEC` packets arrive).
+struct FecGroup {
+    start: u16,
+    data_count: u16,
+    parity_count: u8,
+    parities: Vec<(u8, Vec<u8>)>,
+    recovered: bool,
+}
+
+/// Variable-length PyroWave block-aligned ALF assembly state (allocated only for `U_PYRO_BLK` frames).
+struct AlfAsm {
+    pkts: Vec<Option<Vec<u8>>>,
+    crit_pkts: u16,
+    got_crit: u16,
+    seq_hdr_pkt: Option<u16>,
+    partial_ok: bool,
+    total_blocks: u32,
+    got_blocks: u32,
+    got_bytes: usize,
+}
+
 /// One frame being reassembled. `count == 0` means "known missing, no packet seen yet".
 struct Asm {
     count: u16,
     got: u16,
+    /// Payload size of every non-last fragment (`0` until any `idx < count - 1` arrives, or
+    /// `payload.len()` when `count == 1`). Established per frame so PMTUD can change MTU mid-stream.
+    chunk_size: usize,
+    /// Cached "large frame" classification (~>64 KB) locked in at `init` so expected/missing big
+    /// counters always stay paired even if MTU changes.
+    big_frame: bool,
+    /// Temporary stash if `idx == count - 1` arrives before any non-last fragment establishes
+    /// `chunk_size` (only possible when `count > 1` and packets reorder).
+    last_frag: Option<Vec<u8>>,
+    /// True if this frame carries adaptive `U_FEC` parity shards (grants short grace window before NACK).
+    has_fec: bool,
+    /// Authoritative final-fragment length advertised by `U_FEC` (used if the final fragment is lost
+    /// and reconstructed from RS parity).
+    fec_last_len: Option<usize>,
+    /// Active RS FEC groups for this frame (empty when FEC is not used).
+    fec_groups: Vec<FecGroup>,
+    /// Present for PyroWave ALF block-aligned frames (`U_PYRO_BLK`), `None` for standard `U_VIDEO`.
+    alf: Option<AlfAsm>,
     have: Vec<bool>,
     counted_missing: Vec<bool>,
     whole_frame_missed: bool,
@@ -1227,6 +1527,13 @@ impl Asm {
         Asm {
             count: 0,
             got: 0,
+            chunk_size: 0,
+            big_frame: false,
+            last_frag: None,
+            has_fec: false,
+            fec_last_len: None,
+            fec_groups: Vec::new(),
+            alf: None,
             have: Vec::new(),
             counted_missing: Vec::new(),
             whole_frame_missed: false,
@@ -1245,23 +1552,179 @@ impl Asm {
             nack_tries: Vec::new(),
         }
     }
-    fn init(&mut self, count: u16, stats: &Stats) {
+    fn init(&mut self, count: u16, chunk_hint: usize, est_chunk: usize, stats: &Stats) {
         self.count = count;
+        self.chunk_size = chunk_hint;
+        let est_bytes = (count as usize).saturating_mul(if chunk_hint > 0 {
+            chunk_hint
+        } else {
+            est_chunk.max(MAX_PAYLOAD)
+        });
+        self.big_frame = count > 1 && est_bytes > (BIG_FRAME_PKTS as usize * MAX_PAYLOAD);
         self.have = vec![false; count as usize];
         self.counted_missing = vec![self.whole_frame_missed; count as usize];
         self.nacked_at = vec![0; count as usize];
         self.nack_tries = vec![0; count as usize];
-        self.data = vec![0; count as usize * MAX_PAYLOAD];
-        stats.add_pkts_expected(count as u32, self.big());
+        if chunk_hint > 0 || count == 1 {
+            self.data = stats.take_frame_buf(count as usize * chunk_hint);
+        }
+        stats.add_pkts_expected(count as u32, self.big_frame);
         if self.whole_frame_missed {
-            stats.add_pkts_missing_orig(count as u32, self.big());
+            stats.add_pkts_missing_orig(count as u32, self.big_frame);
+        }
+    }
+    fn init_alf(
+        &mut self,
+        count: u16,
+        crit_pkts: u16,
+        total_blocks: u32,
+        est_chunk: usize,
+        stats: &Stats,
+    ) {
+        self.count = count;
+        self.chunk_size = est_chunk.max(MAX_PAYLOAD);
+        let est_bytes = (count as usize).saturating_mul(self.chunk_size);
+        self.big_frame = count > 1 && est_bytes > (BIG_FRAME_PKTS as usize * MAX_PAYLOAD);
+        self.have = vec![false; count as usize];
+        self.counted_missing = vec![self.whole_frame_missed; count as usize];
+        self.nacked_at = vec![0; count as usize];
+        self.nack_tries = vec![0; count as usize];
+        self.alf = Some(AlfAsm {
+            pkts: vec![None; count as usize],
+            crit_pkts,
+            got_crit: 0,
+            seq_hdr_pkt: None,
+            partial_ok: false,
+            total_blocks,
+            got_blocks: 0,
+            got_bytes: 0,
+        });
+        stats.add_pkts_expected(count as u32, self.big_frame);
+        if self.whole_frame_missed {
+            stats.add_pkts_missing_orig(count as u32, self.big_frame);
         }
     }
     fn complete(&self) -> bool {
         self.count > 0 && self.got == self.count
     }
+    /// True if this PyroWave ALF full keyframe satisfies `pyrowave-codec`'s `allow_partial`
+    /// criteria: `SequenceHeader` + all Level 4 critical packets present and > 90% of blocks received.
+    fn alf_partial_ready(&self) -> bool {
+        if !self.key || self.count == 0 {
+            return false;
+        }
+        let Some(alf) = self.alf.as_ref() else {
+            return false;
+        };
+        alf.partial_ok
+            && alf.seq_hdr_pkt.is_some()
+            && alf.got_crit >= alf.crit_pkts
+            && alf.total_blocks > 0
+            && (alf.got_blocks as u64) * 100 > (alf.total_blocks as u64) * 90
+    }
+    /// Attempts GF(256) RS erasure recovery on `fec_groups[group_idx]`.
+    /// Returns the number of missing data fragments recovered.
+    fn try_fec_recover(&mut self, group_idx: usize) -> usize {
+        if self.alf.is_some() || self.chunk_size == 0 || group_idx >= self.fec_groups.len() {
+            return 0;
+        }
+        if self.fec_groups[group_idx].recovered {
+            return 0;
+        }
+        let start = self.fec_groups[group_idx].start as usize;
+        let k = self.fec_groups[group_idx].data_count as usize;
+        let end = start + k;
+        if end > self.count as usize {
+            return 0;
+        }
+        let mut missing_local = Vec::new();
+        for local in 0..k {
+            if !self.have[start + local] {
+                missing_local.push(local);
+            }
+        }
+        if missing_local.is_empty() {
+            self.fec_groups[group_idx].recovered = true;
+            self.fec_groups[group_idx].parities.clear();
+            return 0;
+        }
+        if missing_local.len() > self.fec_groups[group_idx].parities.len() {
+            return 0;
+        }
+        let chunk = self.chunk_size;
+        let last_idx = self.count as usize - 1;
+        let mut present_data: Vec<(usize, &[u8])> = Vec::with_capacity(k - missing_local.len());
+        for local in 0..k {
+            let gidx = start + local;
+            if self.have[gidx] {
+                let off = gidx * chunk;
+                let len = if gidx == last_idx {
+                    self.last_len
+                } else {
+                    chunk
+                };
+                present_data.push((local, &self.data[off..off + len]));
+            }
+        }
+        let present_parity: Vec<(u8, &[u8])> = self.fec_groups[group_idx]
+            .parities
+            .iter()
+            .map(|(r, buf)| (*r, buf.as_slice()))
+            .collect();
+        let Some(recovered) = crate::fec::decode_missing(
+            k,
+            chunk,
+            &present_data,
+            &missing_local,
+            &present_parity,
+        ) else {
+            return 0;
+        };
+        let fec_last_len = self.fec_last_len.unwrap_or(chunk).min(chunk);
+        for (&local, shard) in missing_local.iter().zip(&recovered) {
+            let gidx = start + local;
+            let off = gidx * chunk;
+            let copy_len = if gidx == last_idx {
+                self.last_len = fec_last_len;
+                fec_last_len
+            } else {
+                chunk
+            };
+            self.data[off..off + copy_len].copy_from_slice(&shard[..copy_len]);
+            self.have[gidx] = true;
+            self.got += 1;
+            self.hi = self.hi.max(gidx as u16 + 1);
+        }
+        self.fec_groups[group_idx].recovered = true;
+        self.fec_groups[group_idx].parities.clear();
+        missing_local.len()
+    }
+    /// True if fragment `idx` sits inside an unrecovered FEC group whose current loss is still
+    /// within the group's parity budget (so we let FEC recover it in 0 RTT instead of NACKing early).
+    fn protected_by_pending_fec(&self, idx: usize) -> bool {
+        if !self.has_fec {
+            return false;
+        }
+        // Check if we already know the group covering `idx`.
+        for g in &self.fec_groups {
+            let s = g.start as usize;
+            let e = s + g.data_count as usize;
+            if idx >= s && idx < e {
+                if g.recovered {
+                    return false;
+                }
+                let miss = (s..e).filter(|&j| !self.have[j]).count();
+                // If missing already exceeds parity_count, FEC cannot save this group: NACK immediately.
+                return miss <= g.parity_count as usize;
+            }
+        }
+        // Group parity hasn't arrived yet: allow a brief window before the end of a 48-pkt group.
+        let group_start = (idx / FEC_MAX_DATA_SHARDS) * FEC_MAX_DATA_SHARDS;
+        let group_end = (group_start + FEC_MAX_DATA_SHARDS).min(self.count as usize);
+        (self.hi as usize) < group_end
+    }
     fn big(&self) -> bool {
-        self.count > BIG_FRAME_PKTS
+        self.big_frame
     }
     fn count_remaining_missing(&mut self, stats: &Stats) {
         if self.count == 0 {
@@ -1279,10 +1742,11 @@ impl Asm {
 }
 
 struct UdpRx {
-    sock: UdpSocket,
+    sock: Arc<UdpSocket>,
     host: SocketAddr,
     token: u32,
     telemetry_enabled: bool,
+    pyrowave: bool,
     telem_seq: u32,
     frames: BTreeMap<u32, Asm>,
     next: Option<u32>,
@@ -1302,6 +1766,17 @@ struct UdpRx {
     last_telemetry: u64,
     last_tick: u64,
     last_delivered: u32,
+    /// Most recently observed non-last video fragment payload size (defaults to `MAX_PAYLOAD`).
+    last_chunk_size: usize,
+    /// Last frame_id whose HB_F_TIMING trailer was ingested (prevents duplicate counting).
+    last_hb_timing_fid: u32,
+    /// Most recent host tx_queue_us (fallback if one per-frame heartbeat packet is lost).
+    last_tx_queue_us: u64,
+    /// Host tx_queue_us for frames whose HB_F_TIMING arrived before deliver() (e.g. NACK repair).
+    host_timings: VecDeque<(u32, u64)>,
+    /// Delivered frames awaiting their immediate HB_F_TIMING trailer:
+    /// (frame_id, one_way_us, reasm_us, delivered_at_us).
+    pending_xfer: VecDeque<(u32, u64, u64, u64)>,
     /// Smallest-recent RTT for the NACK timers (one late pong must not stretch them).
     rtt_us: u64,
     /// Link-alive clock: follows the wall clock while packets keep arriving, but a silence adds
@@ -1337,16 +1812,18 @@ impl UdpRx {
         host: SocketAddr,
         token: u32,
         telemetry_enabled: bool,
+        pyrowave: bool,
         input: Arc<InputSender>,
         audio: Arc<AudioQueue>,
         stop: Arc<AtomicBool>,
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
         let rx = UdpRx {
-            sock,
+            sock: Arc::new(sock),
             host,
             token,
             telemetry_enabled,
+            pyrowave,
             telem_seq: 0,
             frames: BTreeMap::new(),
             next: None,
@@ -1366,6 +1843,11 @@ impl UdpRx {
             alive_at_rx: 0,
             repair_us: 0,
             last_delivered: 0,
+            last_chunk_size: MAX_PAYLOAD,
+            last_hb_timing_fid: 0,
+            last_tx_queue_us: 0,
+            host_timings: VecDeque::with_capacity(32),
+            pending_xfer: VecDeque::with_capacity(16),
             tx,
             sink_slot: FrameSinkSlot::default(),
             sink: None,
@@ -1374,7 +1856,11 @@ impl UdpRx {
             clock: Arc::new(ClockSync::default()),
             audio,
             stop,
-            drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
+            drop_rate: std::env::var("UULAN_DROP")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                / 100.0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
         };
         (rx, frames)
@@ -1406,8 +1892,13 @@ impl UdpRx {
 
     fn send_hello(&mut self, now: u64) {
         self.last_hello = now;
+        let mut flags = U_HELLO_F_FEC;
+        if self.pyrowave {
+            flags |= U_HELLO_F_PYROWAVE_ALF;
+        }
         let mut w = Writer::with_capacity(12);
-        w.udp_header(U_HELLO, 0, self.token).u32(self.last_delivered);
+        w.udp_header(U_HELLO, flags, self.token)
+            .u32(self.last_delivered);
         self.send(&w.0);
     }
 
@@ -1492,26 +1983,45 @@ impl UdpRx {
         self.last_telemetry = start;
         self.last_tick = start;
 
-        let mut buf = vec![0u8; 2048];
+        let sock = self.sock.clone();
+        let host_ip = self.host.ip();
+        let mut uro = crate::udp_offload::UdpUro::new(&sock);
+        if uro.is_enabled() {
+            crumb(&format!(
+                "udp-rx: URO enabled (max {} B)",
+                crate::udp_offload::URO_MAX_COALESCED_BYTES
+            ));
+        }
         // Stall watchdog: the recv timeout is 2 ms, so any longer gap means this thread was
         // blocked or not scheduled. Written to client.log with the step that was running.
         let mut loop_end = now_us();
         let mut stall_logs = 0u32;
         while !self.stop.load(Relaxed) {
             HB_UDP.store(now_us(), Relaxed);
-            let r = self.sock.recv_from(&mut buf);
-            let t_recv = now_us();
+            let mut handled = false;
+            let mut t_recv = 0u64;
             let mut what = "recv";
             let mut recv_err: Option<(io::ErrorKind, Option<i32>)> = None;
-            match r {
-                Ok((n, from)) if from.ip() == self.host.ip() => {
-                    self.handle(&buf[..n]);
-                    what = "handle";
+            match uro.recv_batch(&sock, |from, pkt| {
+                if !handled {
+                    t_recv = now_us();
+                    handled = true;
                 }
-                Ok(_) => {}
+                if from.ip() == host_ip {
+                    self.handle(pkt);
+                }
+            }) {
+                Ok(_) => {
+                    if handled {
+                        what = "handle";
+                    } else {
+                        t_recv = now_us();
+                    }
+                }
                 // Timeouts are our tick; Windows also reports ICMP port-unreachable
                 // as WSAECONNRESET on UDP sockets, which is harmless here.
                 Err(e) => {
+                    t_recv = now_us();
                     recv_err = Some((e.kind(), e.raw_os_error()));
                 }
             }
@@ -1545,7 +2055,10 @@ impl UdpRx {
 
     fn handle(&mut self, p: &[u8]) {
         let mut r = Reader::new(p);
-        let (Some(magic), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
+        let (Some(magic), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32())
+        else {
+            return;
+        };
         if magic != MAGIC || tok != self.token {
             return;
         }
@@ -1557,18 +2070,113 @@ impl UdpRx {
                 if self.simulated_loss() {
                     return;
                 }
-                let (Some(fid), Some(idx), Some(count), Some(cap)) = (r.u32(), r.u16(), r.u16(), r.u64()) else { return };
+                let (Some(fid), Some(idx), Some(count), Some(cap)) =
+                    (r.u32(), r.u16(), r.u16(), r.u64())
+                else {
+                    return;
+                };
                 let payload = r.rest();
-                self.on_video(fid, idx, count, flags & 1 != 0, cap, payload);
+                self.on_video(
+                    fid,
+                    idx,
+                    count,
+                    flags & VID_F_KEY != 0,
+                    flags & VID_F_FEC != 0,
+                    cap,
+                    payload,
+                );
+            }
+            U_FEC => {
+                if self.simulated_loss() {
+                    return;
+                }
+                let (
+                    Some(fid),
+                    Some(group_start),
+                    Some(data_count),
+                    Some(parity_idx),
+                    Some(parity_count),
+                    Some(frame_count),
+                    Some(chunk_size),
+                    Some(last_len),
+                    Some(cap),
+                ) = (
+                    r.u32(),
+                    r.u16(),
+                    r.u16(),
+                    r.u8(),
+                    r.u8(),
+                    r.u16(),
+                    r.u16(),
+                    r.u16(),
+                    r.u64(),
+                )
+                else {
+                    return;
+                };
+                let payload = r.rest();
+                self.on_fec(
+                    fid,
+                    flags & VID_F_KEY != 0,
+                    group_start,
+                    data_count,
+                    parity_idx,
+                    parity_count,
+                    frame_count,
+                    chunk_size as usize,
+                    last_len as usize,
+                    cap,
+                    payload,
+                );
+            }
+            U_PYRO_BLK => {
+                if self.simulated_loss() {
+                    return;
+                }
+                let (
+                    Some(fid),
+                    Some(idx),
+                    Some(count),
+                    Some(crit_pkts),
+                    Some(blocks_in_pkt),
+                    Some(total_blocks),
+                    Some(cap),
+                ) = (
+                    r.u32(),
+                    r.u16(),
+                    r.u16(),
+                    r.u16(),
+                    r.u16(),
+                    r.u32(),
+                    r.u64(),
+                )
+                else {
+                    return;
+                };
+                let payload = r.rest();
+                self.on_pyro_blk(
+                    fid,
+                    idx,
+                    count,
+                    crit_pkts,
+                    blocks_in_pkt,
+                    total_blocks,
+                    flags,
+                    cap,
+                    payload,
+                );
             }
             U_PONG => {
-                let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else { return };
+                let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else {
+                    return;
+                };
                 let h3 = r.u64();
                 let c4 = now_us();
                 let (rtt, offset) = if let Some(h3) = h3 {
                     let host_proc = h3.saturating_sub(h2);
                     let rtt = c4.saturating_sub(c1).saturating_sub(host_proc);
-                    let offset = (((h2 as i128) - (c1 as i128)) + ((h3 as i128) - (c4 as i128))) / 2;
+                    let offset =
+                        (((h2 as i128) - (c1 as i128)) + ((h3 as i128) - (c4 as i128))) / 2;
                     (rtt, offset as i64)
                 } else {
                     let rtt = c4.saturating_sub(c1);
@@ -1576,11 +2184,16 @@ impl UdpRx {
                     (rtt, offset)
                 };
                 self.clock.add(rtt, offset);
-                self.stats.record_rtt(rtt);
-                self.rtt_us = if self.rtt_us == 0 { rtt } else { rtt.min((self.rtt_us * 7 + rtt) / 8 + 200) };
+                self.rtt_us = if self.rtt_us == 0 {
+                    rtt
+                } else {
+                    rtt.min((self.rtt_us * 7 + rtt) / 8 + 200)
+                };
+                self.stats.record_rtt(rtt, self.rtt_us);
             }
             U_AUDIO => {
-                let (Some(seq), Some(_cap), Some(rate), Some(ch), Some(frames)) = (r.u32(), r.u64(), r.u32(), r.u8(), r.u16())
+                let (Some(seq), Some(_cap), Some(rate), Some(ch), Some(frames)) =
+                    (r.u32(), r.u64(), r.u32(), r.u8(), r.u16())
                 else {
                     return;
                 };
@@ -1601,14 +2214,67 @@ impl UdpRx {
                         // A frame up to `last` is not delivered yet: some of it was lost.
                         self.tick_now = self.next.is_some_and(|n| n <= last);
                     }
+                    if flags & HB_F_TIMING != 0 {
+                        if let (Some(encode_us), Some(tx_queue_us), Some(tx_pace_us), Some(cap_wait_raw)) =
+                            (r.u32(), r.u32(), r.u32(), r.u32())
+                        {
+                            self.on_host_timing(
+                                last,
+                                encode_us as u64,
+                                tx_queue_us as u64,
+                                tx_pace_us as u64,
+                                cap_wait_raw,
+                            );
+                        }
+                    }
+                }
+            }
+            U_MTU_PROBE => {
+                if let (Some(probe_id), Some(udp_len)) = (r.u32(), r.u16()) {
+                    let want = udp_len as usize;
+                    if want >= MTU_PROBE_HDR
+                        && want <= PMTUD_MAX_UDP_PAYLOAD
+                        && p.len() == want
+                    {
+                        let mut w = Writer::with_capacity(MTU_PROBE_HDR);
+                        w.udp_header(U_MTU_ACK, 0, self.token)
+                            .u32(probe_id)
+                            .u16(udp_len);
+                        self.send(&w.0);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn on_video(&mut self, fid: u32, idx: u16, count: u16, key: bool, cap: u64, payload: &[u8]) {
-        if count == 0 || idx >= count || payload.len() > MAX_PAYLOAD {
+    fn send_nack(&self, fid: u32, missing: &[u16]) {
+        let mut w = Writer::with_capacity(16 + missing.len() * 2);
+        w.udp_header(U_NACK, 0, self.token)
+            .u32(fid)
+            .u16(missing.len() as u16);
+        for i in missing {
+            w.u16(*i);
+        }
+        self.send(&w.0);
+        self.stats.record_nack_sent();
+    }
+
+    fn on_video(
+        &mut self,
+        fid: u32,
+        idx: u16,
+        count: u16,
+        key: bool,
+        has_fec: bool,
+        cap: u64,
+        payload: &[u8],
+    ) {
+        if count == 0 || idx >= count || payload.len() > PMTUD_MAX_VIDEO_PAYLOAD {
+            return;
+        }
+        let is_last = idx + 1 == count;
+        if !is_last && payload.is_empty() {
             return;
         }
         if let Some(n) = self.next {
@@ -1623,20 +2289,80 @@ impl UdpRx {
         if self.first_activity_us == 0 {
             self.first_activity_us = now;
         }
+        let prev_max = self.max_seen;
         self.max_seen = self.max_seen.max(fid);
+        if fid > prev_max && self.next.is_some_and(|n| fid > n) {
+            self.tick_now = true;
+        }
         let alive = self.alive_now(now);
-        let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
+        let est_chunk = self.last_chunk_size;
+        let a = self
+            .frames
+            .entry(fid)
+            .or_insert_with(|| Asm::placeholder(now, alive));
         let mut repair = None;
         if a.count == 0 {
-            a.init(count, &self.stats);
+            let chunk_hint = if !is_last || count == 1 {
+                payload.len()
+            } else {
+                0
+            };
+            a.init(count, chunk_hint, est_chunk, &self.stats);
             // First fragment of a frame we NACKed whole: a repair-delay sample.
             if a.last_nack != 0 {
                 repair = Some(alive.saturating_sub(a.last_nack));
             }
         }
         let i = idx as usize;
-        if a.count != count || a.have[i] {
+        if a.count != count || a.alf.is_some() || a.have[i] {
             return;
+        }
+        if count == 1 {
+            if a.data.len() < payload.len() {
+                a.data.resize(payload.len(), 0);
+            }
+            a.data[..payload.len()].copy_from_slice(payload);
+            a.last_len = payload.len();
+        } else if !is_last {
+            if a.chunk_size == 0 {
+                if a.last_frag
+                    .as_ref()
+                    .is_some_and(|lf| lf.len() > payload.len())
+                {
+                    return;
+                }
+                a.chunk_size = payload.len();
+                a.data = self
+                    .stats
+                    .take_frame_buf(count as usize * a.chunk_size);
+                if let Some(lf) = a.last_frag.take() {
+                    let last_off = (count as usize - 1) * a.chunk_size;
+                    a.data[last_off..last_off + lf.len()].copy_from_slice(&lf);
+                }
+            } else if payload.len() != a.chunk_size {
+                return;
+            }
+            let off = i * a.chunk_size;
+            a.data[off..off + payload.len()].copy_from_slice(payload);
+        } else {
+            // Last fragment of a multi-fragment frame.
+            if a.chunk_size == 0 {
+                a.last_frag = Some(payload.to_vec());
+                a.last_len = payload.len();
+            } else {
+                if payload.len() > a.chunk_size {
+                    return;
+                }
+                let off = i * a.chunk_size;
+                a.data[off..off + payload.len()].copy_from_slice(payload);
+                a.last_len = payload.len();
+            }
+        }
+        if !is_last && a.chunk_size > 0 {
+            self.last_chunk_size = a.chunk_size;
+        }
+        if has_fec {
+            a.has_fec = true;
         }
         if a.nacked_at[i] != 0 {
             repair = Some(alive.saturating_sub(a.nacked_at[i]));
@@ -1647,13 +2373,50 @@ impl UdpRx {
         a.last_rx_alive = alive;
         a.key = key;
         a.cap = cap;
-        let off = i * MAX_PAYLOAD;
-        a.data[off..off + payload.len()].copy_from_slice(payload);
-        if idx == count - 1 {
-            a.last_len = payload.len();
-        }
         self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+        // If parity shards for this fragment's FEC group already arrived, try 0-RTT recovery now.
+        if !a.complete() && !a.fec_groups.is_empty() {
+            for gidx in 0..a.fec_groups.len() {
+                let s = a.fec_groups[gidx].start as usize;
+                let e = s + a.fec_groups[gidx].data_count as usize;
+                if i >= s && i < e {
+                    a.try_fec_recover(gidx);
+                    break;
+                }
+            }
+        }
         let complete = a.complete();
+        // P0: Event-driven instant NACK (QUIC RFC 9002 kPacketThreshold = 3).
+        let mut instant_missing: Vec<u16> = Vec::new();
+        if !complete && !a.whole_frame_missed && a.hi > K_PACKET_THRESHOLD {
+            let limit = (a.hi - K_PACKET_THRESHOLD) as usize;
+            let mut newly = 0u32;
+            for j in 0..limit {
+                if a.have[j] || a.nacked_at[j] != 0 || a.protected_by_pending_fec(j) {
+                    continue;
+                }
+                a.nacked_at[j] = alive;
+                a.nack_tries[j] = 1;
+                if !a.counted_missing[j] {
+                    a.counted_missing[j] = true;
+                    newly += 1;
+                }
+                instant_missing.push(j as u16);
+                if instant_missing.len() >= 600 {
+                    break;
+                }
+            }
+            if newly > 0 {
+                self.stats.add_pkts_missing_orig(newly, a.big());
+            }
+            if !instant_missing.is_empty() {
+                a.last_nack = alive;
+                a.nacks = a.nacks.saturating_add(1);
+            }
+        }
+        if !instant_missing.is_empty() {
+            self.send_nack(fid, &instant_missing);
+        }
         if let Some(d) = repair {
             self.note_repair(d);
         }
@@ -1662,11 +2425,254 @@ impl UdpRx {
         }
     }
 
-    fn drop_before(&mut self, id: u32) {
+    #[allow(clippy::too_many_arguments)]
+    fn on_fec(
+        &mut self,
+        fid: u32,
+        key: bool,
+        group_start: u16,
+        data_count: u16,
+        parity_idx: u8,
+        parity_count: u8,
+        frame_count: u16,
+        chunk_size: usize,
+        last_len: usize,
+        cap: u64,
+        payload: &[u8],
+    ) {
+        if frame_count == 0
+            || data_count == 0
+            || data_count as usize > FEC_MAX_DATA_SHARDS
+            || parity_count == 0
+            || parity_count as usize > FEC_MAX_PARITY_SHARDS
+            || parity_idx >= parity_count
+            || (group_start as usize) + (data_count as usize) > frame_count as usize
+            || chunk_size == 0
+            || chunk_size > PMTUD_MAX_FEC_PAYLOAD
+            || last_len > chunk_size
+            || payload.len() != chunk_size
+        {
+            return;
+        }
+        if let Some(n) = self.next {
+            if fid < n {
+                return;
+            }
+        }
+        let now = now_us();
+        if self.first_video_us == 0 {
+            self.first_video_us = now;
+        }
+        if self.first_activity_us == 0 {
+            self.first_activity_us = now;
+        }
+        self.max_seen = self.max_seen.max(fid);
+        let alive = self.alive_now(now);
+        let est_chunk = self.last_chunk_size;
+        let a = self
+            .frames
+            .entry(fid)
+            .or_insert_with(|| Asm::placeholder(now, alive));
+        if a.count == 0 {
+            a.init(frame_count, chunk_size, est_chunk, &self.stats);
+        }
+        if a.count != frame_count || a.alf.is_some() || a.complete() {
+            return;
+        }
+        if a.chunk_size == 0 {
+            if a.last_frag.as_ref().is_some_and(|lf| lf.len() > chunk_size) {
+                return;
+            }
+            a.chunk_size = chunk_size;
+            a.data = self
+                .stats
+                .take_frame_buf(frame_count as usize * chunk_size);
+            if let Some(lf) = a.last_frag.take() {
+                let last_off = (frame_count as usize - 1) * chunk_size;
+                a.data[last_off..last_off + lf.len()].copy_from_slice(&lf);
+            }
+        } else if a.chunk_size != chunk_size {
+            return;
+        }
+        a.has_fec = true;
+        a.fec_last_len = Some(last_len);
+        a.last_rx_alive = alive;
+        a.key = key;
+        a.cap = cap;
+        self.last_chunk_size = chunk_size;
+        self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+
+        let gidx = match a
+            .fec_groups
+            .iter()
+            .position(|g| g.start == group_start && g.data_count == data_count)
+        {
+            Some(pos) => pos,
+            None => {
+                a.fec_groups.push(FecGroup {
+                    start: group_start,
+                    data_count,
+                    parity_count,
+                    parities: Vec::with_capacity(parity_count as usize),
+                    recovered: false,
+                });
+                a.fec_groups.len() - 1
+            }
+        };
+        if !a.fec_groups[gidx].recovered
+            && !a.fec_groups[gidx]
+                .parities
+                .iter()
+                .any(|(r, _)| *r == parity_idx)
+        {
+            a.fec_groups[gidx]
+                .parities
+                .push((parity_idx, payload.to_vec()));
+            a.try_fec_recover(gidx);
+        }
+        let complete = a.complete();
+        if complete {
+            self.try_deliver(now);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_pyro_blk(
+        &mut self,
+        fid: u32,
+        idx: u16,
+        count: u16,
+        crit_pkts: u16,
+        blocks_in_pkt: u16,
+        total_blocks: u32,
+        flags: u8,
+        cap: u64,
+        payload: &[u8],
+    ) {
+        if count == 0
+            || idx >= count
+            || crit_pkts > count
+            || payload.is_empty()
+            || payload.len() > PMTUD_MAX_PYRO_PAYLOAD
+        {
+            return;
+        }
+        if let Some(n) = self.next {
+            if fid < n {
+                return;
+            }
+        }
+        let now = now_us();
+        if self.first_video_us == 0 {
+            self.first_video_us = now;
+        }
+        if self.first_activity_us == 0 {
+            self.first_activity_us = now;
+        }
+        let prev_max = self.max_seen;
+        self.max_seen = self.max_seen.max(fid);
+        if fid > prev_max && self.next.is_some_and(|n| fid > n) {
+            self.tick_now = true;
+        }
+        let alive = self.alive_now(now);
+        let est_chunk = self.last_chunk_size;
+        let a = self
+            .frames
+            .entry(fid)
+            .or_insert_with(|| Asm::placeholder(now, alive));
+        let mut repair = None;
+        if a.count == 0 {
+            a.init_alf(count, crit_pkts, total_blocks, est_chunk, &self.stats);
+            if a.last_nack != 0 {
+                repair = Some(alive.saturating_sub(a.last_nack));
+            }
+        }
+        let i = idx as usize;
+        if a.count != count || a.have[i] {
+            return;
+        }
+        let Some(alf) = a.alf.as_mut() else {
+            return;
+        };
+        alf.pkts[i] = Some(payload.to_vec());
+        alf.got_bytes = alf.got_bytes.saturating_add(payload.len());
+        alf.got_blocks = alf.got_blocks.saturating_add(blocks_in_pkt as u32);
+        if idx < alf.crit_pkts {
+            alf.got_crit = alf.got_crit.saturating_add(1);
+        }
+        if flags & PYRO_F_HAS_SEQ_HDR != 0 {
+            alf.seq_hdr_pkt = Some(idx);
+        }
+        if flags & PYRO_F_PARTIAL_OK != 0 {
+            alf.partial_ok = true;
+        }
+        let crit_pkts_cur = alf.crit_pkts;
+        if a.nacked_at[i] != 0 {
+            repair = Some(alive.saturating_sub(a.nacked_at[i]));
+        }
+        a.have[i] = true;
+        a.got += 1;
+        a.hi = a.hi.max(idx + 1);
+        a.last_rx_alive = alive;
+        a.key = flags & PYRO_F_KEY != 0;
+        a.cap = cap;
+        self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+        let complete = a.complete();
+
+        // P0 + UEP: Event-driven instant NACK with tighter threshold for critical Level 4 packets.
+        let mut instant_missing: Vec<u16> = Vec::new();
+        if !complete && !a.whole_frame_missed {
+            let crit_limit = crit_pkts_cur.min(a.hi.saturating_sub(K_CRIT_THRESHOLD)) as usize;
+            let norm_limit = a.hi.saturating_sub(K_PACKET_THRESHOLD) as usize;
+            let scan_limit = crit_limit.max(norm_limit);
+            let mut newly = 0u32;
+            for j in 0..scan_limit {
+                if j >= norm_limit && j >= crit_limit {
+                    continue;
+                }
+                if a.have[j] || a.nacked_at[j] != 0 {
+                    continue;
+                }
+                a.nacked_at[j] = alive;
+                a.nack_tries[j] = 1;
+                if !a.counted_missing[j] {
+                    a.counted_missing[j] = true;
+                    newly += 1;
+                }
+                instant_missing.push(j as u16);
+                if instant_missing.len() >= 600 {
+                    break;
+                }
+            }
+            if newly > 0 {
+                self.stats.add_pkts_missing_orig(newly, a.big());
+            }
+            if !instant_missing.is_empty() {
+                a.last_nack = alive;
+                a.nacks = a.nacks.saturating_add(1);
+            }
+        }
+        if !instant_missing.is_empty() {
+            self.send_nack(fid, &instant_missing);
+        }
+        if let Some(d) = repair {
+            self.note_repair(d);
+        }
+        if complete {
+            self.try_deliver(now);
+        }
+    }
+
+    fn drop_before(&mut self, id: u32, count_missing: bool) {
         let keep = self.frames.split_off(&id);
         let dropped = std::mem::replace(&mut self.frames, keep);
         for (_, mut a) in dropped {
-            a.count_remaining_missing(&self.stats);
+            if count_missing {
+                a.count_remaining_missing(&self.stats);
+            }
+            if !a.data.is_empty() {
+                self.stats.recycle_frame_buf(a.data);
+            }
         }
     }
 
@@ -1676,10 +2682,15 @@ impl UdpRx {
                 Some(n) => n,
                 None => {
                     // Start at the newest complete keyframe.
-                    let first_key = self.frames.iter().rev().find(|(_, a)| a.complete() && a.key).map(|(id, _)| *id);
+                    let first_key = self
+                        .frames
+                        .iter()
+                        .rev()
+                        .find(|(_, a)| a.complete() && a.key)
+                        .map(|(id, _)| *id);
                     match first_key {
                         Some(id) => {
-                            self.drop_before(id);
+                            self.drop_before(id, true);
                             self.next = Some(id);
                             id
                         }
@@ -1699,11 +2710,18 @@ impl UdpRx {
                 continue;
             }
             // Always jump to an already-complete newer keyframe even if waiting_key == false.
-            let key = self.frames.iter().rev().find(|(id, a)| **id > next && a.complete() && a.key).map(|(id, _)| *id);
+            let key = self
+                .frames
+                .iter()
+                .rev()
+                .find(|(id, a)| **id > next && a.complete() && a.key)
+                .map(|(id, _)| *id);
             if let Some(kid) = key {
                 let skipped = kid.saturating_sub(next) as u64;
                 self.stats.record_drop_net(skipped);
-                self.drop_before(kid);
+                // For intra-only PyroWave, packets actually lost were already counted when NACKed;
+                // don't falsely count unseen fragments of a superseded frame as burst loss.
+                self.drop_before(kid, !self.pyrowave);
                 self.next = Some(kid);
                 self.waiting_key = false;
                 continue;
@@ -1712,15 +2730,124 @@ impl UdpRx {
         }
     }
 
+    fn on_host_timing(
+        &mut self,
+        fid: u32,
+        encode_us: u64,
+        tx_queue_us: u64,
+        tx_pace_us: u64,
+        cap_wait_raw: u32,
+    ) {
+        if self.last_hb_timing_fid != 0 && (fid.wrapping_sub(self.last_hb_timing_fid) as i32) <= 0 {
+            return;
+        }
+        let prev_tx_q = self.last_tx_queue_us;
+        self.last_hb_timing_fid = fid;
+        self.last_tx_queue_us = tx_queue_us;
+        let cap_wait = (cap_wait_raw != u32::MAX).then_some(cap_wait_raw as u64);
+        self.stats
+            .record_host_timing(encode_us, tx_queue_us, tx_pace_us, cap_wait);
+
+        let mut matched = false;
+        while let Some(&(pfid, one_way, reasm, _)) = self.pending_xfer.front() {
+            let cmp = pfid.wrapping_sub(fid) as i32;
+            if cmp < 0 {
+                self.pending_xfer.pop_front();
+                self.stats.record_transfer(prev_tx_q + one_way + reasm);
+            } else if cmp == 0 {
+                self.pending_xfer.pop_front();
+                self.stats.record_transfer(tx_queue_us + one_way + reasm);
+                matched = true;
+                break;
+            } else {
+                break;
+            }
+        }
+        if !matched {
+            self.host_timings.push_back((fid, tx_queue_us));
+            while self.host_timings.len() > 32 {
+                self.host_timings.pop_front();
+            }
+        }
+    }
+
+    fn flush_pending_xfer(&mut self, now: u64) {
+        while let Some(&(_, one_way, reasm, delivered_at)) = self.pending_xfer.front() {
+            if self.pending_xfer.len() > 8 || now.saturating_sub(delivered_at) >= 10_000 {
+                self.pending_xfer.pop_front();
+                self.stats
+                    .record_transfer(self.last_tx_queue_us + one_way + reasm);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn deliver(&mut self, id: u32, a: Asm, now: u64) {
-        let len = (a.count as usize - 1) * MAX_PAYLOAD + a.last_len;
-        let mut data = a.data;
-        data.truncate(len);
+        let data = if let Some(alf) = a.alf {
+            // Concatenate self-contained PyroWave v1 packets, always placing the SequenceHeader
+            // packet first so partial keyframes decode cleanly with `allow_partial = true`.
+            let mut out = self.stats.take_frame_buf(alf.got_bytes);
+            out.clear();
+            let seq_idx = alf.seq_hdr_pkt.map(|p| p as usize);
+            if let Some(si) = seq_idx {
+                if let Some(pkt) = alf.pkts.get(si).and_then(|p| p.as_ref()) {
+                    out.extend_from_slice(pkt);
+                }
+            }
+            for (i, pkt) in alf.pkts.iter().enumerate() {
+                if seq_idx == Some(i) {
+                    continue;
+                }
+                if let Some(pkt) = pkt {
+                    out.extend_from_slice(pkt);
+                }
+            }
+            out
+        } else {
+            let len = if a.count == 1 {
+                a.last_len
+            } else {
+                (a.count as usize - 1) * a.chunk_size + a.last_len
+            };
+            let mut data = a.data;
+            data.truncate(len);
+            data
+        };
         let first_pkt_us = a.first_seen;
         let assembled_us = now;
         let had_nack = a.nacks > 0;
         let capture_us = self.clock.host_to_local(a.cap);
-        self.stats.record_reasm(assembled_us.saturating_sub(first_pkt_us));
+        let reasm_us = assembled_us.saturating_sub(first_pkt_us);
+        self.stats.record_reasm(reasm_us);
+        let one_way_us = if self.rtt_us > 0 {
+            self.rtt_us / 2
+        } else {
+            self.stats.rtt_us.load(Relaxed) / 2
+        };
+        // Match host tx_queue_us if HB_F_TIMING already arrived; otherwise wait briefly for the
+        // immediate per-frame heartbeat sent right after the last video fragment.
+        let mut matched_tx_q = None;
+        while let Some(&(hfid, tx_q)) = self.host_timings.front() {
+            let cmp = hfid.wrapping_sub(id) as i32;
+            if cmp < 0 {
+                self.host_timings.pop_front();
+            } else if cmp == 0 {
+                self.host_timings.pop_front();
+                matched_tx_q = Some(tx_q);
+                break;
+            } else {
+                break;
+            }
+        }
+        if let Some(tx_q) = matched_tx_q {
+            self.stats.record_transfer(tx_q + one_way_us + reasm_us);
+        } else if self.telemetry_enabled {
+            self.pending_xfer.push_back((id, one_way_us, reasm_us, now));
+            self.flush_pending_xfer(now);
+        } else {
+            self.stats.record_transfer(one_way_us + reasm_us);
+        }
         if let Some(c) = capture_us {
             if !had_nack && first_pkt_us >= c {
                 self.stats.record_cap_to_rx(first_pkt_us - c);
@@ -1732,7 +2859,15 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame {
+            id,
+            key: a.key,
+            data,
+            capture_us,
+            first_pkt_us,
+            assembled_us,
+            had_nack,
+        };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -1745,9 +2880,16 @@ impl UdpRx {
     }
 
     fn tick(&mut self, now: u64) {
+        self.flush_pending_xfer(now);
         // With telemetry, ping often: the host judges queueing by the smallest RTT of each
         // report, which a periodic Wi-Fi stall can't raise but a standing queue does.
-        if now.saturating_sub(self.last_ping) >= if self.telemetry_enabled { 50_000 } else { 200_000 } {
+        if now.saturating_sub(self.last_ping)
+            >= if self.telemetry_enabled {
+                50_000
+            } else {
+                200_000
+            }
+        {
             self.send_ping(now);
         }
         if !self.hello_sent {
@@ -1758,13 +2900,18 @@ impl UdpRx {
             self.last_telemetry = now;
             self.send_hello(now);
         } else {
-            let hello_every = if self.first_video_us == 0 { 50_000 } else { 1_000_000 };
+            let hello_every = if self.first_video_us == 0 {
+                50_000
+            } else {
+                1_000_000
+            };
             if now.saturating_sub(self.last_hello) >= hello_every {
                 self.send_hello(now);
             }
         }
         if self.telemetry_enabled && now.saturating_sub(self.last_telemetry) >= 500_000 {
-            let interval_ms = (now.saturating_sub(self.last_telemetry) / 1000).min(u16::MAX as u64) as u16;
+            let interval_ms =
+                (now.saturating_sub(self.last_telemetry) / 1000).min(u16::MAX as u64) as u16;
             self.last_telemetry = now;
             self.send_telemetry(interval_ms);
         }
@@ -1776,7 +2923,9 @@ impl UdpRx {
                     let end = self.max_seen.min(next.saturating_add(64));
                     for id in next..=end {
                         let alive = self.alive_now(now);
-                        self.frames.entry(id).or_insert_with(|| Asm::placeholder(now, alive));
+                        self.frames
+                            .entry(id)
+                            .or_insert_with(|| Asm::placeholder(now, alive));
                     }
                 }
             }
@@ -1806,8 +2955,23 @@ impl UdpRx {
         let tail_stall = (2 * rtt).max(3000);
         let max_seen = self.max_seen;
         let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
+        let latest_key = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(_, a)| a.key)
+            .map(|(id, _)| *id);
         for (id, a) in self.frames.iter_mut() {
             if a.complete() {
+                continue;
+            }
+            // For intra-only keyframes (old PyroWave without delta blocks), don't waste bandwidth
+            // NACKing a frame already superseded by 2+ newer keyframes. Delta frames (key == false)
+            // still carry incremental state and must be NACKed normally.
+            if self.pyrowave
+                && a.key
+                && latest_key.is_some_and(|lk| lk.saturating_sub(*id) >= 2)
+            {
                 continue;
             }
             // The host said it has sent all of this frame / a newer frame has started.
@@ -1830,12 +2994,19 @@ impl UdpRx {
                 continue;
             }
             let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) >= tail_stall;
-            let limit = if all_out || stalled { a.count } else { a.prev_hi };
+            let limit = if all_out || stalled {
+                a.count
+            } else {
+                a.prev_hi
+            };
             a.prev_hi = a.hi;
             let mut missing = Vec::new();
             let mut newly = 0u32;
             for i in 0..limit as usize {
                 if a.have[i] {
+                    continue;
+                }
+                if !all_out && !stalled && a.protected_by_pending_fec(i) {
                     continue;
                 }
                 let t = a.nacked_at[i];
@@ -1864,39 +3035,106 @@ impl UdpRx {
             }
         }
         for (id, missing) in nacks {
-            let mut w = Writer::with_capacity(16 + missing.len() * 2);
-            w.udp_header(U_NACK, 0, self.token).u32(id).u16(missing.len() as u16);
-            for i in &missing {
-                w.u16(*i);
+            self.send_nack(id, &missing);
+        }
+
+        // PyroWave ALF partial-decode fast path (`allow_partial`): if a full keyframe has its
+        // SequenceHeader, all Level 4 critical blocks, and > 90% of blocks after the host finished
+        // sending it (plus a brief grace window for quick LAN repairs), deliver it directly instead
+        // of stalling 12-60 ms for 1-2 lost high-frequency packets.
+        if let Some(next) = self.next {
+            let can_partial = self.frames.get(&next).is_some_and(|a| {
+                if a.complete() || !a.alf_partial_ready() {
+                    return false;
+                }
+                let sent = next <= self.sent_through;
+                let newer = next < max_seen;
+                if !(sent || newer) {
+                    return false;
+                }
+                let grace = if newer {
+                    1_200u64
+                } else {
+                    (rtt + 1_000).clamp(1_200, ALIVE_GAP_US)
+                };
+                alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) >= grace
+            });
+            if can_partial {
+                if let Some(a) = self.frames.remove(&next) {
+                    self.next = Some(next.wrapping_add(1));
+                    self.waiting_key = false;
+                    self.deliver(next, a, now);
+                    self.try_deliver(now);
+                }
             }
-            self.send(&w.0);
-            self.stats.record_nack_sent();
+        } else {
+            // Startup keyframe partial fast path when `self.next` is still None.
+            let partial_start = self
+                .frames
+                .iter()
+                .rev()
+                .find(|(id, a)| {
+                    if a.complete() || !a.alf_partial_ready() {
+                        return false;
+                    }
+                    let all_out = **id <= self.sent_through || **id < max_seen;
+                    all_out
+                        && alive.saturating_sub(a.last_rx_alive.max(a.first_alive))
+                            >= (rtt + 1_000).clamp(1_200, ALIVE_GAP_US)
+                })
+                .map(|(id, _)| *id);
+            if let Some(kid) = partial_start {
+                self.drop_before(kid, false);
+                if let Some(a) = self.frames.remove(&kid) {
+                    self.next = Some(kid.wrapping_add(1));
+                    self.waiting_key = false;
+                    self.deliver(kid, a, now);
+                    self.try_deliver(now);
+                }
+            }
         }
 
         // Give up on the head-of-line frame only when it stops making progress (20-35 ms for
         // P-frames, 40-60 ms for keyframes / large frames since the last fragment arrived), so
         // a big frame that is still streaming in at a paced rate is never thrown away.
         if let Some(next) = self.next {
+            let has_newer_key = self.frames.iter().any(|(id, a)| *id > next && a.key);
             if let Some(a) = self.frames.get(&next) {
-                let is_key_or_large = a.key || a.count > 80;
-                let base = if is_key_or_large {
-                    (4 * rtt + 30_000).clamp(40_000, 60_000)
+                let (base, stall_timeout, max_age) = if self.pyrowave && has_newer_key {
+                    // Intra-only PyroWave with a newer keyframe already arriving: give up quickly
+                    // instead of stalling 40-60 ms for a superseded frame.
+                    let base = (2 * rtt + 8_000).clamp(12_000, 25_000);
+                    (base, base.max(retry + rtt), 60_000u64)
                 } else {
-                    (3 * rtt + 15_000).clamp(20_000, 35_000)
+                    let est_bytes =
+                        (a.count as usize).saturating_mul(a.chunk_size.max(self.last_chunk_size));
+                    let is_key_or_large = a.key || est_bytes > 80 * MAX_PAYLOAD;
+                    let base = if is_key_or_large {
+                        (4 * rtt + 30_000).clamp(40_000, 60_000)
+                    } else {
+                        (3 * rtt + 15_000).clamp(20_000, 35_000)
+                    };
+                    (base, base.max(2 * retry + rtt), 400_000u64)
                 };
-                // Leave room for two repair attempts when repairs are slow (after a stall), and
-                // count only time the link was alive (a radio off-channel is not a lost frame).
-                let stall_timeout = base.max(2 * retry + rtt);
-                let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) > stall_timeout;
-                let too_old = now.saturating_sub(a.first_seen) > 400_000;
+                let _ = base;
+                let stalled =
+                    alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) > stall_timeout;
+                let too_old = now.saturating_sub(a.first_seen) > max_age;
                 if !a.complete() && (stalled || too_old) {
                     if let Some(mut dropped) = self.frames.remove(&next) {
-                        dropped.count_remaining_missing(&self.stats);
+                        if !self.pyrowave || !has_newer_key {
+                            dropped.count_remaining_missing(&self.stats);
+                        }
+                        if !dropped.data.is_empty() {
+                            self.stats.recycle_frame_buf(dropped.data);
+                        }
                     }
                     self.next = Some(next.wrapping_add(1));
-                    self.waiting_key = true;
                     self.stats.record_drop_net(1);
-                    self.input.request_keyframe_throttled();
+                    if !self.pyrowave || !has_newer_key {
+                        self.waiting_key = true;
+                        self.input.request_keyframe_throttled();
+                    }
                     self.try_deliver(now);
                 }
             }
@@ -1927,7 +3165,8 @@ mod tests {
     fn receiver() -> (UdpRx, UdpSocket, Receiver<Frame>) {
         let host = UdpSocket::bind("127.0.0.1:0").unwrap();
         // Loopback packets arrive through the kernel's input thread, not during `send_to`.
-        host.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        host.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
         let stats = Arc::new(Stats::default());
         stats.video_ready.store(true, Relaxed);
         let input = Arc::new(InputSender {
@@ -1943,13 +3182,26 @@ mod tests {
             sent_privacy_image: Mutex::new(None),
         });
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());
+        let (rx, frames) = UdpRx::new(
+            sock,
+            host.local_addr().unwrap(),
+            TOKEN,
+            false,
+            false,
+            input,
+            Arc::default(),
+            Arc::default(),
+        );
         (rx, host, frames)
     }
 
     fn video(fid: u32, idx: u16, count: u16, key: bool) -> Vec<u8> {
         let mut w = Writer::with_capacity(24 + 100);
-        w.udp_header(U_VIDEO, key as u8, TOKEN).u32(fid).u16(idx).u16(count).u64(0);
+        w.udp_header(U_VIDEO, key as u8, TOKEN)
+            .u32(fid)
+            .u16(idx)
+            .u16(count)
+            .u64(0);
         w.0.extend_from_slice(&[0x55; 100]);
         w.0
     }
@@ -1974,7 +3226,9 @@ mod tests {
         let mut buf = [0u8; 2048];
         while let Ok(n) = host.recv(&mut buf) {
             let mut r = Reader::new(&buf[..n]);
-            let (_, Some(ty), _, _) = (r.u16(), r.u8(), r.u8(), r.u32()) else { continue };
+            let (_, Some(ty), _, _) = (r.u16(), r.u8(), r.u8(), r.u32()) else {
+                continue;
+            };
             if ty == U_NACK {
                 let (fid, count) = (r.u32().unwrap(), r.u16().unwrap());
                 out.push((fid, (0..count).map(|_| r.u16().unwrap()).collect()));
@@ -2020,7 +3274,11 @@ mod tests {
         rx.tick(now_us());
         recv(&mut rx, &video(2, 3, 6, false));
         rx.tick(now_us());
-        assert_eq!(nacks(&host), vec![(2, vec![1])], "a hole below what arrived a tick ago");
+        assert_eq!(
+            nacks(&host),
+            vec![(2, vec![1])],
+            "a hole below what arrived a tick ago"
+        );
         recv(&mut rx, &video(2, 4, 6, false));
         recv(&mut rx, &heartbeat(2));
         // Fragment 1 waits for its retry timer; the lost last one goes out now.
@@ -2044,7 +3302,8 @@ mod tests {
         let (mut rx, _host, frames) = receiver();
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
-        rx.sink_slot.set(Box::new(move |f: Frame| g.lock().unwrap().push(f.id)));
+        rx.sink_slot
+            .set(Box::new(move |f: Frame| g.lock().unwrap().push(f.id)));
         recv(&mut rx, &video(1, 0, 1, true));
         rx.tick(now_us());
         recv(&mut rx, &video(2, 0, 2, false));
@@ -2062,7 +3321,10 @@ mod tests {
             Some(Event::InputBlocked(Some(app))) => assert_eq!(app, "任务管理器.exe"),
             _ => panic!("expected InputBlocked(Some)"),
         }
-        assert!(matches!(parse_event(T_INPUT_BLOCKED, &[0]), Some(Event::InputBlocked(None))));
+        assert!(matches!(
+            parse_event(T_INPUT_BLOCKED, &[0]),
+            Some(Event::InputBlocked(None))
+        ));
         assert!(parse_event(T_INPUT_BLOCKED, &[]).is_none());
         assert!(crate::session::input_blocked_notice("Taskmgr.exe").contains("「Taskmgr.exe」"));
     }
@@ -2072,10 +3334,15 @@ mod tests {
         let mut body = vec![HOST_ERROR_RETRY];
         body.extend_from_slice("对方电脑的显卡驱动重置了".as_bytes());
         match parse_event(T_HOST_ERROR, &body) {
-            Some(Event::HostError { retry: true, text }) => assert_eq!(text, "对方电脑的显卡驱动重置了"),
+            Some(Event::HostError { retry: true, text }) => {
+                assert_eq!(text, "对方电脑的显卡驱动重置了")
+            }
             _ => panic!("expected HostError"),
         }
-        assert!(matches!(parse_event(T_HOST_ERROR, b"\0x"), Some(Event::HostError { retry: false, .. })));
+        assert!(matches!(
+            parse_event(T_HOST_ERROR, b"\0x"),
+            Some(Event::HostError { retry: false, .. })
+        ));
         // Nothing to show: ignored.
         assert!(parse_event(T_HOST_ERROR, &[1]).is_none());
         assert!(parse_event(T_HOST_ERROR, &[]).is_none());
@@ -2083,8 +3350,14 @@ mod tests {
 
     #[test]
     fn chroma_event() {
-        assert!(matches!(parse_event(T_CHROMA, &[0]), Some(Event::Chroma(false))));
-        assert!(matches!(parse_event(T_CHROMA, &[1]), Some(Event::Chroma(true))));
+        assert!(matches!(
+            parse_event(T_CHROMA, &[0]),
+            Some(Event::Chroma(false))
+        ));
+        assert!(matches!(
+            parse_event(T_CHROMA, &[1]),
+            Some(Event::Chroma(true))
+        ));
         assert!(parse_event(T_CHROMA, &[]).is_none());
     }
 
@@ -2124,13 +3397,15 @@ mod tests {
         }
     }
 
-    fn test_params() -> Params {
+    pub(super) fn test_params() -> Params {
         Params {
             width: 2560,
             height: 1440,
             fps: 120,
             bitrate_kbps: 58_000,
             hevc: false,
+            pyrowave: false,
+            pyrowave_gpu: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: true,
@@ -2149,9 +3424,15 @@ mod tests {
         let base = hello(&p).len();
         let tail = |p: &Params| {
             let h = hello(p);
-            h[base..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()
+            h[base..]
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<u16>>()
         };
-        assert!(tail(&p).is_empty(), "nothing after the password without a window or screen");
+        assert!(
+            tail(&p).is_empty(),
+            "nothing after the password without a window or screen"
+        );
         p.viewport = Some((1280, 720));
         assert_eq!(tail(&p), [1280, 720]);
         // The screen comes after the viewport; without a window, a 0×0 viewport keeps its place.
@@ -2177,7 +3458,13 @@ mod tests {
             .u32(1); // display_id
         write_displays(
             &mut w,
-            &[DisplayInfo { id: 1, width: 3456, height: 2234, main: true, name: "Built-in".into() }],
+            &[DisplayInfo {
+                id: 1,
+                width: 3456,
+                height: 2234,
+                main: true,
+                name: "Built-in".into(),
+            }],
         );
         w.str8("MacBook Pro").u8(OS_MAC);
         w.0
@@ -2193,7 +3480,12 @@ mod tests {
             assert_eq!(ty, T_HELLO);
             // Simulate an older Mac host sending CursorShape (0x07) ahead of HelloAck (0x02).
             let mut cur = Writer::default();
-            cur.u32(0x12345678).u16(1).u16(2).u16(2).u16(2).bytes(&[0u8; 16]);
+            cur.u32(0x12345678)
+                .u16(1)
+                .u16(2)
+                .u16(2)
+                .u16(2)
+                .bytes(&[0u8; 16]);
             write_msg(&mut s, T_CURSOR_SHAPE, &cur.0).unwrap();
             write_msg(&mut s, T_HELLO_ACK, &hello_ack_payload()).unwrap();
             // Keep socket alive until client drops it.
@@ -2207,8 +3499,18 @@ mod tests {
         // Asked for nothing it didn't grant: the viewer keeps drawing the pointer itself.
         assert!(client.info.audio && client.info.telemetry && !client.info.cursor_in_video);
         match client.events.recv_timeout(Duration::from_secs(2)).unwrap() {
-            Event::CursorShape { id, hot_x, hot_y, w, h, bgra } => {
-                assert_eq!((id, hot_x, hot_y, w, h, bgra.len()), (0x12345678, 1, 2, 2, 2, 16));
+            Event::CursorShape {
+                id,
+                hot_x,
+                hot_y,
+                w,
+                h,
+                bgra,
+            } => {
+                assert_eq!(
+                    (id, hot_x, hot_y, w, h, bgra.len()),
+                    (0x12345678, 1, 2, 2, 2, 16)
+                );
             }
             _ => panic!("expected early CursorShape event to be preserved"),
         }
@@ -2226,8 +3528,13 @@ mod tests {
             write_msg(&mut s, 0x55, &[1, 2, 3]).unwrap();
         });
 
-        let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
-        assert!(err.to_string().contains("无法识别（类型 0x55）"), "got: {err}");
+        let err = connect("127.0.0.1", port, &test_params())
+            .err()
+            .expect("should fail");
+        assert!(
+            err.to_string().contains("无法识别（类型 0x55）"),
+            "got: {err}"
+        );
         srv.join().unwrap();
     }
 
@@ -2239,8 +3546,380 @@ mod tests {
             let (mut s, _) = listener.accept().unwrap();
             let _ = read_msg(&mut s).unwrap();
         });
-        let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
+        let err = connect("127.0.0.1", port, &test_params())
+            .err()
+            .expect("should fail");
         assert_eq!(err.to_string(), HELLO_ACK_CLOSED);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn pyrowave_jump_to_newer_frame_does_not_inflate_missing_stats() {
+        let (mut rx, _host, frames) = streaming();
+        rx.pyrowave = true;
+        // Frame 2 arrives partially (1 of 100 fragments); frame 3 arrives complete (intra keyframe).
+        recv(&mut rx, &video(2, 0, 100, true));
+        recv(&mut rx, &video(3, 0, 1, true));
+        assert_eq!(frames.try_recv().unwrap().id, 3);
+        // The 99 unseen fragments of superseded frame 2 must not be counted as lost packets
+        // that would falsely trigger congestion backoff in RateControl.
+        assert_eq!(rx.stats.telem_pkts_missing_orig.load(Relaxed), 0);
+        assert!(!rx.waiting_key);
+    }
+
+    fn heartbeat_timing(
+        fid: u32,
+        encode_us: u32,
+        tx_queue_us: u32,
+        tx_pace_us: u32,
+        cap_wait_us: u32,
+    ) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.udp_header(U_HEARTBEAT, HB_F_TIMING, 7)
+            .u32(fid)
+            .u32(encode_us)
+            .u32(tx_queue_us)
+            .u32(tx_pace_us)
+            .u32(cap_wait_us);
+        w.0
+    }
+
+    #[test]
+    fn four_stage_latency_correlates_host_timing_in_both_orders() {
+        let (mut rx, _host, frames) = streaming();
+        let _ = rx.stats.take(); // clear frame 1 delivered by streaming() before RTT was set
+        rx.telemetry_enabled = true;
+        rx.rtt_us = 2_000; // one-way = 1_000 us
+
+        // Case 1: video frame 2 completes first, then immediate HB_F_TIMING arrives.
+        recv(&mut rx, &video(2, 0, 1, true));
+        assert_eq!(frames.try_recv().unwrap().id, 2);
+        recv(&mut rx, &heartbeat_timing(2, 1_500, 300, 100, 2_000));
+        // Duplicate heartbeat for frame 2 must not double-count.
+        recv(&mut rx, &heartbeat_timing(2, 9_999, 9_999, 0, 0));
+
+        // Case 2: HB_F_TIMING for frame 3 arrives before its final fragment (e.g. after NACK).
+        recv(&mut rx, &heartbeat_timing(3, 2_500, 500, 200, u32::MAX));
+        recv(&mut rx, &video(3, 0, 1, true));
+        assert_eq!(frames.try_recv().unwrap().id, 3);
+
+        // Add client-side queue, decode, and present timings.
+        rx.stats.record_queue_wait(200);
+        rx.stats.record_decode(1_000);
+        rx.stats.record_present(500);
+
+        let snap = rx.stats.take();
+        assert!(snap.has_host_timing);
+        // encode avg = (1.5 + 2.5) / 2 = 2.0 ms
+        assert!((snap.encode_avg_ms - 2.0).abs() < 0.05, "enc={}", snap.encode_avg_ms);
+        // tx_queue avg = (0.3 + 0.5) / 2 = 0.4 ms; tx_pace avg = (0.1 + 0.2) / 2 = 0.15 ms
+        assert!((snap.tx_queue_avg_ms - 0.4).abs() < 0.05, "txq={}", snap.tx_queue_avg_ms);
+        assert!((snap.tx_pace_avg_ms - 0.15).abs() < 0.01, "pace={}", snap.tx_pace_avg_ms);
+        assert!(snap.reasm_avg_ms >= 0.0 && snap.reasm_avg_ms < 1.0, "reasm={}", snap.reasm_avg_ms);
+        assert!(
+            snap.transfer_avg_ms >= 1.35 && snap.transfer_avg_ms <= 2.5,
+            "xfer={}",
+            snap.transfer_avg_ms
+        );
+        // cap_wait only counted frame 2 (2.0 ms); frame 3 was repeat (u32::MAX) and skipped.
+        assert!((snap.cap_wait_avg_ms - 2.0).abs() < 0.05, "cw={}", snap.cap_wait_avg_ms);
+        // decode stage = queue (0.2) + decode (1.0) = 1.2 ms; present = 0.5 ms.
+        assert!((snap.decode_stage_ms() - 1.2).abs() < 0.01);
+        let expected_pipe =
+            snap.encode_avg_ms + snap.transfer_avg_ms + snap.decode_stage_ms() + snap.present_avg_ms;
+        assert!((snap.pipeline_latency_ms() - expected_pipe).abs() < 1e-9);
+    }
+
+    fn video_with_payload(fid: u32, idx: u16, count: u16, key: bool, payload: &[u8]) -> Vec<u8> {
+        let mut w = Writer::with_capacity(VIDEO_HEADER + payload.len());
+        w.udp_header(U_VIDEO, key as u8, TOKEN)
+            .u32(fid)
+            .u16(idx)
+            .u16(count)
+            .u64(0)
+            .bytes(payload);
+        w.0
+    }
+
+    fn mtu_acks(host: &UdpSocket) -> Vec<(u32, u16)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = host.recv(&mut buf) {
+            let mut r = Reader::new(&buf[..n]);
+            let (_, Some(ty), _, _) = (r.u16(), r.u8(), r.u8(), r.u32()) else {
+                continue;
+            };
+            if ty == U_MTU_ACK {
+                out.push((r.u32().unwrap(), r.u16().unwrap()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mtu_probe_replies_with_ack_and_rejects_truncated_or_oversized() {
+        let (mut rx, host, _frames) = streaming();
+        // Valid 8972-byte probe.
+        let mut probe = Writer::with_capacity(8972);
+        probe
+            .udp_header(U_MTU_PROBE, 0, TOKEN)
+            .u32(42)
+            .u16(8972);
+        probe.0.resize(8972, 0);
+        recv(&mut rx, &probe.0);
+
+        // Truncated probe (claims 8972, actual length 4000): must be ignored.
+        let mut trunc = probe.0[..4000].to_vec();
+        trunc[8..12].copy_from_slice(&43u32.to_le_bytes());
+        recv(&mut rx, &trunc);
+
+        // Oversized probe above PMTUD_MAX_UDP_PAYLOAD: must be ignored.
+        let over_len = (PMTUD_MAX_UDP_PAYLOAD + 100) as u16;
+        let mut over = Writer::with_capacity(over_len as usize);
+        over.udp_header(U_MTU_PROBE, 0, TOKEN)
+            .u32(44)
+            .u16(over_len);
+        over.0.resize(over_len as usize, 0);
+        recv(&mut rx, &over.0);
+
+        assert_eq!(mtu_acks(&host), vec![(42, 8972)]);
+    }
+
+    #[test]
+    fn dynamic_chunk_size_reassembles_jumbo_mixed_and_reordered_frames() {
+        let (mut rx, _host, frames) = streaming();
+
+        // Frame 2 uses baseline 1376 B chunks; Frame 3 uses 8948 B jumbo chunks;
+        // interleave them and deliver Frame 3's last fragment BEFORE its first fragment!
+        let f2_a = vec![0x11u8; 1376];
+        let f2_b = vec![0x22u8; 300];
+        let f3_a = vec![0xAAu8; 8948];
+        let f3_b = vec![0xBBu8; 8948];
+        let f3_c = vec![0xCCu8; 512];
+
+        // Frame 3 last fragment arrives first (before chunk_size is known for frame 3).
+        recv(&mut rx, &video_with_payload(3, 2, 3, false, &f3_c));
+        // Frame 2 arrives completely at 1376 B chunks.
+        recv(&mut rx, &video_with_payload(2, 0, 2, false, &f2_a));
+        recv(&mut rx, &video_with_payload(2, 1, 2, false, &f2_b));
+        let got2 = frames.try_recv().expect("frame 2 delivered");
+        assert_eq!(got2.id, 2);
+        assert_eq!(got2.data.len(), 1376 + 300);
+        assert_eq!(&got2.data[..1376], &f2_a[..]);
+        assert_eq!(&got2.data[1376..], &f2_b[..]);
+
+        // Now Frame 3's remaining jumbo fragments arrive.
+        recv(&mut rx, &video_with_payload(3, 1, 3, false, &f3_b));
+        recv(&mut rx, &video_with_payload(3, 0, 3, false, &f3_a));
+        let got3 = frames.try_recv().expect("frame 3 delivered");
+        assert_eq!(got3.id, 3);
+        assert_eq!(got3.data.len(), 8948 * 2 + 512);
+        assert_eq!(&got3.data[..8948], &f3_a[..]);
+        assert_eq!(&got3.data[8948..8948 * 2], &f3_b[..]);
+        assert_eq!(&got3.data[8948 * 2..], &f3_c[..]);
+
+        // Single-fragment jumbo frame (count == 1, 6000 B payload).
+        let f4 = vec![0x77u8; 6000];
+        recv(&mut rx, &video_with_payload(4, 0, 1, false, &f4));
+        let got4 = frames.try_recv().expect("frame 4 delivered");
+        assert_eq!(got4.id, 4);
+        assert_eq!(got4.data, f4);
+    }
+
+    #[test]
+    fn instant_nack_fires_on_packet_threshold_without_waiting_for_tick() {
+        let (mut rx, host, _frames) = streaming();
+        // Send fragments 0, 2, 3, 4 (missing fragment 1 -> gap reaches K_PACKET_THRESHOLD = 3).
+        for idx in [0u16, 2, 3, 4] {
+            rx.handle(&video(2, idx, 8, false));
+        }
+        // Without calling rx.tick(), instant NACK for fragment 1 must already have fired.
+        assert_eq!(nacks(&host), vec![(2, vec![1])]);
+        // Arriving fragment 5 must not re-NACK fragment 1 before retry timer.
+        rx.handle(&video(2, 5, 8, false));
+        assert_eq!(nacks(&host), vec![]);
+    }
+
+    #[test]
+    fn fec_recovers_multiple_lost_fragments_in_zero_rtt_including_last_fragment() {
+        let (mut rx, host, frames) = streaming();
+        let chunk = 512usize;
+        let last_len = 173usize;
+        let k = 6usize;
+        let r = 2usize;
+        let mut shards: Vec<Vec<u8>> = (0..k)
+            .map(|i| {
+                let len = if i + 1 == k { last_len } else { chunk };
+                (0..len).map(|j| ((i * 37 + j * 13 + 7) & 0xff) as u8).collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = shards.iter().map(|s| s.as_slice()).collect();
+        let mut parity = vec![0u8; r * chunk];
+        crate::fec::encode_parity(&refs, chunk, r, &mut parity);
+
+        let video_fec = |idx: u16, payload: &[u8]| {
+            let mut w = Writer::with_capacity(VIDEO_HEADER + payload.len());
+            w.udp_header(U_VIDEO, VID_F_FEC, TOKEN)
+                .u32(2)
+                .u16(idx)
+                .u16(k as u16)
+                .u64(12345);
+            w.bytes(payload);
+            w.0
+        };
+        let fec_pkt = |pidx: u8, payload: &[u8]| {
+            let mut w = Writer::with_capacity(FEC_HEADER + payload.len());
+            w.udp_header(U_FEC, 0, TOKEN)
+                .u32(2)
+                .u16(0)
+                .u16(k as u16)
+                .u8(pidx)
+                .u8(r as u8)
+                .u16(k as u16)
+                .u16(chunk as u16)
+                .u16(last_len as u16)
+                .u64(12345);
+            w.bytes(payload);
+            w.0
+        };
+
+        // Drop data shards 1 and 5 (the shorter final fragment!).
+        for idx in [0usize, 2, 3, 4] {
+            rx.handle(&video_fec(idx as u16, &shards[idx]));
+        }
+        // Because VID_F_FEC is set and group is not past end, no premature NACK should fire.
+        assert_eq!(nacks(&host), vec![]);
+        assert!(frames.try_recv().is_err());
+
+        // Deliver both parity shards -> 0-RTT reconstruction and immediate delivery!
+        rx.handle(&fec_pkt(0, &parity[0..chunk]));
+        assert!(frames.try_recv().is_err());
+        rx.handle(&fec_pkt(1, &parity[chunk..2 * chunk]));
+
+        let got = frames.try_recv().expect("FEC should deliver frame 2 in 0 RTT");
+        assert_eq!(got.id, 2);
+        let expected: Vec<u8> = shards.drain(..).flatten().collect();
+        assert_eq!(got.data, expected);
+        assert_eq!(nacks(&host), vec![], "zero NACKs needed when FEC recovers");
+    }
+
+    #[test]
+    fn pyrowave_alf_reassembles_out_of_order_and_delivers_partial_keyframe_under_loss() {
+        let (mut rx, host, frames) = streaming();
+        rx.pyrowave = true;
+
+        let make_pyro = |fid: u32,
+                         idx: u16,
+                         count: u16,
+                         crit_pkts: u16,
+                         blocks: u16,
+                         total_blocks: u32,
+                         flags: u8,
+                         payload: &[u8]| {
+            let mut w = Writer::with_capacity(PYRO_BLK_HEADER + payload.len());
+            w.udp_header(U_PYRO_BLK, flags, TOKEN)
+                .u32(fid)
+                .u16(idx)
+                .u16(count)
+                .u16(crit_pkts)
+                .u16(blocks)
+                .u32(total_blocks)
+                .u64(999);
+            w.bytes(payload);
+            w.0
+        };
+
+        // 12 packets total, 1 critical packet (idx 0, 10 blocks), 11 non-critical (10 blocks each = 120 total).
+        // Deliver idx 0 (critical + seq hdr) and 10 of 11 non-critical (drop idx 11 -> 110/120 = 91.6% > 90%).
+        let p0 = b"SEQHDR__CRIT_BLOCKS_0";
+        // Send packet 1 first (out of order) then packet 0 (seq hdr) then packets 2..11.
+        recv(
+            &mut rx,
+            &make_pyro(2, 1, 12, 1, 10, 120, PYRO_F_KEY | PYRO_F_PARTIAL_OK, b"BLK_1"),
+        );
+        recv(
+            &mut rx,
+            &make_pyro(
+                2,
+                0,
+                12,
+                1,
+                10,
+                120,
+                PYRO_F_KEY | PYRO_F_CRITICAL | PYRO_F_HAS_SEQ_HDR | PYRO_F_PARTIAL_OK,
+                p0,
+            ),
+        );
+        for idx in 2..11u16 {
+            let body = format!("BLK_{idx}");
+            recv(
+                &mut rx,
+                &make_pyro(
+                    2,
+                    idx,
+                    12,
+                    1,
+                    10,
+                    120,
+                    PYRO_F_KEY | PYRO_F_PARTIAL_OK,
+                    body.as_bytes(),
+                ),
+            );
+        }
+        // Host signals frame 2 finished sending via heartbeat (pkt 11 was lost).
+        recv(&mut rx, &heartbeat(2));
+        // Wait just past ALIVE_GAP_US (2 ms) so partial fast path triggers.
+        let later = now_us() + 3_000;
+        rx.tick(later);
+
+        let got = frames
+            .try_recv()
+            .expect("partial PyroWave ALF keyframe should deliver without 40 ms stall");
+        assert_eq!(got.id, 2);
+        assert!(got.key);
+        // SequenceHeader packet must always be placed first despite out-of-order arrival.
+        assert!(got.data.starts_with(p0));
+        assert!(String::from_utf8_lossy(&got.data).contains("BLK_1"));
+        assert!(String::from_utf8_lossy(&got.data).contains("BLK_10"));
+        let _ = nacks(&host);
+    }
+}
+
+#[cfg(test)]
+mod codec_wire_tests {
+    use super::{hello, Params};
+
+    fn params(pyrowave_gpu: bool) -> Params {
+        Params {
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 58_000,
+            hevc: false,
+            pyrowave: true,
+            pyrowave_gpu,
+            chroma_444: false,
+            cursor_in_video: false,
+            audio: true,
+            clipboard: true,
+            display_id: 0,
+            password: "secret".into(),
+            swap_ctrl_cmd: true,
+            viewport: None,
+            screen: None,
+        }
+    }
+
+    #[test]
+    fn hello_requests_pyrowave_with_codec_two() {
+        let bytes = hello(&params(false));
+        // version, width, height, fps, bitrate precede the codec byte.
+        assert_eq!(bytes[12], 2);
+    }
+
+    #[test]
+    fn hello_requests_pyrowave_gpu_with_codec_three() {
+        let bytes = hello(&params(true));
+        assert_eq!(bytes[12], 3);
     }
 }

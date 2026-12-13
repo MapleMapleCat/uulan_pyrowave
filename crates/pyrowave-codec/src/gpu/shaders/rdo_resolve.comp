@@ -1,0 +1,119 @@
+#version 450
+// PyroWave GPU 端 RDO 第三阶段：基于目标码率红线应用最优量化档位。
+//
+// 流水线位置与核心职责：
+// - 位于编码端 `rdo_finalize.comp` 之后、`pack.comp` 之前；
+// - 根据全帧 q=0 消耗字数 `consumed[0]`、目标预算 `params.target_words` 与 `bucket[2048]` 前缀和，
+//   判断每个 `(bucket, subdivision)` 格子在目标码率红线之前、之上还是之后：
+//   - 红线之后（`required <= 0`）或空格子：直接返回；
+//   - 红线之前（`bucket_total <= required`）：全切快速路径，直接并发 `atomicMax` 提升各块量化档；
+//   - 跨越红线（全帧最多 1 个切刀格子）：在单 subgroup 内流式累加节省字数，精确停在达到目标码率的首个块。
+//
+// 工作组与调度映射：
+// - `local_size_x_id = 0`（特化为硬件 `subgroupSize`，使每个 workgroup 恰好为单个 subgroup）；
+// - 1D 调度 `dispatch(2048, 1, 1)`，第 `group` 个 workgroup 对应 `bucket = group >> 4`、`subdivision = group & 15`。
+//
+// Binding 与 Push Constants 布局：
+// - `binding=1`（rdo_ops）：只读 2 B 紧凑操作表 `uint16_t((saving << 4) | quant)`；
+// - `binding=2`（bucket）：只读经 `rdo_finalize.comp` 前缀和后的 2048 项累计节省字数表；
+// - `binding=3`（consumed）：只读 `consumed[0]`（全帧 q=0 基线总字数）；
+// - `binding=4`（quant）：每 32x32 块的最终量化档位（调用前已清零，通过 `atomicMax` 取命中操作的最大档位）；
+// - `binding=5`（params）：只读 device-local 预算参数 `target_words`（全帧目标 32-bit 字数上限）；
+// - Push Constants（RdoPush）：静态几何参数 `block_count`、`shamt`、`per_subdivision`、`blocks_aligned`。
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// 特化常量 0 由宿主设置为设备 subgroupSize，确保整个 workgroup 仅 1 个 subgroup（无需 shared/barrier）。
+layout(local_size_x_id = 0) in;
+
+layout(std430, binding = 1) readonly buffer RdoOps { uint16_t ops[]; } rdo_ops;
+layout(std430, binding = 2) readonly buffer Bucket { uint bucket[]; } bucket;
+layout(std430, binding = 3) readonly buffer Consumed { uint consumed[]; } consumed;
+layout(std430, binding = 4) buffer Quant { uint quant[]; } quant;
+layout(std430, binding = 5) readonly buffer Params {
+    uint target_words;
+    uint is_delta;
+    uint refresh_start;
+    uint refresh_end;
+} params;
+
+layout(push_constant) uniform RdoPush {
+    uint block_count;     // 全帧有效 32x32 块总数
+    uint shamt;           // log2(per_subdivision)
+    uint per_subdivision; // 每个子区包含的连续块数
+    uint blocks_aligned;  // 16 * per_subdivision
+} pc;
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+
+    // 1) 从前缀和表还原当前 (bucket, subdivision) 格子自身的总节省字数，空格子立即退出。
+    uint prefix_here = bucket.bucket[group];
+    uint prefix_prev = group > 0u ? bucket.bucket[group - 1u] : 0u;
+    uint bucket_total = prefix_here - prefix_prev;
+    if (bucket_total == 0u) {
+        return;
+    }
+
+    // 2) 计算执行完前面所有格子后，距离目标码率预算还需额外削减的字数 `required`。
+    //    若 <= 0 说明前面已满足目标码率，当前及更粗桶均无需裁切。
+    uint target_words = params.target_words;
+    if (params.is_delta != 0u) {
+        uint dirty = consumed.consumed[1];
+        uint clear_words = consumed.consumed[2] * 2u;
+        uint avail = target_words > clear_words ? (target_words - clear_words) : 0u;
+        // 增量帧按脏块比例 × 1.5 动态缩放预算：小变化大幅压低体积，同时局部运动画质更清晰。
+        uint scaled = uint(float(avail) * (float(dirty) / float(max(pc.block_count, 1u))) * 1.5);
+        uint floor_words = dirty * 24u;
+        target_words = min(avail, max(scaled, floor_words));
+    }
+    uint consumed_words = consumed.consumed[0];
+    int required = int(consumed_words) - int(target_words) - int(prefix_prev);
+    if (required <= 0) {
+        return;
+    }
+
+    // 3) 计算本子区对应的块范围 `[base_block, base_block + count)` 与操作表行起点 `base_op`。
+    //    由于 `blocks_aligned = 16 * per_subdivision`，`(group >> 4) * blocks_aligned + (group & 15) * per_subdivision`
+    //    恰好化简为 `group * per_subdivision`。
+    uint base_block = (group & 15u) * pc.per_subdivision;
+    if (base_block >= pc.block_count) {
+        return;
+    }
+    uint count = min(pc.per_subdivision, pc.block_count - base_block);
+    uint base_op = group * pc.per_subdivision;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint step = gl_SubgroupSize;
+    uint required_u = uint(required);
+
+    // 4) 快速路径（绝大部分激活格子）：整个格子全部操作都在红线之前，无需前缀和，直接并发应用全部非零操作。
+    //    同一块可能在多个更小桶命中不同档位，用 `atomicMax` 保留最粗（最大）的量化档位。
+    if (bucket_total <= required_u) {
+        for (uint i = lane; i < count; i += step) {
+            uint op = uint(rdo_ops.ops[base_op + i]);
+            if (op != 0u) {
+                atomicMax(quant.quant[base_block + i], op & 15u);
+            }
+        }
+        return;
+    }
+
+    // 5) 切刀路径（全帧最多 1 个格子跨越红线）：单 subgroup 零共享内存、零屏障前缀和，
+    //    逐批次累加节省量，仅对“执行前累计节省仍严格小于 required_u”的操作施加 `atomicMax`。
+    uint total_saved = 0u;
+    for (uint i = 0u; i < count && total_saved < required_u; i += step) {
+        uint idx = i + lane;
+        uint op = idx < count ? uint(rdo_ops.ops[base_op + idx]) : 0u;
+        uint saving = op >> 4u;
+        uint scan = subgroupInclusiveAdd(saving);
+        if (op != 0u && total_saved + scan - saving < required_u) {
+            atomicMax(quant.quant[base_block + idx], op & 15u);
+        }
+        total_saved += subgroupShuffle(scan, step - 1u);
+    }
+}

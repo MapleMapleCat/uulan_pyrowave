@@ -10,13 +10,20 @@
 //! picture instead of a queue of stale ones.
 
 use crate::net::now_us;
+use crate::win::vk_interop::{self, SharedBgraInput, SharedFence};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use uulan_pyrowave::gpu::ScaledEncodeInfo;
+use uulan_pyrowave::{
+    Acceleration, ChromaSubsampling, Encoder as PyroWaveCodec, EncoderOptions, Precision, VideoInfo,
+    YcbcrRange,
+};
 use windows::core::{Interface, GUID, PWSTR, VARIANT};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -28,6 +35,12 @@ pub struct Encoded {
     pub key: bool,
     pub capture_us: u64,
     pub id: u32,
+    /// Full host encode stage duration (preprocess/convert + encode queue + GPU/CPU encode), in µs.
+    pub encode_us: u32,
+    /// Host monotonic timestamp (`now_us()`) when bitstream became ready for UDP send queue.
+    pub enc_done_us: u64,
+    /// Host pre-encode wait (`LastPresentTime -> enc_in_us`) in µs, or `u32::MAX` for static repeat frames.
+    pub cap_wait_us: u32,
 }
 
 pub type Output = Arc<dyn Fn(Encoded) + Send + Sync>;
@@ -68,7 +81,7 @@ struct Inner {
     draining: AtomicBool,
     stop: AtomicBool,
     last_time: AtomicI64,
-    submits: Mutex<VecDeque<(i64, u64)>>,
+    submits: Mutex<VecDeque<(i64, u64, u32)>>,
     stats: Arc<EncStats>,
 }
 
@@ -76,6 +89,454 @@ enum Backend {
     Nvenc(super::nvenc::NvencEncoder),
     Mft(MftEncoder),
     Soft(SoftEncoder),
+    PyroWave(PyroWaveEncoder),
+}
+
+/// Smoothed actual inter-frame interval tracker for intra-frame PyroWave rate budgeting.
+///
+/// Dividing `kbps` rigidly by `target_fps` starves bitrate and locks out `RateControl` ramp-up
+/// whenever the desktop refreshes slower than `target_fps` (e.g. 30–60 fps content on a 120 fps
+/// setting). Tracking a clamped EMA of real inter-frame intervals keeps actual bitrate close to
+/// target while bounding single-frame bursts.
+struct FramePace {
+    last: Option<Instant>,
+    avg_interval_us: u64,
+}
+
+impl FramePace {
+    fn new(fps: u32) -> Self {
+        Self {
+            last: None,
+            avg_interval_us: 1_000_000 / fps.max(1) as u64,
+        }
+    }
+
+    fn next_interval_us(&mut self, now: Instant, target_fps: u32) -> u64 {
+        let base_us = 1_000_000 / target_fps.max(1) as u64;
+        // Allow up to 2x base frame size (capped at 50 ms = 20 fps) so lower-fps content still uses
+        // bitrate effectively without producing 500-packet bursts when motion resumes.
+        let max_us = base_us.saturating_mul(2).min(50_000).max(base_us);
+        if let Some(prev) = self.last {
+            let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
+            let sample_us = dt_us.clamp(base_us, max_us);
+            if sample_us < self.avg_interval_us {
+                // Fast downward attack when FPS ramps up so single-frame bursts collapse quickly.
+                self.avg_interval_us = (self.avg_interval_us + sample_us) / 2;
+            } else {
+                self.avg_interval_us = (self.avg_interval_us * 7 + sample_us) / 8;
+            }
+        }
+        self.avg_interval_us = self.avg_interval_us.clamp(base_us, max_us);
+        self.last = Some(now);
+        self.avg_interval_us
+    }
+}
+
+fn pyrowave_target_bytes(w: u32, h: u32, kbps: u64, eff_interval_us: u64) -> usize {
+    let raw_bytes =
+        ((kbps as u128) * 1_000 / 8).saturating_mul(eff_interval_us as u128) / 1_000_000;
+    // Match GpuEncoder::bitstream_capacity and GpuDecoder::payload_capacity (block_count * 2560,
+    // min 1 MiB) and UDP's u16::MAX fragment ceiling (~76 MiB): this is the uncompressed-level
+    // physical ceiling beyond which PyroWave emits zero extra bits, while imposing no artificial
+    // bitrate cap (low or high).
+    let aligned_w = ((w as u64) + 63) & !63;
+    let aligned_h = ((h as u64) + 63) & !63;
+    let blocks_x = aligned_w / 32;
+    let blocks_y = aligned_h / 32;
+    let luma_blocks = blocks_x.saturating_mul(blocks_y);
+    let chroma_blocks = blocks_x.div_ceil(2).saturating_mul(blocks_y.div_ceil(2)) * 2;
+    let block_count = luma_blocks.saturating_add(chroma_blocks);
+    let codec_cap = block_count.saturating_mul(2560).max(1 << 20);
+    let udp_cap = (u16::MAX as u64).saturating_mul(crate::proto::MAX_PAYLOAD as u64);
+    let max_frame_bytes = codec_cap.min(udp_cap) as u128;
+    // Minimum 8 bytes for PyroWave's SequenceHeader.
+    raw_bytes.clamp(8, max_frame_bytes) as usize
+}
+
+const PYRO_GPU_RING: usize = 4;
+
+enum PyroJob {
+    Gpu {
+        slot: usize,
+        fence_val: u64,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    },
+    Cpu {
+        nv12: Vec<u8>,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    },
+}
+
+struct PyroMailbox {
+    pending: Option<PyroJob>,
+    in_vk_slot: Option<usize>,
+    busy: bool,
+    stop: bool,
+    last_err: Option<String>,
+    recycle_buf: Option<Vec<u8>>,
+}
+
+struct PyroShared {
+    mailbox: Mutex<PyroMailbox>,
+    cv_worker: Condvar,
+    cv_idle: Condvar,
+    fps: AtomicU32,
+    kbps: AtomicU32,
+    force_key: AtomicBool,
+    next_id: Arc<AtomicU32>,
+    out: Output,
+    stats: Arc<EncStats>,
+}
+
+struct PyroGpuProducer {
+    d3d_slots: [Com<ID3D11Texture2D>; PYRO_GPU_RING],
+    fence: Arc<SharedFence>,
+    fence_val: AtomicU64,
+    next_slot: AtomicU32,
+}
+
+/// Native Rust PyroWave intra encoder running on a dedicated high-priority worker thread
+/// (`host-pyrowave-enc`) fed by a 1-slot latest-frame mailbox.
+///
+/// When D3D11 ↔ Vulkan interop is available, `submit_gpu` copies/blits directly into a 4-slot
+/// shared BGRA8 texture ring and signals a shared `ID3D11Fence` (zero CPU readback, zero capture
+/// stall), letting Vulkan perform RGB→YCbCr 4:2:0 + DWT + Quant + RDO + Pack in one submission.
+/// Otherwise `submit_nv12` feeds the same async worker thread with recycled CPU NV12 buffers.
+struct PyroWaveEncoder {
+    shared: Arc<PyroShared>,
+    gpu: Option<PyroGpuProducer>,
+    width: u32,
+    height: u32,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PyroWaveEncoder {
+    fn check_err(mb: &mut PyroMailbox) -> Result<()> {
+        if let Some(err) = mb.last_err.take() {
+            bail!("PyroWave encoder thread failed: {err}");
+        }
+        Ok(())
+    }
+
+    fn submit_gpu(
+        &self,
+        cap: &mut super::capture::Capture,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| anyhow!("PyroWave GPU zero-copy not enabled"))?;
+        let slot = {
+            let mut mb = self.shared.mailbox.lock().unwrap();
+            Self::check_err(&mut mb)?;
+            let pending_slot = match &mb.pending {
+                Some(PyroJob::Gpu { slot, .. }) => Some(*slot),
+                _ => None,
+            };
+            let start = gpu.next_slot.fetch_add(1, Relaxed) as usize % PYRO_GPU_RING;
+            let mut chosen = None;
+            for off in 0..PYRO_GPU_RING {
+                let cand = (start + off) % PYRO_GPU_RING;
+                if Some(cand) != mb.in_vk_slot && Some(cand) != pending_slot {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            chosen.expect("4-slot GPU ring always has a free slot")
+        };
+        cap.copy_bgra_to(&gpu.d3d_slots[slot], self.width, self.height)?;
+        let fence_val = gpu.fence_val.fetch_add(1, Relaxed) + 1;
+        gpu.fence.d3d_signal_and_flush(fence_val)?;
+        {
+            let mut mb = self.shared.mailbox.lock().unwrap();
+            Self::check_err(&mut mb)?;
+            mb.pending = Some(PyroJob::Gpu {
+                slot,
+                fence_val,
+                capture_us,
+                enc_in_us,
+                cap_wait_us,
+            });
+            self.shared.cv_worker.notify_one();
+        }
+        Ok(())
+    }
+
+    fn submit_nv12(
+        &self,
+        nv12: &[u8],
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let luma_len = w * h;
+        let chroma_len = w.div_ceil(2) * h.div_ceil(2) * 2;
+        let need = luma_len + chroma_len;
+        if nv12.len() < need {
+            bail!(
+                "PyroWave: NV12 buffer is {} bytes, need {}",
+                nv12.len(),
+                need
+            );
+        }
+        let mut mb = self.shared.mailbox.lock().unwrap();
+        Self::check_err(&mut mb)?;
+        let mut buf = mb
+            .recycle_buf
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(need));
+        buf.clear();
+        buf.extend_from_slice(&nv12[..need]);
+        if let Some(PyroJob::Cpu { nv12: old, .. }) = mb.pending.replace(PyroJob::Cpu {
+            nv12: buf,
+            capture_us,
+            enc_in_us,
+            cap_wait_us,
+        }) {
+            mb.recycle_buf = Some(old);
+        }
+        self.shared.cv_worker.notify_one();
+        Ok(())
+    }
+
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let mb = self.shared.mailbox.lock().unwrap();
+        let (mb, _) = self
+            .shared
+            .cv_idle
+            .wait_timeout_while(mb, timeout, |m| {
+                !m.stop && (m.busy || m.pending.is_some())
+            })
+            .unwrap();
+        !mb.busy && mb.pending.is_none()
+    }
+}
+
+impl Drop for PyroWaveEncoder {
+    fn drop(&mut self) {
+        {
+            let mut mb = self.shared.mailbox.lock().unwrap();
+            mb.stop = true;
+            mb.pending = None;
+            self.shared.cv_worker.notify_all();
+            self.shared.cv_idle.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct PyroWorker {
+    /// Declared FIRST so `GpuEncoder::drop()` waits all Vulkan fences before destroying external
+    /// image views, external images, and timeline semaphores.
+    codec: PyroWaveCodec,
+    vk_slots: Option<Vec<SharedBgraInput>>,
+    fence: Option<Arc<SharedFence>>,
+    width: u32,
+    height: u32,
+    pace: FramePace,
+    shared: Arc<PyroShared>,
+}
+
+impl PyroWorker {
+    fn run(mut self) {
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let luma_len = w * h;
+        loop {
+            let job = {
+                let mut mb = self.shared.mailbox.lock().unwrap();
+                while !mb.stop && mb.pending.is_none() {
+                    mb = self.shared.cv_worker.wait(mb).unwrap();
+                }
+                if mb.stop {
+                    break;
+                }
+                let job = mb.pending.take().unwrap();
+                mb.busy = true;
+                if let PyroJob::Gpu { slot, .. } = &job {
+                    mb.in_vk_slot = Some(*slot);
+                }
+                job
+            };
+
+            let fps = self.shared.fps.load(Relaxed).max(1);
+            let kbps = self.shared.kbps.load(Relaxed) as u64;
+            let force_key = self.shared.force_key.swap(false, Relaxed);
+            if force_key {
+                self.codec.force_keyframe();
+            }
+            let started = Instant::now();
+            let eff_interval_us = self.pace.next_interval_us(started, fps);
+            let target_bytes = pyrowave_target_bytes(self.width, self.height, kbps, eff_interval_us);
+            let mut data = Vec::new();
+
+            let (res, capture_us, enc_in_us, cap_wait_us, recycled_buf) = match job {
+                PyroJob::Gpu {
+                    slot,
+                    fence_val,
+                    capture_us,
+                    enc_in_us,
+                    cap_wait_us,
+                } => {
+                    // 静止重复帧（Desktop Duplication 确认画面 0 变化）且无需强制关键帧：
+                    // 直接输出 8 B 空增量帧，跳过 GPU 编码并把静止重组/带宽降至 ~0。
+                    if cap_wait_us == u32::MAX && !force_key {
+                        if let Some(hdr) = self.codec.emit_empty_delta(&mut data) {
+                            (Ok(hdr), capture_us, enc_in_us, cap_wait_us, None)
+                        } else {
+                            data.reserve(target_bytes.min(1024 * 1024));
+                            let vk_slot = &self.vk_slots.as_ref().expect("vk_slots")[slot];
+                            let fence = self.fence.as_ref().expect("fence");
+                            let acquire = vk_slot.sync_op(Some(fence.vk_point(fence_val)));
+                            let release = vk_slot.sync_op(None);
+                            let scale_info = ScaledEncodeInfo {
+                                ycbcr_range: YcbcrRange::Limited,
+                                ycbcr_range_bit_depth: 8,
+                                ycbcr_chroma_midpoint: 128.0 / 255.0,
+                                ..Default::default()
+                            };
+                            let r = self
+                                .codec
+                                .encode_gpu_scaled_into(
+                                    &vk_slot.view,
+                                    &scale_info,
+                                    Some(&acquire),
+                                    Some(&release),
+                                    target_bytes,
+                                    &mut data,
+                                )
+                                .context("PyroWave GPU zero-copy encode");
+                            (r, capture_us, enc_in_us, cap_wait_us, None)
+                        }
+                    } else {
+                        data.reserve(target_bytes.min(1024 * 1024));
+                        let vk_slot = &self.vk_slots.as_ref().expect("vk_slots")[slot];
+                        let fence = self.fence.as_ref().expect("fence");
+                        let acquire = vk_slot.sync_op(Some(fence.vk_point(fence_val)));
+                        let release = vk_slot.sync_op(None);
+                        let scale_info = ScaledEncodeInfo {
+                            ycbcr_range: YcbcrRange::Limited,
+                            ycbcr_range_bit_depth: 8,
+                            ycbcr_chroma_midpoint: 128.0 / 255.0,
+                            ..Default::default()
+                        };
+                        let r = self
+                            .codec
+                            .encode_gpu_scaled_into(
+                                &vk_slot.view,
+                                &scale_info,
+                                Some(&acquire),
+                                Some(&release),
+                                target_bytes,
+                                &mut data,
+                            )
+                            .context("PyroWave GPU zero-copy encode");
+                        (r, capture_us, enc_in_us, cap_wait_us, None)
+                    }
+                }
+                PyroJob::Cpu {
+                    nv12,
+                    capture_us,
+                    enc_in_us,
+                    cap_wait_us,
+                } => {
+                    if cap_wait_us == u32::MAX && !force_key {
+                        if let Some(hdr) = self.codec.emit_empty_delta(&mut data) {
+                            (Ok(hdr), capture_us, enc_in_us, cap_wait_us, Some(nv12))
+                        } else {
+                            data.reserve(target_bytes.min(1024 * 1024));
+                            let r = self
+                                .codec
+                                .encode_nv12_into(
+                                    &nv12[..luma_len],
+                                    w,
+                                    &nv12[luma_len..],
+                                    w,
+                                    target_bytes,
+                                    &mut data,
+                                )
+                                .context("PyroWave encode");
+                            (r, capture_us, enc_in_us, cap_wait_us, Some(nv12))
+                        }
+                    } else {
+                        data.reserve(target_bytes.min(1024 * 1024));
+                        let r = self
+                            .codec
+                            .encode_nv12_into(
+                                &nv12[..luma_len],
+                                w,
+                                &nv12[luma_len..],
+                                w,
+                                target_bytes,
+                                &mut data,
+                            )
+                            .context("PyroWave encode");
+                        (r, capture_us, enc_in_us, cap_wait_us, Some(nv12))
+                    }
+                }
+            };
+
+            match res {
+                Ok(hdr) => {
+                    let key = !hdr.delta;
+                    let enc_done_us = now_us();
+                    let encode_us = enc_done_us.saturating_sub(enc_in_us);
+                    let id = self.shared.next_id.fetch_add(1, Relaxed);
+                    self.shared.stats.frames.fetch_add(1, Relaxed);
+                    if key {
+                        self.shared.stats.keyframes.fetch_add(1, Relaxed);
+                    }
+                    self.shared
+                        .stats
+                        .encode_us_sum
+                        .fetch_add(encode_us, Relaxed);
+                    (self.shared.out)(Encoded {
+                        data,
+                        key,
+                        capture_us,
+                        id,
+                        encode_us: encode_us.min(u32::MAX as u64) as u32,
+                        enc_done_us,
+                        cap_wait_us,
+                    });
+                }
+                Err(e) => {
+                    super::log(format!("pyrowave worker: {e:#}"));
+                    let mut mb = self.shared.mailbox.lock().unwrap();
+                    if mb.last_err.is_none() {
+                        mb.last_err = Some(format!("{e:#}"));
+                    }
+                }
+            }
+
+            {
+                let mut mb = self.shared.mailbox.lock().unwrap();
+                mb.in_vk_slot = None;
+                mb.busy = false;
+                if let Some(buf) = recycled_buf {
+                    mb.recycle_buf = Some(buf);
+                }
+                if mb.pending.is_none() {
+                    self.shared.cv_idle.notify_all();
+                }
+            }
+        }
+    }
 }
 
 /// A synchronous software MFT (the Microsoft H.264 encoder): each picture is encoded on the
@@ -112,6 +573,8 @@ pub struct Encoder {
     pub chroma_444: bool,
     /// The software encoder: give it `submit_nv12` pictures from Capture::convert_cpu.
     pub software: bool,
+    pub pyrowave: bool,
+    pub pyrowave_gpu: bool,
     pub name: String,
 }
 
@@ -134,25 +597,48 @@ pub fn software_forced() -> bool {
 }
 
 unsafe fn enum_hw(subtype: GUID) -> Vec<IMFActivate> {
-    enum_mft(subtype, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+    enum_mft(
+        subtype,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+    )
 }
 
 /// Software (synchronous) encoders, the Microsoft H.264 encoder among them.
 unsafe fn enum_sw(subtype: GUID) -> Vec<IMFActivate> {
-    enum_mft(subtype, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER)
+    enum_mft(
+        subtype,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+    )
 }
 
 unsafe fn enum_mft(subtype: GUID, flags: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
-    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
+    };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut n = 0u32;
-    if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &mut list, &mut n).is_err()
+    if MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        flags,
+        Some(&input),
+        Some(&output),
+        &mut list,
+        &mut n,
+    )
+    .is_err()
         || list.is_null()
     {
         return Vec::new();
     }
-    let v = std::slice::from_raw_parts_mut(list, n as usize).iter_mut().filter_map(|a| a.take()).collect();
+    let v = std::slice::from_raw_parts_mut(list, n as usize)
+        .iter_mut()
+        .filter_map(|a| a.take())
+        .collect();
     CoTaskMemFree(Some(list as *const _));
     v
 }
@@ -182,7 +668,10 @@ pub fn describe() -> Vec<String> {
             }
         }
         for a in enum_sw(MFVideoFormat_H264) {
-            out.push(format!("H.264 software: {}", attr_string(&a, &MFT_FRIENDLY_NAME_Attribute)));
+            out.push(format!(
+                "H.264 software: {}",
+                attr_string(&a, &MFT_FRIENDLY_NAME_Attribute)
+            ));
         }
     }
     out
@@ -197,13 +686,25 @@ unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32) {
     let set = |g: &GUID, v: VARIANT| {
         let r = c.SetValue(g, &v);
         if debug() {
-            let back = c.GetValue(g).map(|v| format!("{v:?}")).unwrap_or_else(|e| format!("get {e}"));
-            super::log(format!("codecapi {g:?} set={:?} now={back}", r.err().map(|e| e.code())));
+            let back = c
+                .GetValue(g)
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_else(|e| format!("get {e}"));
+            super::log(format!(
+                "codecapi {g:?} set={:?} now={back}",
+                r.err().map(|e| e.code())
+            ));
         }
     };
     set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
-    set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32));
-    set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(kbps.saturating_mul(1000)));
+    set(
+        &CODECAPI_AVEncCommonRateControlMode,
+        VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+    );
+    set(
+        &CODECAPI_AVEncCommonMeanBitRate,
+        VARIANT::from(kbps.saturating_mul(1000)),
+    );
     // Keyframes only on request (loss, new viewer): an endless GOP.
     set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps.max(1) * 600));
     set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
@@ -247,10 +748,18 @@ unsafe fn setup(
         if let Some(c) = &codec {
             configure(c, fps, kbps);
         }
-        let subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+        let subtype = if hevc {
+            MFVideoFormat_HEVC
+        } else {
+            MFVideoFormat_H264
+        };
         let ot = video_type(&subtype, w, h, fps)?;
         ot.SetUINT32(&MF_MT_AVG_BITRATE, kbps.saturating_mul(1000))?;
-        let profile = if hevc { eAVEncH265VProfile_Main_420_8.0 } else { eAVEncH264VProfile_High.0 };
+        let profile = if hevc {
+            eAVEncH265VProfile_Main_420_8.0
+        } else {
+            eAVEncH264VProfile_High.0
+        };
         ot.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
         mft.SetOutputType(0, &ot, 0).context("SetOutputType")?;
         let it = video_type(&MFVideoFormat_NV12, w, h, fps)?;
@@ -319,11 +828,26 @@ impl Encoder {
         kbps: u32,
         want_hevc: bool,
         want_444: bool,
+        want_pyrowave: bool,
+        want_pyrowave_gpu: bool,
         software: bool,
         next_id: Arc<AtomicU32>,
         out: Output,
         stats: Arc<EncStats>,
     ) -> Result<Encoder> {
+        if want_pyrowave {
+            return Self::pyrowave(
+                device,
+                w,
+                h,
+                fps,
+                kbps,
+                want_pyrowave_gpu,
+                next_id,
+                out,
+                stats,
+            );
+        }
         if software || software_forced() {
             return Self::software(w, h, fps, kbps, next_id, out, stats);
         }
@@ -343,7 +867,9 @@ impl Encoder {
                 stats.clone(),
             ) {
                 Ok(nv) if !nv.chroma_444 && !force_nvenc() => {
-                    super::log("nvenc: no 4:4:4 on this GPU, using the Media Foundation MFT (4:2:0)");
+                    super::log(
+                        "nvenc: no 4:4:4 on this GPU, using the Media Foundation MFT (4:2:0)",
+                    );
                     drop(nv);
                 }
                 Ok(nv) => {
@@ -357,6 +883,8 @@ impl Encoder {
                         hevc,
                         chroma_444,
                         software: false,
+                        pyrowave: false,
+                        pyrowave_gpu: false,
                         name,
                     });
                 }
@@ -375,20 +903,36 @@ impl Encoder {
             let mut errors = Vec::new();
             let codecs: &[bool] = if want_hevc { &[true, false] } else { &[false] };
             for &hevc in codecs {
-                let mut list = enum_hw(if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 });
+                let mut list = enum_hw(if hevc {
+                    MFVideoFormat_HEVC
+                } else {
+                    MFVideoFormat_H264
+                });
                 // The encoder of the GPU that owns the capture device first.
-                list.sort_by_key(|a| attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) != vendor_id);
+                list.sort_by_key(|a| {
+                    attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) != vendor_id
+                });
                 for a in list {
                     let name = attr_string(&a, &MFT_FRIENDLY_NAME_Attribute);
                     match setup(&a, &manager, w, h, fps, kbps, hevc) {
-                        Ok(mft) => return Self::start(mft, a, manager, name, w, h, fps, hevc, next_id, out, stats),
+                        Ok(mft) => {
+                            return Self::start(
+                                mft, a, manager, name, w, h, fps, hevc, next_id, out, stats,
+                            )
+                        }
                         Err(e) => errors.push(format!("{name}: {e:#}")),
                     }
                 }
             }
             // Better a slow picture than none: the CPU encodes (Capture::convert_cpu feeds it).
-            let hw = if errors.is_empty() { "none installed".to_string() } else { errors.join("; ") };
-            super::log(format!("no hardware encoder ({hw}): using the software H.264 encoder"));
+            let hw = if errors.is_empty() {
+                "none installed".to_string()
+            } else {
+                errors.join("; ")
+            };
+            super::log(format!(
+                "no hardware encoder ({hw}): using the software H.264 encoder"
+            ));
             Self::software(w, h, fps, kbps, next_id, out, stats).map_err(|e| {
                 super::log(format!("software encoder: {e:#}"));
                 if errors.is_empty() {
@@ -398,6 +942,158 @@ impl Encoder {
                 }
             })
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pyrowave(
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        fps: u32,
+        kbps: u32,
+        want_gpu: bool,
+        next_id: Arc<AtomicU32>,
+        out: Output,
+        stats: Arc<EncStats>,
+    ) -> Result<Encoder> {
+        let mut info = VideoInfo::new(w, h, ChromaSubsampling::Chroma420);
+        info.ycbcr_range = YcbcrRange::Limited;
+        // GPU 选项优先使用 Vulkan（无 Vulkan 时回退 CPU）；CPU 选项或 UULAN_PYROWAVE_CPU=1 强制 CPU。
+        let acceleration = if !want_gpu || env_on("UULAN_PYROWAVE_CPU") {
+            Acceleration::Cpu
+        } else {
+            Acceleration::Auto
+        };
+        let device_luid = if acceleration.allows_vulkan() {
+            vk_interop::adapter_luid(device)
+        } else {
+            None
+        };
+        let delta_blocks = !env_on("UULAN_PYROWAVE_NO_DELTA");
+        let codec = PyroWaveCodec::with_options(
+            info,
+            EncoderOptions {
+                acceleration,
+                precision: Precision::from_env(),
+                device_luid,
+                delta_blocks,
+                intra_refresh_frames: if delta_blocks { 240 } else { 0 },
+                ..Default::default()
+            },
+        )
+        .context("PyroWave encoder")?;
+        let gpu = codec.backend_name() == "vulkan";
+
+        let mut gpu_producer: Option<PyroGpuProducer> = None;
+        let mut vk_slots_opt: Option<Vec<SharedBgraInput>> = None;
+        let mut fence_opt: Option<Arc<SharedFence>> = None;
+
+        if gpu {
+            if let Some(vk_ctx) = codec.gpu_context() {
+                if vk_interop::zerocopy_allowed(device, &vk_ctx) {
+                    let setup_zc = (|| -> Result<(PyroGpuProducer, Vec<SharedBgraInput>, Arc<SharedFence>)> {
+                        let d3d_ctx = unsafe { device.GetImmediateContext()? };
+                        let fence = Arc::new(SharedFence::new(device, &d3d_ctx, vk_ctx.clone())?);
+                        let mut vk_slots = Vec::with_capacity(PYRO_GPU_RING);
+                        let mut d3d_slots = Vec::with_capacity(PYRO_GPU_RING);
+                        for _ in 0..PYRO_GPU_RING {
+                            let slot = SharedBgraInput::new(device, vk_ctx.clone(), w, h)?;
+                            d3d_slots.push(Com(slot.d3d_tex.clone()));
+                            vk_slots.push(slot);
+                        }
+                        let d3d_slots: [Com<ID3D11Texture2D>; PYRO_GPU_RING] =
+                            d3d_slots.try_into().ok().expect("4 shared BGRA8 slots");
+                        Ok((
+                            PyroGpuProducer {
+                                d3d_slots,
+                                fence: fence.clone(),
+                                fence_val: AtomicU64::new(0),
+                                next_slot: AtomicU32::new(0),
+                            },
+                            vk_slots,
+                            fence,
+                        ))
+                    })();
+                    match setup_zc {
+                        Ok((prod, vk_slots, fence)) => {
+                            gpu_producer = Some(prod);
+                            vk_slots_opt = Some(vk_slots);
+                            fence_opt = Some(fence);
+                        }
+                        Err(e) => {
+                            super::log(format!(
+                                "pyrowave: D3D11→Vulkan 零拷贝初始化失败，回退异步 NV12 路径: {e:#}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let zc = gpu_producer.is_some();
+        let name = if gpu {
+            let suffix = if zc { ", zero-copy" } else { "" };
+            match codec.gpu_name() {
+                Some(device) => format!("PyroWave (Vulkan, {device}{suffix})"),
+                None => format!("PyroWave (Vulkan{suffix})"),
+            }
+        } else {
+            if let Some(error) = codec.gpu_error() {
+                super::log(format!("pyrowave: Vulkan 不可用，回退 CPU: {error}"));
+            }
+            "PyroWave (CPU)".to_string()
+        };
+        super::log(format!("encoder: {name} {w}x{h}@{fps}"));
+
+        let shared = Arc::new(PyroShared {
+            mailbox: Mutex::new(PyroMailbox {
+                pending: None,
+                in_vk_slot: None,
+                busy: false,
+                stop: false,
+                last_err: None,
+                recycle_buf: None,
+            }),
+            cv_worker: Condvar::new(),
+            cv_idle: Condvar::new(),
+            fps: AtomicU32::new(fps.max(1)),
+            kbps: AtomicU32::new(kbps),
+            force_key: AtomicBool::new(true),
+            next_id,
+            out,
+            stats,
+        });
+        let worker_state = PyroWorker {
+            codec,
+            vk_slots: vk_slots_opt,
+            fence: fence_opt,
+            width: w,
+            height: h,
+            pace: FramePace::new(fps.max(1)),
+            shared: shared.clone(),
+        };
+        let worker = std::thread::Builder::new()
+            .name("host-pyrowave-enc".into())
+            .spawn(move || worker_state.run())
+            .context("spawn host-pyrowave-enc")?;
+
+        Ok(Encoder {
+            backend: Backend::PyroWave(PyroWaveEncoder {
+                shared,
+                gpu: gpu_producer,
+                width: w,
+                height: h,
+                worker: Some(worker),
+            }),
+            width: w,
+            height: h,
+            hevc: false,
+            chroma_444: false,
+            software: !gpu,
+            pyrowave: true,
+            pyrowave_gpu: gpu,
+            name,
+        })
     }
 
     fn software(
@@ -421,7 +1117,9 @@ impl Encoder {
                     }
                 };
                 let info = mft.GetOutputStreamInfo(0)?;
-                let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+                let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32;
                 let codec = mft.cast::<ICodecAPI>().ok().map(Com);
                 let soft = SoftEncoder {
                     mft: Com(mft),
@@ -436,7 +1134,10 @@ impl Encoder {
                     out,
                     stats,
                 };
-                let name = format!("{} (软件编码)", if name.is_empty() { "H.264" } else { &name });
+                let name = format!(
+                    "{} (软件编码)",
+                    if name.is_empty() { "H.264" } else { &name }
+                );
                 super::log(format!("encoder: {name} H.264 {w}x{h}@{fps}"));
                 return Ok(Encoder {
                     backend: Backend::Soft(soft),
@@ -445,6 +1146,8 @@ impl Encoder {
                     hevc: false,
                     chroma_444: false,
                     software: true,
+                    pyrowave: false,
+                    pyrowave_gpu: false,
                     name,
                 });
             }
@@ -470,7 +1173,8 @@ impl Encoder {
         stats: Arc<EncStats>,
     ) -> Result<Encoder> {
         let info = mft.GetOutputStreamInfo(0)?;
-        let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        let provides =
+            (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
         let gen: IMFMediaEventGenerator = mft.cast().context("encoder has no event generator")?;
         let codec = mft.cast::<ICodecAPI>().ok().map(Com);
         let inner = Arc::new(Inner {
@@ -495,14 +1199,16 @@ impl Encoder {
         let i2 = inner.clone();
         let gen = Com(gen);
         let (done_tx, events_done) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new().name("host-enc-events".into()).spawn(move || {
-            let _com = crate::win::ComGuard::init();
-            event_loop(&i2, &gen);
-            // Our references go before Drop is told we are gone, so it releases the last one.
-            drop(gen);
-            drop(i2);
-            drop(done_tx);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("host-enc-events".into())
+            .spawn(move || {
+                let _com = crate::win::ComGuard::init();
+                event_loop(&i2, &gen);
+                // Our references go before Drop is told we are gone, so it releases the last one.
+                drop(gen);
+                drop(i2);
+                drop(done_tx);
+            });
         let enc = Encoder {
             backend: Backend::Mft(MftEncoder {
                 inner,
@@ -515,6 +1221,8 @@ impl Encoder {
             hevc,
             chroma_444: false,
             software: false,
+            pyrowave: false,
+            pyrowave_gpu: false,
             name,
         };
         // On failure the encoder is dropped here, which shuts the MFT down properly.
@@ -530,7 +1238,7 @@ impl Encoder {
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
-            Backend::Nvenc(_) | Backend::Soft(_) => true,
+            Backend::Nvenc(_) | Backend::Soft(_) | Backend::PyroWave(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -547,6 +1255,7 @@ impl Encoder {
             Backend::Nvenc(n) => n.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
+            Backend::PyroWave(p) => p.shared.force_key.store(true, Relaxed),
         }
     }
 
@@ -554,10 +1263,15 @@ impl Encoder {
         match &self.backend {
             Backend::Nvenc(n) => n.set_rate(fps, kbps),
             Backend::Mft(m) => {
-                m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
+                m.inner
+                    .frame_dur
+                    .store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &m.inner.codec {
                     unsafe {
-                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+                        let _ = c.SetValue(
+                            &CODECAPI_AVEncCommonMeanBitRate,
+                            &VARIANT::from(kbps.saturating_mul(1000)),
+                        );
                     }
                 }
             }
@@ -565,26 +1279,88 @@ impl Encoder {
                 s.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &s.codec {
                     unsafe {
-                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+                        let _ = c.SetValue(
+                            &CODECAPI_AVEncCommonMeanBitRate,
+                            &VARIANT::from(kbps.saturating_mul(1000)),
+                        );
                     }
                 }
+            }
+            Backend::PyroWave(p) => {
+                p.shared.fps.store(fps.max(1), Relaxed);
+                p.shared.kbps.store(kbps, Relaxed);
             }
         }
     }
 
-    /// Encodes an NV12 picture in memory (the software encoder; see `software`).
-    pub fn submit_nv12(&self, nv12: &[u8], capture_us: u64) -> Result<()> {
+    /// True if PyroWave is using the D3D11 → Vulkan zero-copy GPU input ring.
+    pub fn pyrowave_zerocopy(&self) -> bool {
+        matches!(&self.backend, Backend::PyroWave(p) if p.gpu.is_some())
+    }
+
+    /// True if the async PyroWave worker is currently encoding or already has a pending frame.
+    pub fn pyrowave_busy(&self) -> bool {
         match &self.backend {
-            Backend::Soft(s) => unsafe { s.encode(nv12, capture_us) },
+            Backend::PyroWave(p) => {
+                let mb = p.shared.mailbox.lock().unwrap();
+                mb.busy || mb.pending.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Waits for async PyroWave encoding to drain (mainly for deterministic tests/benchmarks).
+    #[allow(dead_code)]
+    pub fn wait_pyrowave_idle(&self, timeout: Duration) -> bool {
+        match &self.backend {
+            Backend::PyroWave(p) => p.wait_idle(timeout),
+            _ => true,
+        }
+    }
+
+    /// Blits the newest captured desktop frame straight into a shared D3D11 NV12 texture and
+    /// hands it off to the async Vulkan PyroWave encoder thread with zero CPU pixel copies.
+    pub fn submit_pyrowave_gpu(
+        &self,
+        cap: &mut super::capture::Capture,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::PyroWave(p) => p.submit_gpu(cap, capture_us, enc_in_us, cap_wait_us),
+            _ => bail!("submit_pyrowave_gpu requires PyroWave encoder"),
+        }
+    }
+
+    /// Encodes an NV12 picture in memory (the software encoder or PyroWave fallback; see `software`).
+    pub fn submit_nv12(
+        &self,
+        nv12: &[u8],
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::Soft(s) => unsafe { s.encode(nv12, capture_us, enc_in_us, cap_wait_us) },
+            Backend::PyroWave(p) => p.submit_nv12(nv12, capture_us, enc_in_us, cap_wait_us),
             _ => bail!("the hardware encoder takes GPU textures"),
         }
     }
 
-    pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+    pub fn submit(
+        &self,
+        tex: &ID3D11Texture2D,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
         let inner = match &self.backend {
-            Backend::Nvenc(n) => return n.submit(tex, capture_us),
+            Backend::Nvenc(n) => return n.submit(tex, capture_us, enc_in_us, cap_wait_us),
             Backend::Mft(m) => &m.inner,
-            Backend::Soft(_) => bail!("the software encoder takes NV12 pictures in memory"),
+            Backend::Soft(_) | Backend::PyroWave(_) => {
+                bail!("the software encoder takes NV12 pictures in memory")
+            }
         };
         unsafe {
             let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
@@ -618,7 +1394,7 @@ impl Encoder {
             }
             {
                 let mut q = inner.submits.lock().unwrap();
-                q.push_back((t, now_us()));
+                q.push_back((t, enc_in_us, cap_wait_us));
                 if q.len() > 32 {
                     q.pop_front();
                 }
@@ -627,7 +1403,10 @@ impl Encoder {
             if debug() {
                 super::log(format!("enc submit t={t} at {}", now_us()));
             }
-            inner.mft.ProcessInput(0, &s, 0).context("encoder ProcessInput")
+            inner
+                .mft
+                .ProcessInput(0, &s, 0)
+                .context("encoder ProcessInput")
         }
     }
 }
@@ -635,7 +1414,10 @@ impl Encoder {
 impl MftEncoder {
     /// Waits until the event thread has exited (Disconnected) or `d` passes.
     fn wait_events_done(&self, d: Duration) -> bool {
-        matches!(self.events_done.recv_timeout(d), Err(RecvTimeoutError::Disconnected))
+        matches!(
+            self.events_done.recv_timeout(d),
+            Err(RecvTimeoutError::Disconnected)
+        )
     }
 }
 
@@ -653,7 +1435,9 @@ impl Drop for MftEncoder {
         unsafe {
             let drain = {
                 let _g = inner.call.lock().unwrap();
-                let _ = inner.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = inner
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 inner.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
             };
             // The event thread pulls what is left and exits on METransformDrainComplete.
@@ -661,7 +1445,9 @@ impl Drop for MftEncoder {
             inner.stop.store(true, Relaxed);
             {
                 let _g = inner.call.lock().unwrap();
-                let _ = inner.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = inner
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             }
             // Shuts the event queue down too: a GetEvent still waiting returns MF_E_SHUTDOWN.
             if let Ok(s) = inner.mft.cast::<IMFShutdown>() {
@@ -717,7 +1503,11 @@ fn event_loop(inner: &Inner, gen: &IMFMediaEventGenerator) {
 
 /// An encoded sample's Annex-B bytes (with the parameter sets in front of keyframes), whether it
 /// is a keyframe, and its sample time. None when empty.
-unsafe fn read_sample(mft: &IMFTransform, s: &IMFSample, hevc: bool) -> Result<Option<(Vec<u8>, bool, i64)>> {
+unsafe fn read_sample(
+    mft: &IMFTransform,
+    s: &IMFSample,
+    hevc: bool,
+) -> Result<Option<(Vec<u8>, bool, i64)>> {
     let t = s.GetSampleTime().unwrap_or(0);
     let buf = s.ConvertToContiguousBuffer()?;
     let mut p: *mut u8 = std::ptr::null_mut();
@@ -728,14 +1518,20 @@ unsafe fn read_sample(mft: &IMFTransform, s: &IMFSample, hevc: bool) -> Result<O
     if data.is_empty() {
         return Ok(None);
     }
-    let key = s.GetUINT32(&MFSampleExtension_CleanPoint).map(|v| v != 0).unwrap_or(false)
+    let key = s
+        .GetUINT32(&MFSampleExtension_CleanPoint)
+        .map(|v| v != 0)
+        .unwrap_or(false)
         || nal_types(&data, hevc).any(|n| if hevc { (16..=21).contains(&n) } else { n == 5 });
     if key && !nal_types(&data, hevc).any(|n| if hevc { n == 33 } else { n == 7 }) {
         // The client needs the parameter sets in every keyframe.
         if let Ok(ty) = mft.GetOutputCurrentType(0) {
             if let Ok(n) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
                 let mut hdr = vec![0u8; n as usize];
-                if ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut hdr, None).is_ok() {
+                if ty
+                    .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut hdr, None)
+                    .is_ok()
+                {
                     hdr.extend_from_slice(&data);
                     data = hdr;
                 }
@@ -746,7 +1542,13 @@ unsafe fn read_sample(mft: &IMFTransform, s: &IMFSample, hevc: bool) -> Result<O
 }
 
 impl SoftEncoder {
-    unsafe fn encode(&self, nv12: &[u8], capture_us: u64) -> Result<()> {
+    unsafe fn encode(
+        &self,
+        nv12: &[u8],
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
         let buf = MFCreateMemoryBuffer(nv12.len() as u32)?;
         let mut p: *mut u8 = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
@@ -769,19 +1571,20 @@ impl SoftEncoder {
                 let _ = c.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
             }
         }
-        let started = now_us();
         match self.mft.ProcessInput(0, &s, 0) {
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                self.pull_all(started)?;
-                self.mft.ProcessInput(0, &s, 0).context("encoder ProcessInput")?;
+                self.pull_all(enc_in_us, cap_wait_us)?;
+                self.mft
+                    .ProcessInput(0, &s, 0)
+                    .context("encoder ProcessInput")?;
             }
             r => r.context("encoder ProcessInput")?,
         }
-        self.pull_all(started)
+        self.pull_all(enc_in_us, cap_wait_us)
     }
 
     /// Takes every encoded picture the encoder has.
-    unsafe fn pull_all(&self, started: u64) -> Result<()> {
+    unsafe fn pull_all(&self, enc_in_us: u64, cap_wait_us: u32) -> Result<()> {
         // One picture in gives one out in low-latency mode; the bound only guards against a
         // misbehaving encoder that never says it needs more input.
         for _ in 0..16 {
@@ -813,14 +1616,26 @@ impl SoftEncoder {
                 Err(e) => return Err(e).context("ProcessOutput"),
             }
             let Some(s) = sample else { continue };
-            let Some((data, key, t)) = read_sample(&self.mft, &s, false)? else { continue };
+            let Some((data, key, t)) = read_sample(&self.mft, &s, false)? else {
+                continue;
+            };
+            let enc_done_us = now_us();
+            let encode_us = enc_done_us.saturating_sub(enc_in_us);
             self.stats.frames.fetch_add(1, Relaxed);
             if key {
                 self.stats.keyframes.fetch_add(1, Relaxed);
             }
-            self.stats.encode_us_sum.fetch_add(now_us().saturating_sub(started), Relaxed);
+            self.stats.encode_us_sum.fetch_add(encode_us, Relaxed);
             let id = self.next_id.fetch_add(1, Relaxed);
-            (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });
+            (self.out)(Encoded {
+                data,
+                key,
+                capture_us: (t / 10).max(0) as u64,
+                id,
+                encode_us: encode_us.min(u32::MAX as u64) as u32,
+                enc_done_us,
+                cap_wait_us,
+            });
         }
         Ok(())
     }
@@ -888,24 +1703,86 @@ impl Inner {
         if self.draining.load(Relaxed) {
             return Ok(()); // the session moved on: no frame ids for what the old encoder held
         }
-        let Some((data, key, t)) = read_sample(&self.mft, &s, self.hevc)? else { return Ok(()) };
+        let Some((data, key, t)) = read_sample(&self.mft, &s, self.hevc)? else {
+            return Ok(());
+        };
         let done = now_us();
         let submitted = {
             let mut q = self.submits.lock().unwrap();
-            while q.front().is_some_and(|(st, _)| *st < t) {
+            while q.front().is_some_and(|(st, _, _)| *st < t) {
                 q.pop_front();
             }
-            q.front().filter(|(st, _)| *st == t).map(|(_, us)| *us)
+            if q.front().is_some_and(|(st, _, _)| *st == t) {
+                q.pop_front().map(|(_, us, cw)| (us, cw))
+            } else {
+                None
+            }
         };
         self.stats.frames.fetch_add(1, Relaxed);
         if key {
             self.stats.keyframes.fetch_add(1, Relaxed);
         }
-        if let Some(us) = submitted {
-            self.stats.encode_us_sum.fetch_add(done.saturating_sub(us), Relaxed);
-        }
+        let (encode_us, cap_wait_us) = match submitted {
+            Some((us, cw)) => {
+                let dur = done.saturating_sub(us);
+                self.stats.encode_us_sum.fetch_add(dur, Relaxed);
+                (dur.min(u32::MAX as u64) as u32, cw)
+            }
+            None => (0, u32::MAX),
+        };
         let id = self.next_id.fetch_add(1, Relaxed);
-        (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });
+        (self.out)(Encoded {
+            data,
+            key,
+            capture_us: (t / 10).max(0) as u64,
+            id,
+            encode_us,
+            enc_done_us: done,
+            cap_wait_us,
+        });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pyrowave_pace_tests {
+    use super::*;
+
+    #[test]
+    fn frame_pace_adapts_to_actual_fps_and_bounds_bursts() {
+        let mut p = FramePace::new(120);
+        let t0 = Instant::now();
+        // Initial frame uses base interval (~8333 us for 120 fps).
+        assert_eq!(p.next_interval_us(t0, 120), 8_333);
+        // Sustained 30 fps feed on a 120 fps setting converges toward 2x base (~16.7 ms),
+        // giving slower content extra headroom without 500-packet bursts.
+        let mut t = t0;
+        let mut iv = 0;
+        for _ in 0..32 {
+            t += Duration::from_micros(33_333);
+            iv = p.next_interval_us(t, 120);
+        }
+        assert!(iv >= 16_000 && iv <= 16_666, "expected ~16.7 ms, got {iv} us");
+        // Budget at 100 Mbps and 16.7 ms is ~208 KB (capped safely below decoder capacity).
+        let bytes = pyrowave_target_bytes(1920, 1080, 100_000, iv);
+        assert!(bytes >= 200_000 && bytes <= 215_000, "got {bytes} B");
+        // Very long idle pause (2 s) is clamped and smoothed, never blowing up single-frame size.
+        t += Duration::from_secs(2);
+        let after_idle = p.next_interval_us(t, 120);
+        assert!(after_idle <= 16_666, "got {after_idle} us");
+        // Fast downward attack when motion resumes at 120 fps: snaps within 15% of base in 3 frames.
+        for _ in 0..3 {
+            t += Duration::from_micros(8_333);
+            iv = p.next_interval_us(t, 120);
+        }
+        assert!(iv <= 9_600, "expected fast downward tracking to <= 9.6 ms, got {iv} us");
+        // High-bitrate 4K frame is no longer artificially capped at 900 KiB.
+        let high = pyrowave_target_bytes(3840, 2160, 2_000_000, 16_667);
+        assert!(high > 3_500_000, "expected unlocked >3.5 MB frame, got {high} B");
+        // Extremely low bitrate only respects the 8-byte SequenceHeader floor.
+        assert_eq!(pyrowave_target_bytes(1920, 1080, 1, 8_333), 8);
+        // Extremely huge bitrate does not overflow and stays within codec/UDP physical buffer cap.
+        let huge = pyrowave_target_bytes(2560, 1440, u32::MAX as u64, 16_667);
+        assert!(huge > 5_000_000 && huge <= 20_000_000, "got {huge} B");
     }
 }

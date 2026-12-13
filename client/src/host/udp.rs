@@ -2,19 +2,24 @@
 //! A port of host/Sources/UulanMac/UdpServer.swift; only packets carrying the current
 //! session token *and* coming from the TCP-authenticated peer IP are accepted.
 
+use super::adapt::Report;
 use crate::net::now_us;
 use crate::proto::*;
-use super::adapt::Report;
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::rc::Rc;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use uulan_core::alf::{packetize_pyrowave, AlfPlan};
+use uulan_core::fec::{encode_parity, FecController};
+use uulan_core::pmtud::{is_msg_too_long, set_dont_fragment, Pmtud};
 
-const VIDEO_HEADER: usize = 24;
+/// Max segments and target byte cap per Windows USO batch (under 48 KB burst credit & 64 KB USO cap).
+const USO_MAX_SEGS: usize = 16;
+const USO_TARGET_BATCH_BYTES: usize = 32_768;
 const HISTORY: usize = 32;
 pub const DEFAULT_PACE_MBPS: u64 = 750;
 
@@ -32,6 +37,9 @@ struct Peer {
     allowed: Option<Ipv4Addr>,
     addr: Option<SocketAddr>,
     telemetry: bool,
+    pyrowave: bool,
+    /// Capability flags advertised by viewer in `U_HELLO` (`U_HELLO_F_*`).
+    client_caps: u8,
     last_mouse_seq: u32,
     handlers: Option<Arc<Handlers>>,
 }
@@ -42,6 +50,9 @@ struct VideoJob {
     capture_us: u64,
     frame_id: u32,
     token: u32,
+    encode_us: u32,
+    enc_done_us: u64,
+    cap_wait_us: u32,
 }
 
 #[derive(Default)]
@@ -49,6 +60,11 @@ struct Queues {
     nacks: Vec<(u32, Vec<u16>, u32)>,
     audio: Vec<(Vec<u8>, u32)>,
     video: VecDeque<VideoJob>,
+    mtu_acks: Vec<(u32, u16, u32)>,
+    /// Latest `(expected, missing, token)` from `U_TELEMETRY` for `FecController`.
+    fec_telem: Vec<(u32, u32, u32)>,
+    /// Incremented whenever the client UDP endpoint becomes known or changes (triggers PMTUD).
+    endpoint_gen: u64,
     gen: u64,
     wake: bool,
 }
@@ -72,6 +88,9 @@ pub struct Udp {
     cv: Condvar,
     backlog: AtomicI64,
     pace_mbps: AtomicU64,
+    rtt_us: AtomicU64,
+    /// Highest `last_frame_id` reported delivered by the viewer (`U_HELLO` / `U_TELEMETRY`).
+    client_delivered: AtomicU64,
     audio_seq: AtomicU64,
     pub stats: Stats,
     /// Viewer telemetry for the session's rate control: (token, report).
@@ -100,6 +119,8 @@ impl Udp {
             cv: Condvar::new(),
             backlog: AtomicI64::new(0),
             pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
+            rtt_us: AtomicU64::new(0),
+            client_delivered: AtomicU64::new(0),
             audio_seq: AtomicU64::new(0),
             stats: Stats::default(),
             telemetry: Mutex::new(VecDeque::new()),
@@ -119,10 +140,26 @@ impl Udp {
             .unwrap();
     }
 
-    pub fn begin_session(&self, token: u32, ip: Ipv4Addr, telemetry: bool, h: Handlers) {
+    pub fn begin_session(
+        &self,
+        token: u32,
+        ip: Ipv4Addr,
+        telemetry: bool,
+        pyrowave: bool,
+        h: Handlers,
+    ) {
         {
             let mut p = self.peer.write().unwrap();
-            *p = Peer { token, allowed: Some(ip), addr: None, telemetry, last_mouse_seq: 0, handlers: Some(Arc::new(h)) };
+            *p = Peer {
+                token,
+                allowed: Some(ip),
+                addr: None,
+                telemetry,
+                pyrowave,
+                client_caps: 0,
+                last_mouse_seq: 0,
+                handlers: Some(Arc::new(h)),
+            };
         }
         self.reset_queues();
     }
@@ -146,33 +183,55 @@ impl Udp {
 
     fn reset_queues(&self) {
         self.telemetry.lock().unwrap().clear();
+        self.rtt_us.store(0, Relaxed);
+        self.client_delivered.store(0, Relaxed);
         let mut q = self.q.lock().unwrap();
         q.nacks.clear();
         q.audio.clear();
         q.video.clear();
+        q.mtu_acks.clear();
+        q.fec_telem.clear();
         q.gen += 1;
         q.wake = true;
         self.backlog.store(0, Relaxed);
         self.cv.notify_one();
     }
 
-    #[allow(dead_code)]
     pub fn set_pace_mbps(&self, mbps: u64) {
-        self.pace_mbps.store(mbps.clamp(20, 2000), Relaxed);
+        self.pace_mbps.store(mbps.max(20), Relaxed);
     }
 
     /// How long the video bytes still waiting to be sent take at the current pacing rate.
-    #[allow(dead_code)]
     pub fn backlog_us(&self) -> u64 {
         let b = self.backlog.load(Relaxed).max(0) as u64;
         b * 8 / self.pace_mbps.load(Relaxed).max(20)
     }
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
-    pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, frame_id: u32, token: u32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_frame(
+        &self,
+        data: Vec<u8>,
+        key: bool,
+        capture_us: u64,
+        frame_id: u32,
+        token: u32,
+        encode_us: u32,
+        enc_done_us: u64,
+        cap_wait_us: u32,
+    ) {
         self.backlog.fetch_add(data.len() as i64, Relaxed);
         let mut q = self.q.lock().unwrap();
-        q.video.push_back(VideoJob { data, key, capture_us, frame_id, token });
+        q.video.push_back(VideoJob {
+            data,
+            key,
+            capture_us,
+            frame_id,
+            token,
+            encode_us,
+            enc_done_us,
+            cap_wait_us,
+        });
         q.wake = true;
         self.cv.notify_one();
     }
@@ -213,7 +272,7 @@ impl Udp {
 
     fn handle(&self, p: &[u8], from: SocketAddr, recv_us: u64) {
         let mut r = Reader::new(p);
-        let (Some(MAGIC), Some(ty), Some(_), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
+        let (Some(MAGIC), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
         let SocketAddr::V4(from4) = from else { return };
         let (cur, telem, handlers) = {
             let pr = self.peer.read().unwrap();
@@ -224,19 +283,44 @@ impl Udp {
         };
         match ty {
             U_HELLO => {
-                let is_new = {
+                if let Some(last_fid) = r.u32() {
+                    if last_fid > 0 {
+                        self.client_delivered.fetch_max(last_fid as u64, Relaxed);
+                    }
+                }
+                let (is_new, caps_changed) = {
                     let mut pr = self.peer.write().unwrap();
                     let new = pr.addr != Some(from);
+                    let cc = pr.client_caps != flags;
                     pr.addr = Some(from);
-                    new
+                    pr.client_caps = flags;
+                    (new, cc)
                 };
                 if is_new {
-                    super::log(format!("client UDP endpoint {from}"));
+                    super::log(format!(
+                        "client UDP endpoint {from} (fec={}, pyro_alf={})",
+                        flags & U_HELLO_F_FEC != 0,
+                        flags & U_HELLO_F_PYROWAVE_ALF != 0
+                    ));
+                    {
+                        let mut q = self.q.lock().unwrap();
+                        q.endpoint_gen += 1;
+                        q.wake = true;
+                        self.cv.notify_one();
+                    }
                     if let Some(h) = handlers {
                         (h.ready)();
                     }
+                } else {
+                    if caps_changed {
+                        super::log(format!(
+                            "client UDP caps updated (fec={}, pyro_alf={})",
+                            flags & U_HELLO_F_FEC != 0,
+                            flags & U_HELLO_F_PYROWAVE_ALF != 0
+                        ));
+                    }
+                    self.wake();
                 }
-                self.wake();
             }
             U_MOUSE_MOVE => {
                 let (Some(seq), Some(x), Some(y)) = (r.u32(), r.u16(), r.u16()) else { return };
@@ -282,13 +366,36 @@ impl Udp {
                 let _ = self.sock.send_to(&w.0, from);
             }
             U_TELEMETRY if telem => {
+                if p.len() >= 20 {
+                    let last_fid = u32::from_le_bytes(p[16..20].try_into().unwrap());
+                    if last_fid > 0 {
+                        self.client_delivered.fetch_max(last_fid as u64, Relaxed);
+                    }
+                }
                 if let Some(rep) = Report::parse(&p[8..]) {
+                    if rep.rtt_min_us > 0 {
+                        self.rtt_us.store(rep.rtt_min_us as u64, Relaxed);
+                    }
+                    {
+                        let mut q = self.q.lock().unwrap();
+                        if q.fec_telem.len() >= 16 {
+                            q.fec_telem.remove(0);
+                        }
+                        q.fec_telem.push((rep.expected, rep.missing, cur));
+                    }
                     let mut t = self.telemetry.lock().unwrap();
                     if t.len() >= 32 {
                         t.pop_front();
                     }
                     t.push_back((cur, rep));
                 }
+            }
+            U_MTU_ACK => {
+                let (Some(probe_id), Some(udp_len)) = (r.u32(), r.u16()) else { return };
+                let mut q = self.q.lock().unwrap();
+                q.mtu_acks.push((probe_id, udp_len, cur));
+                q.wake = true;
+                self.cv.notify_one();
             }
             _ => {}
         }
@@ -305,18 +412,37 @@ impl Udp {
         (p.addr, p.token)
     }
 
-    fn send_raw(&self, pkt: &[u8], to: SocketAddr) {
+    fn target_with_telemetry(&self) -> (Option<SocketAddr>, u32, bool) {
+        let p = self.peer.read().unwrap();
+        (p.addr, p.token, p.telemetry)
+    }
+
+    fn target_with_caps(&self) -> (Option<SocketAddr>, u32, bool, u8) {
+        let p = self.peer.read().unwrap();
+        (p.addr, p.token, p.pyrowave, p.client_caps)
+    }
+
+    fn send_raw(&self, pkt: &[u8], to: SocketAddr) -> SendResult {
         for attempt in 0..4 {
             match self.sock.send_to(pkt, to) {
-                Ok(_) => return,
+                Ok(_) => return SendResult::Ok,
                 Err(e) if attempt < 3 && e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_micros(50))
                 }
+                Err(e) if is_msg_too_long(&e) => return SendResult::MsgTooLong,
                 Err(_) => break,
             }
         }
         self.stats.send_errors.fetch_add(1, Relaxed);
+        SendResult::Error
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendResult {
+    Ok,
+    MsgTooLong,
+    Error,
 }
 
 fn raise_priority() {
@@ -326,6 +452,20 @@ fn raise_priority() {
     }
 }
 
+/// Packetization layout of one cached access unit.
+enum FrameLayout {
+    /// Standard byte-sliced `U_VIDEO` fragments.
+    Video {
+        chunk_size: usize,
+        has_fec: bool,
+    },
+    /// PyroWave v1 block-aligned ALF `U_PYRO_BLK` packets.
+    PyroAlf {
+        plan: AlfPlan,
+        max_pkt_payload: usize,
+    },
+}
+
 /// An access unit kept for NACK retransmits.
 struct Entry {
     data: Vec<u8>,
@@ -333,44 +473,165 @@ struct Entry {
     capture_us: u64,
     frame_id: u32,
     token: u32,
+    layout: FrameLayout,
     count: usize,
     sent: Cell<usize>,
     /// When each fragment was last retransmitted (now_us, 0 = never).
     rtx_at: Vec<Cell<u64>>,
 }
 
+impl Entry {
+    fn max_payload(&self) -> usize {
+        match &self.layout {
+            FrameLayout::Video { chunk_size, .. } => *chunk_size,
+            FrameLayout::PyroAlf { max_pkt_payload, .. } => *max_pkt_payload,
+        }
+    }
+
+    fn exceeds_active_mtu(&self, active_udp_payload: usize) -> bool {
+        match &self.layout {
+            FrameLayout::Video { chunk_size, has_fec } => {
+                let hdr = if *has_fec { FEC_HEADER } else { VIDEO_HEADER };
+                hdr + *chunk_size > active_udp_payload
+            }
+            FrameLayout::PyroAlf { max_pkt_payload, .. } => {
+                PYRO_BLK_HEADER + *max_pkt_payload > active_udp_payload
+            }
+        }
+    }
+
+    fn crit_pkts(&self) -> usize {
+        match &self.layout {
+            FrameLayout::Video { .. } => 0,
+            FrameLayout::PyroAlf { plan, .. } => plan.crit_pkts as usize,
+        }
+    }
+}
+
 /// State owned by the send thread.
 struct Sender {
     udp: Arc<Udp>,
     gen: u64,
+    endpoint_gen: u64,
     history: HashMap<u32, Rc<Entry>>,
     order: VecDeque<u32>,
     last_frame_id: u32,
+    last_client_delivered: u64,
     last_send: Option<Instant>,
     pace_next: Option<Instant>,
     mbps: u64,
     scratch: Vec<u8>,
+    uso: uulan_core::udp_offload::UdpUso,
+    uso_batch: Vec<u8>,
+    pmtud: Pmtud,
+    df_enabled: bool,
+    fec: FecController,
+    fec_buf: Vec<u8>,
 }
 
 impl Sender {
     fn new(udp: Arc<Udp>) -> Self {
+        let uso = uulan_core::udp_offload::UdpUso::probe(&udp.sock);
+        if uso.is_supported() {
+            super::log(format!(
+                "host UDP: USO enabled (up to {USO_MAX_SEGS} segs / {USO_TARGET_BATCH_BYTES} B per batch)"
+            ));
+        }
         Sender {
             udp,
             gen: 0,
+            endpoint_gen: 0,
             history: HashMap::new(),
             order: VecDeque::new(),
             last_frame_id: 0,
+            last_client_delivered: 0,
             last_send: None,
             pace_next: None,
             mbps: DEFAULT_PACE_MBPS,
-            scratch: vec![0u8; VIDEO_HEADER + MAX_PAYLOAD],
+            scratch: vec![0u8; PMTUD_MAX_UDP_PAYLOAD],
+            uso,
+            uso_batch: vec![0u8; 65_536],
+            pmtud: Pmtud::new(),
+            df_enabled: false,
+            fec: FecController::new(Instant::now()),
+            fec_buf: Vec::new(),
         }
+    }
+
+    fn set_df(&mut self, enable: bool) {
+        if self.df_enabled != enable {
+            if set_dont_fragment(&self.udp.sock, enable).is_ok() {
+                self.df_enabled = enable;
+            }
+        }
+    }
+
+    fn on_data_emsgsize(&mut self, failed_udp_len: usize) {
+        if let Some(old) = self.pmtud.on_send_emsgsize(failed_udp_len, Instant::now()) {
+            self.set_df(false);
+            super::log(format!(
+                "host UDP: PMTUD EMSGSIZE at {old} B, falling back to {BASE_UDP_PAYLOAD} B"
+            ));
+        }
+    }
+
+    fn poll_pmtud(&mut self) {
+        let rtt = self.udp.rtt_us.load(Relaxed);
+        if rtt > 0 {
+            self.pmtud.set_rtt_us(rtt);
+        }
+        let delivered = self.udp.client_delivered.load(Relaxed);
+        if delivered > self.last_client_delivered {
+            self.last_client_delivered = delivered;
+            self.pmtud.note_progress();
+        }
+        let (Some(to), cur) = self.udp.target() else { return };
+        if cur == 0 {
+            return;
+        }
+        let prev_active = self.pmtud.active_udp_payload();
+        // Loop so local NIC EMSGSIZE rejections resolve across the ladder/binary search in 0 RTTs.
+        for _ in 0..16 {
+            let now = Instant::now();
+            let Some(cmd) = self.pmtud.poll_probe(now) else {
+                break;
+            };
+            self.set_df(true);
+            let len = cmd.udp_len.min(self.scratch.len());
+            self.scratch[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+            self.scratch[2] = U_MTU_PROBE;
+            self.scratch[3] = 0;
+            self.scratch[4..8].copy_from_slice(&cur.to_le_bytes());
+            self.scratch[8..12].copy_from_slice(&cmd.probe_id.to_le_bytes());
+            self.scratch[12..14].copy_from_slice(&(len as u16).to_le_bytes());
+            self.scratch[MTU_PROBE_HDR..len].fill(0);
+            let pkt = std::mem::take(&mut self.scratch);
+            let res = self.udp.send_raw(&pkt[..len], to);
+            self.scratch = pkt;
+            if res == SendResult::MsgTooLong {
+                self.pmtud.on_probe_emsgsize(cmd.probe_id, Instant::now());
+                continue;
+            }
+            // Probe went out on the wire: wait asynchronously for U_MTU_ACK or timeout.
+            break;
+        }
+        let cur_active = self.pmtud.active_udp_payload();
+        if cur_active < prev_active {
+            super::log(format!(
+                "host UDP: PMTUD validation failed at {prev_active} B, falling back to {cur_active} B"
+            ));
+        }
+        self.set_df(self.pmtud.is_enlarged());
     }
 
     fn run(mut self) {
         loop {
             let mut video = None;
             let mut has_high;
+            let mut mtu_acks = Vec::new();
+            let mut fec_telem = Vec::new();
+            let mut endpoint_changed = false;
+            let mut session_reset = false;
             {
                 let mut q = self.udp.q.lock().unwrap();
                 if q.gen != self.gen {
@@ -378,21 +639,44 @@ impl Sender {
                     self.history.clear();
                     self.order.clear();
                     self.last_frame_id = 0;
+                    self.last_client_delivered = 0;
                     self.last_send = None;
                     self.pace_next = None;
+                    self.pmtud.reset();
+                    self.fec.reset(Instant::now());
+                    session_reset = true;
+                }
+                if q.endpoint_gen != self.endpoint_gen {
+                    self.endpoint_gen = q.endpoint_gen;
+                    endpoint_changed = true;
+                }
+                if !q.mtu_acks.is_empty() {
+                    mtu_acks = std::mem::take(&mut q.mtu_acks);
+                }
+                if !q.fec_telem.is_empty() {
+                    fec_telem = std::mem::take(&mut q.fec_telem);
                 }
                 has_high = !q.nacks.is_empty() || !q.audio.is_empty();
                 if !has_high {
                     video = q.video.pop_front();
                 }
-                if !has_high && video.is_none() {
-                    // Idle: wait for work or the next heartbeat.
-                    let wait = match self.last_send {
+                let pmtud_due = endpoint_changed
+                    || !mtu_acks.is_empty()
+                    || self
+                        .pmtud
+                        .next_timer_wait(Instant::now())
+                        .is_some_and(|d| d.is_zero());
+                if !has_high && video.is_none() && !pmtud_due {
+                    // Idle: wait for work, the next heartbeat, or the next PMTUD probe timer.
+                    let mut wait = match self.last_send {
                         Some(t) if self.last_frame_id != 0 => {
                             Duration::from_millis(20).saturating_sub(t.elapsed()).max(Duration::from_millis(1))
                         }
                         _ => Duration::from_millis(50),
                     };
+                    if let Some(pw) = self.pmtud.next_timer_wait(Instant::now()) {
+                        wait = wait.min(pw.max(Duration::from_millis(1)));
+                    }
                     if !q.wake {
                         q = self.udp.cv.wait_timeout(q, wait).unwrap().0;
                     }
@@ -401,6 +685,40 @@ impl Sender {
                 }
             }
             self.mbps = self.udp.pace_mbps.load(Relaxed).max(20);
+            if session_reset {
+                self.set_df(false);
+            }
+            if endpoint_changed {
+                self.pmtud.reset();
+                self.set_df(false);
+                self.pmtud.start(Instant::now());
+            }
+            if !mtu_acks.is_empty() {
+                let (_, cur) = self.udp.target();
+                let now = Instant::now();
+                for (probe_id, udp_len, tok) in mtu_acks {
+                    if tok != cur || cur == 0 {
+                        continue;
+                    }
+                    if let Some(new_udp) = self.pmtud.on_ack(probe_id, udp_len as usize, now) {
+                        super::log(format!(
+                            "host UDP: PMTUD active payload {new_udp} B (video {} B, IPv4 MTU {} B)",
+                            new_udp - VIDEO_HEADER,
+                            new_udp + 28
+                        ));
+                    }
+                }
+            }
+            if !fec_telem.is_empty() {
+                let (_, cur) = self.udp.target();
+                let now = Instant::now();
+                for (exp, miss, tok) in fec_telem {
+                    if tok == cur && cur != 0 {
+                        self.fec.on_telemetry(exp, miss, now);
+                    }
+                }
+            }
+            self.poll_pmtud();
             if has_high {
                 self.drain_high();
             }
@@ -413,11 +731,11 @@ impl Sender {
         }
     }
 
-    /// Absolute byte-based schedule with 16 KB of burst credit; spins for short waits
-    /// (Windows sleeps are too coarse for sub-millisecond pacing).
+    /// Absolute byte-based schedule with 48 KB of burst credit; sleeps on multi-ms waits and
+    /// yields before spinning on short sub-ms tails so `host-udp-tx` doesn't preempt `host-video`.
     fn charge(&mut self, wire: usize, allow_wait: bool) {
         let now = Instant::now();
-        let burst = Duration::from_nanos(16_384 * 8_000 / self.mbps);
+        let burst = Duration::from_nanos(49_152 * 8_000 / self.mbps);
         let floor = now.checked_sub(burst).unwrap_or(now);
         let next = match self.pace_next {
             Some(t) if t >= floor => t,
@@ -429,35 +747,170 @@ impl Sender {
             return;
         }
         let wait = next - now;
-        if wait >= Duration::from_micros(80) {
-            if wait > Duration::from_millis(2) {
-                std::thread::sleep(wait - Duration::from_millis(1));
+        if wait >= Duration::from_micros(250) {
+            if wait > Duration::from_micros(1_200) {
+                std::thread::sleep(wait - Duration::from_micros(600));
             }
             while Instant::now() < next {
-                std::hint::spin_loop();
+                if next.saturating_duration_since(Instant::now()) > Duration::from_micros(150) {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
             }
         }
     }
 
-    fn send_fragment(&mut self, e: &Entry, idx: usize, to: SocketAddr) -> usize {
-        let start = idx * MAX_PAYLOAD;
-        let end = (start + MAX_PAYLOAD).min(e.data.len());
-        let n = end.saturating_sub(start);
-        let s = &mut self.scratch;
-        s[0..2].copy_from_slice(&MAGIC.to_le_bytes());
-        s[2] = U_VIDEO;
-        s[3] = e.key as u8;
-        s[4..8].copy_from_slice(&e.token.to_le_bytes());
-        s[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
-        s[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
-        s[14..16].copy_from_slice(&(e.count as u16).to_le_bytes());
-        s[16..24].copy_from_slice(&e.capture_us.to_le_bytes());
-        s[VIDEO_HEADER..VIDEO_HEADER + n].copy_from_slice(&e.data[start..end]);
-        let len = VIDEO_HEADER + n;
+    fn write_fragment(dst: &mut [u8], e: &Entry, idx: usize) -> usize {
+        match &e.layout {
+            FrameLayout::Video { chunk_size, has_fec } => {
+                let start = idx * *chunk_size;
+                let end = (start + *chunk_size).min(e.data.len());
+                let n = end.saturating_sub(start);
+                let flags = (if e.key { VID_F_KEY } else { 0 })
+                    | (if *has_fec { VID_F_FEC } else { 0 });
+                dst[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+                dst[2] = U_VIDEO;
+                dst[3] = flags;
+                dst[4..8].copy_from_slice(&e.token.to_le_bytes());
+                dst[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+                dst[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
+                dst[14..16].copy_from_slice(&(e.count as u16).to_le_bytes());
+                dst[16..24].copy_from_slice(&e.capture_us.to_le_bytes());
+                dst[VIDEO_HEADER..VIDEO_HEADER + n].copy_from_slice(&e.data[start..end]);
+                VIDEO_HEADER + n
+            }
+            FrameLayout::PyroAlf { plan, .. } => {
+                let p = plan.packets[idx];
+                let n = p.len();
+                let flags = (if e.key { PYRO_F_KEY } else { 0 })
+                    | (if p.critical { PYRO_F_CRITICAL } else { 0 })
+                    | (if p.has_seq_hdr { PYRO_F_HAS_SEQ_HDR } else { 0 })
+                    | (if plan.partial_ok { PYRO_F_PARTIAL_OK } else { 0 });
+                dst[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+                dst[2] = U_PYRO_BLK;
+                dst[3] = flags;
+                dst[4..8].copy_from_slice(&e.token.to_le_bytes());
+                dst[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+                dst[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
+                dst[14..16].copy_from_slice(&(e.count as u16).to_le_bytes());
+                dst[16..18].copy_from_slice(&plan.crit_pkts.to_le_bytes());
+                dst[18..20].copy_from_slice(&p.blocks.to_le_bytes());
+                dst[20..24].copy_from_slice(&plan.total_blocks.to_le_bytes());
+                dst[24..32].copy_from_slice(&e.capture_us.to_le_bytes());
+                dst[PYRO_BLK_HEADER..PYRO_BLK_HEADER + n].copy_from_slice(&e.data[p.start..p.end]);
+                PYRO_BLK_HEADER + n
+            }
+        }
+    }
+
+    fn send_fec_group(
+        &mut self,
+        e: &Entry,
+        chunk_size: usize,
+        group_start: usize,
+        group_k: usize,
+        parity_count: usize,
+        to: SocketAddr,
+        paced: bool,
+    ) -> SendResult {
+        if group_k < 2 || parity_count == 0 {
+            return SendResult::Ok;
+        }
+        let need = parity_count * chunk_size;
+        if self.fec_buf.len() < need {
+            self.fec_buf.resize(need, 0);
+        }
+        let mut shards: Vec<&[u8]> = Vec::with_capacity(group_k);
+        for local in 0..group_k {
+            let start = (group_start + local) * chunk_size;
+            let end = (start + chunk_size).min(e.data.len());
+            shards.push(&e.data[start..end]);
+        }
+        encode_parity(&shards, chunk_size, parity_count, &mut self.fec_buf[..need]);
+
+        let last_len = if e.count == 1 {
+            e.data.len()
+        } else {
+            e.data.len().saturating_sub((e.count - 1) * chunk_size)
+        };
+        let pkt_len = FEC_HEADER + chunk_size;
+        for r in 0..parity_count {
+            self.scratch[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+            self.scratch[2] = U_FEC;
+            self.scratch[3] = if e.key { VID_F_KEY } else { 0 };
+            self.scratch[4..8].copy_from_slice(&e.token.to_le_bytes());
+            self.scratch[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+            self.scratch[12..14].copy_from_slice(&(group_start as u16).to_le_bytes());
+            self.scratch[14..16].copy_from_slice(&(group_k as u16).to_le_bytes());
+            self.scratch[16] = r as u8;
+            self.scratch[17] = parity_count as u8;
+            self.scratch[18..20].copy_from_slice(&(e.count as u16).to_le_bytes());
+            self.scratch[20..22].copy_from_slice(&(chunk_size as u16).to_le_bytes());
+            self.scratch[22..24].copy_from_slice(&(last_len as u16).to_le_bytes());
+            self.scratch[24..32].copy_from_slice(&e.capture_us.to_le_bytes());
+            self.scratch[FEC_HEADER..pkt_len]
+                .copy_from_slice(&self.fec_buf[r * chunk_size..(r + 1) * chunk_size]);
+            let pkt = std::mem::take(&mut self.scratch);
+            let res = self.udp.send_raw(&pkt[..pkt_len], to);
+            self.scratch = pkt;
+            if res == SendResult::MsgTooLong {
+                self.on_data_emsgsize(pkt_len);
+                return SendResult::MsgTooLong;
+            }
+            self.charge(pkt_len + 42, paced);
+        }
+        SendResult::Ok
+    }
+
+    fn send_fragment(&mut self, e: &Entry, idx: usize, to: SocketAddr) -> (usize, SendResult) {
+        let len = Self::write_fragment(&mut self.scratch, e, idx);
         let pkt = std::mem::take(&mut self.scratch);
-        self.udp.send_raw(&pkt[..len], to);
+        let res = self.udp.send_raw(&pkt[..len], to);
         self.scratch = pkt;
-        len
+        if res == SendResult::MsgTooLong {
+            self.on_data_emsgsize(len);
+        }
+        (len, res)
+    }
+
+    fn send_uso_batch(
+        &mut self,
+        to: SocketAddr,
+        total_bytes: usize,
+        seg_count: usize,
+        seg_size: usize,
+    ) -> SendResult {
+        let buf = &self.uso_batch[..total_bytes];
+        if seg_count >= 2 && self.uso.is_supported() {
+            for attempt in 0..4 {
+                match self
+                    .uso
+                    .send_batch(&self.udp.sock, to, buf, seg_size as u16)
+                {
+                    Ok(()) => return SendResult::Ok,
+                    Err(e) if attempt < 3 && e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                    Err(e) if is_msg_too_long(&e) => {
+                        self.on_data_emsgsize(seg_size);
+                        return SendResult::MsgTooLong;
+                    }
+                    Err(e) => {
+                        super::log(format!("host UDP: USO fallback to send_to ({e})"));
+                        break;
+                    }
+                }
+            }
+        }
+        // Fallback: deliver every segment individually so no packets are ever lost.
+        for chunk in buf.chunks(seg_size) {
+            if self.udp.send_raw(chunk, to) == SendResult::MsgTooLong {
+                self.on_data_emsgsize(chunk.len());
+                return SendResult::MsgTooLong;
+            }
+        }
+        SendResult::Ok
     }
 
     fn drain_high(&mut self) {
@@ -477,6 +930,7 @@ impl Sender {
         let mut retrans = 0u64;
         let mut deduped = 0u64;
         let now = now_us();
+        let now_inst = Instant::now();
         let fresh = |e: &Entry, i: usize, deduped: &mut u64| {
             let t = e.rtx_at[i].get();
             if t != 0 && now.saturating_sub(t) < RTX_DEDUPE_US {
@@ -486,7 +940,7 @@ impl Sender {
             e.rtx_at[i].set(now);
             true
         };
-        for (fid, idx, tok) in nacks {
+        for (fid, mut idx, tok) in nacks {
             if tok != cur {
                 continue;
             }
@@ -494,24 +948,67 @@ impl Sender {
             if e.token != cur {
                 continue;
             }
+            // Feed NACK loss immediately into adaptive FEC / tail-duplication controller.
+            let nack_pkts = if idx.is_empty() { e.count } else { idx.len() };
+            self.fec.on_nack(nack_pkts, now_inst);
+            // Passive PMTUD blackhole detection: repeated full-body NACKs on oversized frames
+            // mean an intermediate hop is silently dropping packets above its MTU.
+            let full_body_loss =
+                idx.is_empty() || (e.count >= 2 && idx.len() >= e.count.saturating_sub(1));
+            if let Some(old) = self.pmtud.on_oversized_nack(
+                e.frame_id,
+                e.max_payload(),
+                full_body_loss,
+                now_inst,
+            ) {
+                self.set_df(false);
+                super::log(format!(
+                    "host UDP: PMTUD blackhole suspected at {old} B, falling back to {BASE_UDP_PAYLOAD} B"
+                ));
+            }
+            // Don't retransmit obsolete oversized fragments after a blackhole fallback.
+            if e.exceeds_active_mtu(self.pmtud.active_udp_payload()) {
+                continue;
+            }
+            // For intra-only streams (PyroWave: every frame is `key == true`), skip retransmitting
+            // frames already superseded by 2+ newer keyframes so obsolete repairs don't clog the link.
+            if e.key
+                && self.last_frame_id.saturating_sub(fid) >= 2
+                && self.history.get(&self.last_frame_id).is_some_and(|n| n.key)
+            {
+                continue;
+            }
             let limit = e.sent.get();
             if limit == 0 {
                 continue;
             }
+            let est_payload = e.max_payload();
             if idx.is_empty() {
+                let pace = limit * est_payload > 4 * MAX_PAYLOAD;
                 for i in 0..limit {
                     if !fresh(&e, i, &mut deduped) {
                         continue;
                     }
-                    let len = self.send_fragment(&e, i, to);
+                    let (len, res) = self.send_fragment(&e, i, to);
+                    if res == SendResult::MsgTooLong {
+                        break;
+                    }
                     retrans += 1;
-                    self.charge(len + 42, limit > 4);
+                    self.charge(len + 42, pace);
                 }
             } else {
-                let pace = idx.len() > 4;
+                // UEP priority: for PyroWave ALF frames, retransmit critical Level 4 packets first.
+                let crit = e.crit_pkts();
+                if crit > 0 && idx.len() > 1 {
+                    idx.sort_by_key(|&i| ((i as usize) >= crit, i));
+                }
+                let pace = idx.len() * est_payload > 4 * MAX_PAYLOAD;
                 for i in idx {
                     if (i as usize) < limit && fresh(&e, i as usize, &mut deduped) {
-                        let len = self.send_fragment(&e, i as usize, to);
+                        let (len, res) = self.send_fragment(&e, i as usize, to);
+                        if res == SendResult::MsgTooLong {
+                            break;
+                        }
                         retrans += 1;
                         self.charge(len + 42, pace);
                     }
@@ -528,23 +1025,80 @@ impl Sender {
 
     fn process_video(&mut self, job: VideoJob) {
         let total = job.data.len() as i64;
-        let (to, cur) = self.udp.target();
+        let (to, cur, pyrowave, client_caps) = self.udp.target_with_caps();
         let (Some(to), true) = (to, cur != 0 && job.token == cur) else {
             self.udp.backlog.fetch_sub(total, Relaxed);
             return;
         };
-        let count = job.data.len().div_ceil(MAX_PAYLOAD).max(1);
-        if count > u16::MAX as usize {
-            self.udp.backlog.fetch_sub(total, Relaxed);
-            return;
-        }
+        let now_inst = Instant::now();
+        let active_udp = self.pmtud.active_udp_payload();
+        let client_fec = (client_caps & U_HELLO_F_FEC) != 0;
+        let client_pyro_alf = (client_caps & U_HELLO_F_PYROWAVE_ALF) != 0;
+
+        // P1b: PyroWave block-aligned ALF when both ends support it and bitstream fits cleanly.
+        let alf_plan = if pyrowave && client_pyro_alf {
+            let max_pyro_payload = active_udp
+                .saturating_sub(PYRO_BLK_HEADER)
+                .max(MAX_PAYLOAD.saturating_sub(8));
+            packetize_pyrowave(&job.data, max_pyro_payload)
+        } else {
+            None
+        };
+
+        let (layout, count) = if let Some(plan) = alf_plan {
+            let max_pkt_payload = plan.packets.iter().map(|p| p.len()).max().unwrap_or(0);
+            let cnt = plan.packets.len();
+            (
+                FrameLayout::PyroAlf {
+                    plan,
+                    max_pkt_payload,
+                },
+                cnt,
+            )
+        } else {
+            let est_chunk = self.pmtud.active_video_payload();
+            let est_count = job.data.len().div_ceil(est_chunk).max(1);
+            let want_fec = client_fec
+                && est_count >= 2
+                && self
+                    .fec
+                    .parity_for_group(est_count.min(FEC_MAX_DATA_SHARDS), job.key, now_inst)
+                    > 0;
+            // Reserve 8 extra bytes when FEC is active so U_FEC (32 B header) never exceeds MTU.
+            let chunk_size = if want_fec {
+                active_udp
+                    .saturating_sub(FEC_HEADER)
+                    .max(MAX_PAYLOAD.saturating_sub(8))
+            } else {
+                est_chunk
+            };
+            let cnt = job.data.len().div_ceil(chunk_size).max(1);
+            if cnt > u16::MAX as usize {
+                self.udp.backlog.fetch_sub(total, Relaxed);
+                return;
+            }
+            (
+                FrameLayout::Video {
+                    chunk_size,
+                    has_fec: want_fec && cnt >= 2,
+                },
+                cnt,
+            )
+        };
+
         let tx_start = now_us();
+        let tx_queue_us = tx_start
+            .saturating_sub(job.enc_done_us)
+            .min(u32::MAX as u64) as u32;
+        let encode_us = job.encode_us;
+        let cap_wait_us = job.cap_wait_us;
         let e = Rc::new(Entry {
             data: job.data,
             key: job.key,
             capture_us: job.capture_us,
             frame_id: job.frame_id,
             token: job.token,
+            layout,
             count,
             sent: Cell::new(0),
             rtx_at: vec![Cell::new(0); count],
@@ -557,36 +1111,206 @@ impl Sender {
                 self.history.remove(&old);
             }
         }
-        let paced = count > 16;
+        let paced = (total as usize) > 16 * MAX_PAYLOAD;
         let mut unsent = total;
-        for i in 0..count {
-            let len = self.send_fragment(&e, i, to);
-            e.sent.set(i + 1);
-            let payload = (len - VIDEO_HEADER) as i64;
-            unsent -= payload;
-            self.udp.backlog.fetch_sub(payload, Relaxed);
-            if paced {
-                if (i + 1) % 4 == 0 && i + 1 < count {
-                    let has_high = {
-                        let q = self.udp.q.lock().unwrap();
-                        !q.nacks.is_empty() || !q.audio.is_empty()
-                    };
-                    if has_high {
-                        self.drain_high();
+        let mut send_aborted = false;
+
+        match &e.layout {
+            FrameLayout::PyroAlf { plan, .. } => {
+                for i in 0..count {
+                    let (len, res) = self.send_fragment(&e, i, to);
+                    if res == SendResult::MsgTooLong {
+                        send_aborted = true;
+                        break;
+                    }
+                    e.sent.set(i + 1);
+                    let payload = (len - PYRO_BLK_HEADER) as i64;
+                    unsent -= payload;
+                    self.udp.backlog.fetch_sub(payload, Relaxed);
+                    if paced {
+                        if (i + 1) % 4 == 0 && i + 1 < count {
+                            let has_high = {
+                                let q = self.udp.q.lock().unwrap();
+                                !q.nacks.is_empty() || !q.audio.is_empty()
+                            };
+                            if has_high {
+                                self.drain_high();
+                            }
+                        }
+                        self.charge(len + 42, i + 1 < count);
+                    } else {
+                        self.charge(len + 42, false);
                     }
                 }
-                self.charge(len + 42, i + 1 < count);
-            } else {
-                self.charge(len + 42, false);
+                if !send_aborted {
+                    // UEP: transmit one temporally spaced duplicate of critical Level 4 packets
+                    // (`0..crit_pkts`) at frame end so burst loss at frame start never disables
+                    // `allow_partial` decode on keyframes.
+                    let crit = plan.crit_pkts as usize;
+                    let dup_crit = !plan.delta
+                        && crit > 0
+                        && count > crit
+                        && ((crit <= 2 && count >= 4) || self.fec.loss_rate(now_inst) > 0.0);
+                    if dup_crit {
+                        for ci in 0..crit {
+                            let (len, res) = self.send_fragment(&e, ci, to);
+                            if res == SendResult::MsgTooLong {
+                                send_aborted = true;
+                                break;
+                            }
+                            self.charge(len + 42, false);
+                        }
+                    }
+                    // P0 tail packet protection for delta frames (cannot partial-decode) or lossy links.
+                    if !send_aborted {
+                        let tail_dups = self.fec.tail_dup_count(e.key, true, now_inst);
+                        let tail_dups = if plan.delta && self.fec.loss_rate(now_inst) > 0.0 {
+                            tail_dups.max(1)
+                        } else {
+                            tail_dups
+                        };
+                        if tail_dups > 0 {
+                            let start_tail = count.saturating_sub(tail_dups);
+                            for ti in start_tail..count {
+                                if dup_crit && ti < crit {
+                                    continue;
+                                }
+                                let (len, res) = self.send_fragment(&e, ti, to);
+                                if res == SendResult::MsgTooLong {
+                                    break;
+                                }
+                                self.charge(len + 42, false);
+                            }
+                        }
+                    }
+                }
+            }
+            FrameLayout::Video {
+                chunk_size,
+                has_fec,
+            } => {
+                let chunk_size = *chunk_size;
+                let has_fec = *has_fec;
+                let seg_size = VIDEO_HEADER + chunk_size;
+                let uso_batch_segs = (USO_TARGET_BATCH_BYTES / seg_size).clamp(1, USO_MAX_SEGS);
+                let mut g_start = 0usize;
+                while g_start < count && !send_aborted {
+                    let g_end = if has_fec {
+                        (g_start + FEC_MAX_DATA_SHARDS).min(count)
+                    } else {
+                        count
+                    };
+                    let g_k = g_end - g_start;
+                    if self.uso.is_supported() && uso_batch_segs >= 2 && g_k >= 2 {
+                        let mut i = g_start;
+                        while i < g_end {
+                            let batch_end = (i + uso_batch_segs).min(g_end);
+                            let n_segs = batch_end - i;
+                            let mut pos = 0usize;
+                            let mut batch_payload = 0i64;
+                            let mut batch_wire = 0usize;
+                            for k in i..batch_end {
+                                let len = Self::write_fragment(&mut self.uso_batch[pos..], &e, k);
+                                pos += len;
+                                batch_payload += (len - VIDEO_HEADER) as i64;
+                                batch_wire += len + 42;
+                            }
+                            let res = self.send_uso_batch(to, pos, n_segs, seg_size);
+                            if res == SendResult::MsgTooLong {
+                                send_aborted = true;
+                                break;
+                            }
+                            e.sent.set(batch_end);
+                            unsent -= batch_payload;
+                            self.udp.backlog.fetch_sub(batch_payload, Relaxed);
+                            if paced && batch_end < count {
+                                let has_high = {
+                                    let q = self.udp.q.lock().unwrap();
+                                    !q.nacks.is_empty() || !q.audio.is_empty()
+                                };
+                                if has_high {
+                                    self.drain_high();
+                                }
+                                self.charge(batch_wire, true);
+                            } else {
+                                self.charge(batch_wire, false);
+                            }
+                            i = batch_end;
+                        }
+                    } else {
+                        for i in g_start..g_end {
+                            let (len, res) = self.send_fragment(&e, i, to);
+                            if res == SendResult::MsgTooLong {
+                                send_aborted = true;
+                                break;
+                            }
+                            e.sent.set(i + 1);
+                            let payload = (len - VIDEO_HEADER) as i64;
+                            unsent -= payload;
+                            self.udp.backlog.fetch_sub(payload, Relaxed);
+                            if paced {
+                                if (i + 1) % 4 == 0 && i + 1 < count {
+                                    let has_high = {
+                                        let q = self.udp.q.lock().unwrap();
+                                        !q.nacks.is_empty() || !q.audio.is_empty()
+                                    };
+                                    if has_high {
+                                        self.drain_high();
+                                    }
+                                }
+                                self.charge(len + 42, i + 1 < count);
+                            } else {
+                                self.charge(len + 42, false);
+                            }
+                        }
+                    }
+                    // P1a: Emit RS FEC parity shards immediately at the end of each FEC group.
+                    if has_fec && !send_aborted && g_k >= 2 {
+                        let r = self.fec.parity_for_group(g_k, e.key, now_inst);
+                        if r > 0
+                            && self.send_fec_group(
+                                &e,
+                                chunk_size,
+                                g_start,
+                                g_k,
+                                r,
+                                to,
+                                paced && g_end < count,
+                            ) == SendResult::MsgTooLong
+                        {
+                            send_aborted = true;
+                        }
+                    }
+                    g_start = g_end;
+                }
+                // P0: Tail packet protection when FEC isn't already trailing parity shards.
+                if !send_aborted && (!has_fec || count == 1) {
+                    let tail_dups = self.fec.tail_dup_count(e.key, pyrowave, now_inst);
+                    if tail_dups > 0 {
+                        let start_tail = count.saturating_sub(tail_dups);
+                        for ti in start_tail..count {
+                            let (len, res) = self.send_fragment(&e, ti, to);
+                            if res == SendResult::MsgTooLong {
+                                break;
+                            }
+                            self.charge(len + 42, false);
+                        }
+                    }
+                }
             }
         }
+        self.fec.note_sent_pkts(count, now_inst);
         if unsent != 0 {
             self.udp.backlog.fetch_sub(unsent, Relaxed);
         }
         self.last_frame_id = e.frame_id;
+        let tx_pace_us = now_us()
+            .saturating_sub(tx_start)
+            .min(u32::MAX as u64) as u32;
         // The viewer then knows the whole frame is sent and NACKs a lost last fragment at once,
-        // not a frame interval later when the next frame shows up.
-        self.heartbeat();
+        // not a frame interval later when the next frame shows up. When F_TELEMETRY is active,
+        // also attach this frame's host-side timings (encode, tx_queue, tx_pace, cap_wait).
+        self.heartbeat_with_timing(encode_us, tx_queue_us, tx_pace_us, cap_wait_us);
         let s = &self.udp.stats;
         s.frames.fetch_add(1, Relaxed);
         s.bytes.fetch_add(total as u64, Relaxed);
@@ -603,5 +1327,489 @@ impl Sender {
         let mut w = Writer::with_capacity(12);
         w.udp_header(U_HEARTBEAT, 0, cur).u32(self.last_frame_id);
         self.udp.send_raw(&w.0, to);
+    }
+
+    /// Immediate end-of-frame U_HEARTBEAT carrying optional per-frame host timings (HB_F_TIMING).
+    fn heartbeat_with_timing(
+        &mut self,
+        encode_us: u32,
+        tx_queue_us: u32,
+        tx_pace_us: u32,
+        cap_wait_us: u32,
+    ) {
+        self.last_send = Some(Instant::now());
+        let (Some(to), cur, telem) = self.udp.target_with_telemetry() else { return };
+        if cur == 0 {
+            return;
+        }
+        if telem {
+            let mut w = Writer::with_capacity(28);
+            w.udp_header(U_HEARTBEAT, HB_F_TIMING, cur)
+                .u32(self.last_frame_id)
+                .u32(encode_us)
+                .u32(tx_queue_us)
+                .u32(tx_pace_us)
+                .u32(cap_wait_us);
+            self.udp.send_raw(&w.0, to);
+        } else {
+            let mut w = Writer::with_capacity(12);
+            w.udp_header(U_HEARTBEAT, 0, cur).u32(self.last_frame_id);
+            self.udp.send_raw(&w.0, to);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_pmtud_discovers_enlarged_mtu_and_sends_large_fragments_over_loopback() {
+        let host = Udp::bind(0).expect("bind ephemeral host UDP port");
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.sock.local_addr().unwrap().port()));
+        let token = 0x55AA_1234u32;
+        host.begin_session(
+            token,
+            Ipv4Addr::LOCALHOST,
+            false,
+            false,
+            Handlers {
+                mouse_move: Box::new(|_, _| {}),
+                mouse_rel: Box::new(|_, _| {}),
+                ready: Box::new(|| {}),
+            },
+        );
+        host.start();
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut uro = uulan_core::udp_offload::UdpUro::new(&client);
+
+        // Register client UDP endpoint with U_HELLO -> host starts DPLPMTUD.
+        let mut hello = Writer::with_capacity(12);
+        hello.udp_header(U_HELLO, 0, token).u32(0);
+        client.send_to(&hello.0, host_addr).unwrap();
+
+        // Answer U_MTU_PROBE packets like `uulan_core::net::UdpRx` until MTU grows past 1400 B.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut max_acked_udp = 0usize;
+        while Instant::now() < deadline {
+            let _ = uro.recv_batch(&client, |_from, pkt| {
+                let mut r = Reader::new(pkt);
+                let (Some(MAGIC), Some(ty), Some(_), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32())
+                else {
+                    return;
+                };
+                if tok == token && ty == U_MTU_PROBE {
+                    if let (Some(pid), Some(udp_len)) = (r.u32(), r.u16()) {
+                        if pkt.len() == udp_len as usize
+                            && (MTU_PROBE_HDR..=PMTUD_MAX_UDP_PAYLOAD).contains(&(udp_len as usize))
+                        {
+                            max_acked_udp = max_acked_udp.max(udp_len as usize);
+                            let mut ack = Writer::with_capacity(MTU_PROBE_HDR);
+                            ack.udp_header(U_MTU_ACK, 0, token).u32(pid).u16(udp_len);
+                            let _ = client.send_to(&ack.0, host_addr);
+                        }
+                    }
+                }
+            });
+            if max_acked_udp >= 8972 {
+                break;
+            }
+        }
+        assert!(
+            max_acked_udp >= 1472,
+            "expected loopback PMTUD to discover >= 1472 B UDP payload, got {max_acked_udp}"
+        );
+        // Give host a moment to ingest the final U_MTU_ACK.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Send a 64 KiB frame and verify the fragments use the enlarged chunk size (> 1376 B).
+        let frame_bytes: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
+        host.send_frame(frame_bytes.clone(), true, 1_000, 1, token, 100, 1_000, 0);
+
+        let mut frags: HashMap<u16, Vec<u8>> = HashMap::new();
+        let mut expected_count = 0u16;
+        let rx_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < rx_deadline {
+            let _ = uro.recv_batch(&client, |_from, pkt| {
+                let mut r = Reader::new(pkt);
+                let (Some(MAGIC), Some(ty), Some(_), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32())
+                else {
+                    return;
+                };
+                if tok == token && ty == U_VIDEO {
+                    if let (Some(1), Some(idx), Some(count), Some(_cap)) =
+                        (r.u32(), r.u16(), r.u16(), r.u64())
+                    {
+                        expected_count = count;
+                        frags.insert(idx, r.rest().to_vec());
+                    }
+                }
+            });
+            if expected_count > 0 && frags.len() == expected_count as usize {
+                break;
+            }
+        }
+        assert!(expected_count > 0 && frags.len() == expected_count as usize);
+        let first_payload_len = frags.get(&0).unwrap().len();
+        assert!(
+            first_payload_len > MAX_PAYLOAD,
+            "expected enlarged video fragment > {MAX_PAYLOAD} B, got {first_payload_len} B (count={expected_count}, max_acked_udp={max_acked_udp})"
+        );
+        let mut reassembled = Vec::new();
+        for idx in 0..expected_count {
+            reassembled.extend_from_slice(&frags[&idx]);
+        }
+        assert_eq!(reassembled, frame_bytes);
+
+        host.end_session(token);
+    }
+
+    #[test]
+    fn host_adaptive_fec_recovers_dropped_fragments_over_loopback() {
+        let host = Udp::bind(0).expect("bind ephemeral host UDP port");
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.sock.local_addr().unwrap().port()));
+        let token = 0x77BB_2345u32;
+        host.begin_session(
+            token,
+            Ipv4Addr::LOCALHOST,
+            false,
+            false,
+            Handlers {
+                mouse_move: Box::new(|_, _| {}),
+                mouse_rel: Box::new(|_, _| {}),
+                ready: Box::new(|| {}),
+            },
+        );
+        host.start();
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut uro = uulan_core::udp_offload::UdpUro::new(&client);
+
+        // Advertise U_HELLO_F_FEC so the host enables adaptive RS FEC when loss occurs.
+        let mut hello = Writer::with_capacity(12);
+        hello.udp_header(U_HELLO, U_HELLO_F_FEC, token).u32(0);
+        client.send_to(&hello.0, host_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Send frame 1, then send a NACK on frame 1 so FecController immediately ramps up FEC.
+        let warmup = vec![0x11u8; 8_000];
+        host.send_frame(warmup, true, 1_000, 1, token, 100, 1_000, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut nack = Writer::with_capacity(18);
+        nack.udp_header(U_NACK, 0, token).u32(1).u16(2).u16(0).u16(1);
+        client.send_to(&nack.0, host_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Now send frame 2 (~30 KiB) -> host must emit U_VIDEO (VID_F_FEC) + U_FEC parity shards.
+        let frame2: Vec<u8> = (0..30_123).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        host.send_frame(frame2.clone(), false, 2_000, 2, token, 100, 2_000, 0);
+
+        let mut data_frags: HashMap<u16, Vec<u8>> = HashMap::new();
+        let mut parities: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut frame_count = 0u16;
+        let mut chunk_size = 0usize;
+        let mut last_len = 0usize;
+        let mut saw_fec_flag = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = uro.recv_batch(&client, |_from, pkt| {
+                let mut r = Reader::new(pkt);
+                let (Some(MAGIC), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32())
+                else {
+                    return;
+                };
+                if tok != token {
+                    return;
+                }
+                match ty {
+                    U_VIDEO => {
+                        if let (Some(2), Some(idx), Some(cnt), Some(_)) =
+                            (r.u32(), r.u16(), r.u16(), r.u64())
+                        {
+                            frame_count = cnt;
+                            if flags & VID_F_FEC != 0 {
+                                saw_fec_flag = true;
+                            }
+                            data_frags.insert(idx, r.rest().to_vec());
+                        }
+                    }
+                    U_FEC => {
+                        if let (
+                            Some(2),
+                            Some(0),
+                            Some(_k),
+                            Some(pidx),
+                            Some(_r),
+                            Some(fcnt),
+                            Some(cs),
+                            Some(ll),
+                            Some(_cap),
+                        ) = (
+                            r.u32(),
+                            r.u16(),
+                            r.u16(),
+                            r.u8(),
+                            r.u8(),
+                            r.u16(),
+                            r.u16(),
+                            r.u16(),
+                            r.u64(),
+                        ) {
+                            frame_count = fcnt;
+                            chunk_size = cs as usize;
+                            last_len = ll as usize;
+                            if !parities.iter().any(|(p, _)| *p == pidx) {
+                                parities.push((pidx, r.rest().to_vec()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            if frame_count > 0 && data_frags.len() == frame_count as usize && !parities.is_empty() {
+                break;
+            }
+        }
+        assert!(saw_fec_flag, "host should mark frame 2 with VID_F_FEC after NACK loss");
+        assert!(!parities.is_empty(), "host should emit U_FEC parity shards");
+        assert!(frame_count >= 2 && chunk_size > 0);
+
+        // Simulate dropping the last fragment (and fragment 0 if >= 2 parities arrived).
+        let mut missing = vec![(frame_count - 1) as usize];
+        if parities.len() >= 2 {
+            missing.insert(0, 0);
+        }
+        let present_data: Vec<(usize, &[u8])> = (0..frame_count as usize)
+            .filter(|i| !missing.contains(i))
+            .map(|i| (i, data_frags[&(i as u16)].as_slice()))
+            .collect();
+        let present_parity: Vec<(u8, &[u8])> = parities
+            .iter()
+            .map(|(p, b)| (*p, b.as_slice()))
+            .collect();
+        let recovered = uulan_core::fec::decode_missing(
+            frame_count as usize,
+            chunk_size,
+            &present_data,
+            &missing,
+            &present_parity,
+        )
+        .expect("RS FEC should reconstruct dropped loopback fragments");
+
+        for (&idx, rec) in missing.iter().zip(&recovered) {
+            let len = if idx + 1 == frame_count as usize {
+                last_len
+            } else {
+                chunk_size
+            };
+            data_frags.insert(idx as u16, rec[..len].to_vec());
+        }
+        let mut rebuilt = Vec::new();
+        for i in 0..frame_count {
+            rebuilt.extend_from_slice(&data_frags[&i]);
+        }
+        assert_eq!(rebuilt, frame2);
+
+        host.end_session(token);
+    }
+
+    #[test]
+    fn host_pyrowave_alf_streams_real_encoded_frame_and_supports_partial_decode() {
+        use uulan_pyrowave::{
+            Acceleration, ChromaSubsampling, Decoder as PyroDecoder, DecoderOptions,
+            Encoder as PyroEncoder, EncoderOptions, Geometry, VideoInfo, YcbcrFrame,
+        };
+
+        // 1. Verify our dependency-free level4_end formula matches pyrowave-codec Geometry exactly.
+        for (w, h) in [(640, 360), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for chroma in [ChromaSubsampling::Chroma420, ChromaSubsampling::Chroma444] {
+                let g = Geometry::new(VideoInfo::new(w, h, chroma)).unwrap();
+                assert_eq!(
+                    uulan_core::alf::pyrowave_level4_end(w, h) as usize,
+                    g.critical_block_count(),
+                    "level4_end mismatch for {w}x{h} {chroma:?}"
+                );
+            }
+        }
+
+        // 2. Encode a real 1280x720 PyroWave frame with non-linear 2D texture across Y/Cb/Cr so
+        // every Level 4 subband (LL/HL/LH/HH) has non-zero energy.
+        let (w, h) = (1280u32, 720u32);
+        let info = VideoInfo::new(w, h, ChromaSubsampling::Chroma420);
+        let mut enc = PyroEncoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: Acceleration::Cpu,
+                delta_blocks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut y = vec![0u8; (w * h) as usize];
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_byte = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 24) as u8
+        };
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let base = (((row / 16) ^ (col / 16)) & 1) as u8 * 140 + 40;
+                y[row * w as usize + col] = base.wrapping_add(next_byte() & 0x3f);
+            }
+        }
+        let mut uv = vec![0u8; (w * (h / 2)) as usize];
+        for row in 0..(h / 2) as usize {
+            for col in 0..w as usize {
+                let checker = (((row / 8) ^ (col / 16)) & 1) as u8 * 96 + 64;
+                uv[row * w as usize + col] = checker.wrapping_add(next_byte() & 0x2f);
+            }
+        }
+        let ycbcr = YcbcrFrame::from_nv12(info, &y, w as usize, &uv, w as usize).unwrap();
+        let encoded = enc.encode(&ycbcr, 180_000).unwrap();
+        let bitstream = encoded.to_bitstream();
+        assert!(bitstream.len() > 20_000);
+
+        // 3. Stream over loopback UDP with U_HELLO_F_PYROWAVE_ALF negotiated.
+        let host = Udp::bind(0).expect("bind ephemeral host UDP port");
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.sock.local_addr().unwrap().port()));
+        let token = 0x88CC_3456u32;
+        host.begin_session(
+            token,
+            Ipv4Addr::LOCALHOST,
+            false,
+            true,
+            Handlers {
+                mouse_move: Box::new(|_, _| {}),
+                mouse_rel: Box::new(|_, _| {}),
+                ready: Box::new(|| {}),
+            },
+        );
+        host.start();
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut uro = uulan_core::udp_offload::UdpUro::new(&client);
+
+        let mut hello = Writer::with_capacity(12);
+        hello
+            .udp_header(U_HELLO, U_HELLO_F_FEC | U_HELLO_F_PYROWAVE_ALF, token)
+            .u32(0);
+        client.send_to(&hello.0, host_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        host.send_frame(bitstream, true, 1_000, 1, token, 100, 1_000, 0);
+
+        let mut pkts: HashMap<u16, (u8, u16, Vec<u8>)> = HashMap::new();
+        let mut rx_counts: HashMap<u16, usize> = HashMap::new();
+        let mut pkt_count = 0u16;
+        let mut crit_pkts = 0u16;
+        let mut total_blocks = 0u32;
+        let mut saw_hb = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = uro.recv_batch(&client, |_from, pkt| {
+                let mut r = Reader::new(pkt);
+                let (Some(MAGIC), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32())
+                else {
+                    return;
+                };
+                if tok != token {
+                    return;
+                }
+                match ty {
+                    U_PYRO_BLK => {
+                        if let (
+                            Some(1),
+                            Some(idx),
+                            Some(cnt),
+                            Some(cp),
+                            Some(blks),
+                            Some(tb),
+                            Some(_cap),
+                        ) = (
+                            r.u32(),
+                            r.u16(),
+                            r.u16(),
+                            r.u16(),
+                            r.u16(),
+                            r.u32(),
+                            r.u64(),
+                        ) {
+                            pkt_count = cnt;
+                            crit_pkts = cp;
+                            total_blocks = tb;
+                            *rx_counts.entry(idx).or_insert(0) += 1;
+                            pkts.entry(idx)
+                                .or_insert_with(|| (flags, blks, r.rest().to_vec()));
+                        }
+                    }
+                    U_HEARTBEAT => {
+                        if r.u32() == Some(1) {
+                            saw_hb = true;
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            if saw_hb && pkt_count > 0 && pkts.len() == pkt_count as usize {
+                break;
+            }
+        }
+        assert!(pkt_count >= 4, "expected multi-packet ALF stream, got {pkt_count}");
+        assert!(crit_pkts >= 1 && crit_pkts < pkt_count);
+        assert!(total_blocks > 0);
+        assert!(
+            pkts[&0].0 & PYRO_F_PARTIAL_OK != 0,
+            "full textured keyframe should advertise PYRO_F_PARTIAL_OK"
+        );
+        // Verify UEP duplicated critical packet 0 when crit_pkts <= 2.
+        if crit_pkts <= 2 {
+            assert!(
+                rx_counts.get(&0).copied().unwrap_or(0) >= 2,
+                "expected UEP duplicate of critical packet 0, got counts={rx_counts:?}"
+            );
+        }
+
+        // 4. Drop the LAST non-critical packet and feed remaining packets out-of-order into real
+        // PyroWave Decoder -> allow_partial = true must succeed with zero decode errors!
+        let drop_idx = pkt_count - 1;
+        let mut dec = PyroDecoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Cpu,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Feed in reverse order (excluding dropped last packet) to verify order independence.
+        for idx in (0..drop_idx).rev() {
+            let (_, _, body) = &pkts[&idx];
+            dec.push_packet(body).expect("valid self-contained PyroWave ALF packet");
+        }
+        assert!(
+            dec.frame_ready(true),
+            "PyroWave Decoder should be partial-ready after losing 1 non-critical ALF packet (got {}/{})",
+            dec.received_blocks(),
+            dec.total_blocks()
+        );
+        let decoded = dec
+            .take_frame(true)
+            .expect("partial decode should not error")
+            .expect("partial frame should decode cleanly");
+        assert_eq!(decoded.info.width, w);
+        assert_eq!(decoded.info.height, h);
+
+        host.end_session(token);
     }
 }
