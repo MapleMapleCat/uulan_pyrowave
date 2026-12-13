@@ -1,0 +1,27 @@
+[package]
+name = "uulan-pyrowave"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Native Rust PyroWave v1 intra-frame codec, pluggable into uulan"
+
+[features]
+default = ["vulkan"]
+# 原生 Vulkan compute 后端。关闭后只保留 CPU 路径，且不会拉入 ash。
+vulkan = ["dep:ash", "dep:bytemuck"]
+
+[dependencies]
+rayon = "1"
+ash = { version = "0.38", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+
+[dev-dependencies]
+
+[[example]]
+name = "gpu_check"
+required-features = ["vulkan"]
+
+[[example]]
+name = "gpu_perf"
+required-features = ["vulkan"]

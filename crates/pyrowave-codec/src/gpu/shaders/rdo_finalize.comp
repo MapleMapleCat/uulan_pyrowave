@@ -1,0 +1,70 @@
+#version 450
+// PyroWave GPU 端 RDO 第二阶段：128 桶 × 16 子区（共 2048 格）全局 inclusive 前缀和。
+//
+// 流水线位置与核心职责：
+// - 位于编码端 `rdo_analyze.comp` 之后、`rdo_resolve.comp` 之前；
+// - 对 `bucket[2048]` 原地执行 inclusive 前缀和，使 `bucket[g]` 表示累计执行到第 g 个
+//   `(bucket, subdivision)` 格子为止总共能节省的 32-bit 码流字数，供 `rdo_resolve.comp`
+//   O(1) 定位“全切格子”与唯一的“红线切刀格子”。
+//
+// 工作组与调度映射：
+// - `local_size_x = 512`，单 workgroup 调度 `dispatch(1, 1, 1)`；
+// - 每线程通过 `uvec4` 一次读写 4 个连续格子，512 × 4 = 2048 恰好覆盖全部 128 × 16 格子，仅需 2 次 barrier。
+//
+// Binding 与 Push Constants 布局：
+// - `binding=2`（buckets）：原地读写的 `uvec4 bucket[512]`（与 `rdo_analyze`/`rdo_resolve` 的 `uint bucket[2048]` 同缓冲）；
+// - 无 Push Constants。
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512) in;
+
+layout(std430, binding = 2) buffer Bucket { uvec4 bucket[512]; } buckets;
+
+// 各 subgroup 的局部总和（512 线程在最小 subgroup=16 时最多有 32 个子组）。
+shared uint sg_totals[32];
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+
+    // 1) 线程内 4 元素串行 inclusive 扫描（uvec4 合并读减少 75% 全局事务数）。
+    uvec4 v = buckets.bucket[tid];
+    v.y += v.x;
+    v.z += v.y;
+    v.w += v.z;
+
+    // 2) 子组内硬件 inclusive 前缀和，各子组末 lane 把本子组总和写入 shared `sg_totals`。
+    uint sg_sum = subgroupInclusiveAdd(v.w);
+    uint local_excl = sg_sum - v.w;
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+        sg_totals[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    // 3) 由 Subgroup 0 对最多 32 个子组总和做二阶前缀和（当 subgroupSize=16 且 num_sg=32 时分两段接续进位）。
+    if (gl_SubgroupID == 0u) {
+        uint num_sg = gl_NumSubgroups;
+        uint lane = gl_SubgroupInvocationID;
+        uint x0 = lane < num_sg ? sg_totals[lane] : 0u;
+        uint s0 = subgroupInclusiveAdd(x0);
+        if (lane < num_sg) {
+            sg_totals[lane] = s0;
+        }
+        if (num_sg > gl_SubgroupSize) {
+            uint carry = subgroupShuffle(s0, gl_SubgroupSize - 1u);
+            uint idx1 = lane + gl_SubgroupSize;
+            uint x1 = idx1 < num_sg ? sg_totals[idx1] : 0u;
+            uint s1 = subgroupInclusiveAdd(x1) + carry;
+            if (idx1 < num_sg) {
+                sg_totals[idx1] = s1;
+            }
+        }
+    }
+    barrier();
+
+    // 4) 叠加前面所有子组的累计偏移和子组内 exclusive 偏移，uvec4 合并写回。
+    uint sg_offset = gl_SubgroupID > 0u ? sg_totals[gl_SubgroupID - 1u] : 0u;
+    buckets.bucket[tid] = v + (local_excl + sg_offset);
+}

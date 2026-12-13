@@ -6,14 +6,130 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use windows::core::Interface;
-use windows::Win32::Foundation::{BOOL, HWND, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+const GPU_TIMER_SLOTS: usize = 4;
+
+struct GpuTimerSlot {
+    disjoint: ID3D11Query,
+    start: ID3D11Query,
+    end: ID3D11Query,
+    in_flight: bool,
+}
+
+/// Non-blocking ring of D3D11 timestamp queries measuring true GPU `VideoProcessorBlt` execution
+/// time (read back 1–2 frames later with `DONOTFLUSH` so it never stalls the render loop).
+struct GpuTimer {
+    slots: Vec<GpuTimerSlot>,
+    write: usize,
+    read: usize,
+    last_gpu_us: Option<u64>,
+}
+
+impl GpuTimer {
+    unsafe fn new(device: &ID3D11Device) -> Option<Self> {
+        let make = |q: D3D11_QUERY| -> Option<ID3D11Query> {
+            let desc = D3D11_QUERY_DESC {
+                Query: q,
+                MiscFlags: 0,
+            };
+            let mut out = None;
+            device.CreateQuery(&desc, Some(&mut out)).ok()?;
+            out
+        };
+        let mut slots = Vec::with_capacity(GPU_TIMER_SLOTS);
+        for _ in 0..GPU_TIMER_SLOTS {
+            slots.push(GpuTimerSlot {
+                disjoint: make(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+                start: make(D3D11_QUERY_TIMESTAMP)?,
+                end: make(D3D11_QUERY_TIMESTAMP)?,
+                in_flight: false,
+            });
+        }
+        Some(Self {
+            slots,
+            write: 0,
+            read: 0,
+            last_gpu_us: None,
+        })
+    }
+
+    unsafe fn poll(&mut self, ctx: &ID3D11DeviceContext) {
+        let flags = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
+        while self.slots[self.read].in_flight {
+            let slot = &mut self.slots[self.read];
+            let mut dj = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+            let hr = (Interface::vtable(ctx).GetData)(
+                ctx.as_raw(),
+                slot.disjoint.as_raw(),
+                &mut dj as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32,
+                flags,
+            );
+            if hr == S_FALSE {
+                break;
+            }
+            if hr != S_OK {
+                slot.in_flight = false;
+                self.read = (self.read + 1) % self.slots.len();
+                continue;
+            }
+            let mut t0 = 0u64;
+            let mut t1 = 0u64;
+            let hr0 = (Interface::vtable(ctx).GetData)(
+                ctx.as_raw(),
+                slot.start.as_raw(),
+                &mut t0 as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<u64>() as u32,
+                flags,
+            );
+            let hr1 = (Interface::vtable(ctx).GetData)(
+                ctx.as_raw(),
+                slot.end.as_raw(),
+                &mut t1 as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<u64>() as u32,
+                flags,
+            );
+            if hr0 == S_FALSE || hr1 == S_FALSE {
+                break;
+            }
+            if hr0 == S_OK && hr1 == S_OK && !dj.Disjoint.as_bool() && dj.Frequency > 0 && t1 >= t0
+            {
+                let us = ((t1 - t0) as u128 * 1_000_000 / dj.Frequency as u128) as u64;
+                self.last_gpu_us = Some(us);
+            }
+            slot.in_flight = false;
+            self.read = (self.read + 1) % self.slots.len();
+        }
+    }
+
+    unsafe fn begin(&mut self, ctx: &ID3D11DeviceContext) -> Option<usize> {
+        let idx = self.write;
+        if self.slots[idx].in_flight {
+            return None;
+        }
+        let slot = &self.slots[idx];
+        ctx.Begin(&slot.disjoint);
+        ctx.End(&slot.start);
+        Some(idx)
+    }
+
+    unsafe fn end(&mut self, ctx: &ID3D11DeviceContext, idx: usize) {
+        let slot = &mut self.slots[idx];
+        ctx.End(&slot.end);
+        ctx.End(&slot.disjoint);
+        slot.in_flight = true;
+        self.write = (idx + 1) % self.slots.len();
+    }
+}
+
 pub struct Renderer {
     pub device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     swapchain: IDXGISwapChain1,
@@ -22,6 +138,7 @@ pub struct Renderer {
     pub vsync: bool,
     size: (u32, u32),
     vp: Option<Vp>,
+    gpu_timer: Option<GpuTimer>,
 }
 
 // SAFETY: The D3D11 device is configured with `ID3D11Multithread::SetMultithreadProtected(true)`
@@ -123,12 +240,18 @@ impl Renderer {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
             super::log_crumb(&format!("swapchain_ok {}x{} tearing={}", desc.Width, desc.Height, tearing));
 
-            Ok(Renderer { device, vdev, vctx, swapchain, tearing, vsync, size: (desc.Width, desc.Height), vp: None })
+            let gpu_timer = GpuTimer::new(&device);
+            Ok(Renderer { device, ctx, vdev, vctx, swapchain, tearing, vsync, size: (desc.Width, desc.Height), vp: None, gpu_timer })
         }
     }
 
     pub fn tearing(&self) -> bool {
         self.tearing
+    }
+
+    /// Most recent completed GPU execution time (µs) for `VideoProcessorBlt` (non-blocking).
+    pub fn last_gpu_blt_us(&self) -> Option<u64> {
+        self.gpu_timer.as_ref().and_then(|t| t.last_gpu_us)
     }
 
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
@@ -175,15 +298,29 @@ impl Renderer {
         let mut out = None;
         self.vdev.CreateVideoProcessorOutputView(&back, &en, &ovd, Some(&mut out)).context("CreateVideoProcessorOutputView")?;
 
+        let is_rgb = matches!(
+            in_format,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+        );
         let v = &self.vctx;
         v.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         v.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         if let Ok(v1) = v.cast::<ID3D11VideoContext1>() {
-            v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            v1.VideoProcessorSetStreamColorSpace1(
+                &vp,
+                0,
+                if is_rgb {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                },
+            );
             v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         } else {
-            // YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1).
-            let stream = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
+            // YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1); RGB Full = 0.
+            let stream = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: if is_rgb { 0 } else { (1 << 2) | (1 << 4) },
+            };
             let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
             v.VideoProcessorSetStreamColorSpace(&vp, 0, &stream);
             v.VideoProcessorSetOutputColorSpace(&vp, &output);
@@ -248,8 +385,15 @@ impl Renderer {
                 pInputSurfaceRight: ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             };
+            if let Some(gt) = self.gpu_timer.as_mut() {
+                gt.poll(&self.ctx);
+            }
+            let timer_slot = self.gpu_timer.as_mut().and_then(|gt| gt.begin(&self.ctx));
             let r = self.vctx.VideoProcessorBlt(&vp.vp, &vp.out, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
+            if let (Some(gt), Some(idx)) = (self.gpu_timer.as_mut(), timer_slot) {
+                gt.end(&self.ctx, idx);
+            }
             r.context("VideoProcessorBlt")?;
 
             let (interval, flags) = if self.vsync {

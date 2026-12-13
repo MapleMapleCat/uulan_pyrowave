@@ -1,0 +1,18 @@
+#version 450
+// 将解码端两路半分辨率 R8_UNORM 平面（Cb、Cr）交织写入外部 NV12 纹理的 PLANE_1（R8G8_UNORM）。
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(r8, set = 0, binding = 0) uniform readonly image2D uCb;
+layout(r8, set = 0, binding = 1) uniform readonly image2D uCr;
+layout(rg8, set = 0, binding = 2) uniform writeonly image2D uUv;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uUv);
+    if (p.x >= sz.x || p.y >= sz.y) {
+        return;
+    }
+    float cb = imageLoad(uCb, p).x;
+    float cr = imageLoad(uCr, p).x;
+    imageStore(uUv, p, vec4(cb, cr, 0.0, 0.0));
+}

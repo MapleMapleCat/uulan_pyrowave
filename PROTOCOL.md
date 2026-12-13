@@ -17,8 +17,8 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=PyroWave CPU,3=PyroWave GPU(Vulkan)；旧被控端把 2/3 当 H.264 处理), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=PyroWave CPU,3=PyroWave GPU(Vulkan)；控制端按实际值选解码器), u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上） |
@@ -114,16 +114,20 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 | type | 方向 | 头之后的内容 |
 |---|---|---|
-| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧 |
-| 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址） |
+| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload 默认 ≤ 1376 字节（经 DPLPMTUD 探测后单帧可变长，最大 16332 字节；同一帧内所有非尾片长度一致，接收端按非尾片长度动态重组）；flags bit0=关键帧，bit1=`VID_F_FEC`（本帧附带自适应 `0x1C Fec` 冗余校验包） |
+| 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址）；公共头 `flags` 可宣告扩展能力（旧被控端忽略）：bit0=`U_HELLO_F_FEC`（支持 `0x1C Fec`），bit1=`U_HELLO_F_PYROWAVE_ALF`（支持 `0x1D PyroBlk`） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
 | 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
 | 0x14 Ping | C→H | u64 client_us |
 | 0x15 Pong | H→C | 协商 `F_TELEMETRY` 时为 24 字节：`u64 client_us, u64 host_recv_us, u64 host_send_us`（收包后立即记 `host_recv_us`，非阻塞 `sendto` 前记 `host_send_us`）；否则向后兼容 16 字节：`u64 client_us, u64 host_us` |
-| 0x16 Heartbeat | H→C | u32 last_frame_id：每帧最后一个分片发出后立刻发一次（表示这一帧已全部发出），静止时约每 20ms 再发一次 |
+| 0x16 Heartbeat | H→C | u32 last_frame_id：每帧最后一个分片发出后立刻发一次（表示这一帧已全部发出），静止时约每 20ms 再发一次。协商 `F_TELEMETRY` 且处于帧尾立即发送时，可置公共头 `flags bit0 (HB_F_TIMING)` 并在 `last_frame_id` 后追加 16 字节小端逐帧耗时尾部：`u32 encode_us`（前处理/转换+编码完成）、`u32 tx_queue_us`（编码完成→首片发出）、`u32 tx_pace_us`（首片→尾片发射）、`u32 cap_wait_us`（采集→入编码前等待，静止重复帧填 `0xFFFFFFFF`）；静止保活心跳 `flags=0` 不带尾部，旧控制端忽略尾部 |
 | 0x17 MouseRelative | C→H | u32 seq, i16 dx, i16 dy（游戏模式的原始鼠标位移，不按 seq 丢弃） |
 | 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, 之后是 s16le 交错 PCM；目前固定 48 kHz 立体声，每包 240 帧（5 ms） |
 | 0x19 Telemetry | C→H | 协商 `F_TELEMETRY` 时每 500ms 发送：schema 2 为 112 字节小端（schema 1 为 104 字节，被控端两种都接受）：见下表 |
+| 0x1A MtuProbe | H→C | DPLPMTUD 探测包（开启 IPv4 `DF=1`）：`u32 probe_id, u16 udp_len`，后补 0 填充使整个 UDP 载荷精确等于 `udp_len` 字节（14..=16356）。旧控制端不认识此类型会静默忽略，被控端保持默认 1376 B 载荷，完全向后兼容 |
+| 0x1B MtuAck | C→H | DPLPMTUD 确认包（固定 14 字节）：`u32 probe_id, u16 udp_len`。控制端仅在完整收到 `udp_len` 字节且 `udp_len ≤ 16356` 时回复，用于端到端确认前向路径 MTU 并按阶梯（1472→2272→4044→8972→16356）+ 二分细化动态提升分片大小；遇到 `EMSGSIZE` 或连续大帧全量 NACK 黑洞时自动回退至 1400 B（1376 B 视频载荷） |
+| 0x1C Fec | H→C | 自适应 GF(256) Cauchy Reed-Solomon 校验包（仅在控制端宣告 `U_HELLO_F_FEC` 且近期检测到丢包时发送，零丢包时 0 开销）：公共头（flags bit0=关键帧）后接 24 字节元信息 `u32 frame_id, u16 group_start, u16 data_count (1..=48), u8 parity_idx, u8 parity_count (1..=12), u16 frame_count, u16 chunk_size, u16 last_len, u64 capture_us`，后接 `chunk_size` 字节校验载荷；支持任意 `≤ parity_count` 个丢失分片（含变长尾片）0-RTT 还原 |
+| 0x1D PyroBlk | H→C | PyroWave v1 块级应用层分帧（ALF）包（仅在 PyroWave 会话且控制端宣告 `U_HELLO_F_PYROWAVE_ALF` 时发送）：公共头（flags bit0=全量帧 `PYRO_F_KEY`, bit1=关键 Level 4 包 `PYRO_F_CRITICAL`, bit2=含 8B SequenceHeader `PYRO_F_HAS_SEQ_HDR`, bit4=全部 Level 4 块齐全可部分解码 `PYRO_F_PARTIAL_OK`）后接 24 字节元信息 `u32 frame_id, u16 idx, u16 count, u16 crit_pkts, u16 blocks_in_pkt, u32 total_blocks, u64 capture_us`，后接整数个自描述 `SequenceHeader`/`BlockHeader` 载荷；前 `0..crit_pkts` 关键包采用 UEP 时间错位双发保护与优先重传，满足 `PYRO_F_PARTIAL_OK` 且关键包齐全、到达块数 > 90% 时可在极短宽限后直接触发 `allow_partial` 出帧 |
 
 ### UDP `0x19` Telemetry 载荷（schema 2：112 字节小端）
 
@@ -182,10 +186,10 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 ## 丢包恢复
 
-1. 客户端发现分片确实丢了（见上：空洞、帧尾心跳、被更新的帧超越、或停止进展），就 NACK 这些分片；同一分片 `max(2×RTT, 4ms)` 内不重复 NACK。被控端从最近 32 帧的历史里重发（只重发已经发出过的分片）。
+1. 客户端采用**事件驱动即时 NACK**（类似 QUIC RFC 9002 `kPacketThreshold = 3`，PyroWave 关键块更紧至 `2`）：收到后续分片使乱序跨度达到阈值即当场触发首次 NACK（不再等待 `1 ms` tick 与 `prev_hi`），辅以帧尾心跳、新帧超越及停止进展检测；同一分片 `max(2×RTT, 4ms)` 内不重复 NACK。被控端从最近 32 帧的历史里重发（PyroWave ALF 优先重传关键 Level 4 包），并在关键帧或近期存在丢包时对尾片做双发保护。
 2. 队头帧**停止进展**（最后一个分片到达后，普通 P 帧 `clamp(3×RTT + 15ms, 20ms, 35ms)`；关键帧或 `>80` 分片大帧 `clamp(4×RTT + 30ms, 40ms, 60ms)`）或从第一个分片起超过 400 ms 仍未补齐：丢掉它，丢掉后续非关键帧，通过 TCP 请求关键帧（若有更新的完整关键帧已到达则立即跳转）。还在按节奏到达的大帧不会被丢。
 3. 被控端发送节奏（默认 750 Mbit/s，100–900 自适应）：每秒根据 schema 2 的大帧/小帧丢包率调整，大帧丢包 >2% 且明显高于小帧时降 30%，3 秒无丢包且距上次降速 15 秒后升 15%。节奏降到 100 Mbit/s 仍丢包、或丢包是随机的，才允许码率控制器以网络原因降码率。
-4. 局域网 RTT 约 1ms，NACK 一般 2~5ms 内就补齐，所以不做 FEC。
+4. 自适应 FEC（Windows 被控端）：干净有线局域网（无 NACK 且丢包 < 0.1%）自动保持 `0` 校验包（零额外带宽）；一旦收到 NACK 或遥测丢包，立即按组（每组 ≤ 48 片）附带 `0x1C Fec` GF(256) RS 校验包（冗余上限 25%，亦可通过 `UULAN_FEC_PERCENT` 手动指定），实现偶发丢包 0-RTT 还原。
 
 ## 编码模式（被控端）
 

@@ -47,6 +47,7 @@ impl Report {
 
 pub struct RateControl {
     ceiling: u32,
+    floor: u32,
     target: u32,
     rtt_hist: VecDeque<(Instant, u32)>,
     prev: Option<Report>,
@@ -61,8 +62,13 @@ pub struct RateControl {
 
 impl RateControl {
     pub fn new(ceiling: u32, start: u32, now: Instant) -> Self {
+        Self::with_floor(ceiling, start, FLOOR_KBPS, now)
+    }
+
+    pub fn with_floor(ceiling: u32, start: u32, floor: u32, now: Instant) -> Self {
         RateControl {
             ceiling,
+            floor: floor.max(1),
             target: start.min(ceiling),
             rtt_hist: VecDeque::new(),
             prev: None,
@@ -122,7 +128,7 @@ impl RateControl {
                 return None;
             }
             let new = (self.target as u64 * 8 / 10) as u32;
-            let new = new.max(FLOOR_KBPS.min(self.target));
+            let new = new.max(self.floor.min(self.target));
             if new == self.target {
                 return None;
             }

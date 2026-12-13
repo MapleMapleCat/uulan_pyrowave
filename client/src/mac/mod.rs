@@ -784,6 +784,8 @@ impl MacSession {
             fps,
             kbps,
             hevc,
+            pyrowave: false,
+            pyrowave_gpu: false,
             chroma_444,
             display_id,
             displays,

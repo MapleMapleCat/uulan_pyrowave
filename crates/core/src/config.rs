@@ -74,7 +74,10 @@ impl Resolution {
             return (nw, nh);
         }
         let s = (rw as f64 / nw as f64).min(rh as f64 / nh as f64).min(1.0);
-        ((nw as f64 * s).round() as u32, (nh as f64 * s).round() as u32)
+        (
+            (nw as f64 * s).round() as u32,
+            (nh as f64 * s).round() as u32,
+        )
     }
 }
 
@@ -88,7 +91,13 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub const ALL: [Quality; 5] = [Quality::Smooth, Quality::High, Quality::Ultra, Quality::Original, Quality::Custom];
+    pub const ALL: [Quality; 5] = [
+        Quality::Smooth,
+        Quality::High,
+        Quality::Ultra,
+        Quality::Original,
+        Quality::Custom,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -110,13 +119,24 @@ impl Quality {
         }
     }
 
-    /// Bits per pixel per frame. Screen content compresses well; "原画" is visually lossless.
+    /// Bits per pixel per frame for inter-frame codecs (H.264/HEVC). Screen content compresses well;
+    /// "原画" is visually lossless.
     fn bpp(self) -> f64 {
         match self {
             Quality::Smooth => 0.04,
             Quality::High => 0.08,
             Quality::Ultra => 0.15,
             Quality::Original | Quality::Custom => 0.30,
+        }
+    }
+
+    /// Bits per pixel per frame for PyroWave (100% intra-frame wavelet codec, no temporal prediction).
+    fn pyrowave_bpp(self) -> f64 {
+        match self {
+            Quality::Smooth => 0.15,
+            Quality::High => 0.30,
+            Quality::Ultra => 0.50,
+            Quality::Original | Quality::Custom => 0.80,
         }
     }
 }
@@ -126,16 +146,27 @@ pub enum CodecPref {
     Auto,
     H264,
     Hevc,
+    #[serde(alias = "Pyrowave")]
+    PyroWave,
+    PyroWaveGpu,
 }
 
 impl CodecPref {
-    pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc];
+    pub const ALL: [CodecPref; 5] = [
+        CodecPref::Auto,
+        CodecPref::H264,
+        CodecPref::Hevc,
+        CodecPref::PyroWave,
+        CodecPref::PyroWaveGpu,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             CodecPref::Auto => "Auto",
             CodecPref::H264 => "H264",
             CodecPref::Hevc => "Hevc",
+            CodecPref::PyroWave => "PyroWave",
+            CodecPref::PyroWaveGpu => "PyroWaveGpu",
         }
     }
 
@@ -144,7 +175,18 @@ impl CodecPref {
             CodecPref::Auto => "自动",
             CodecPref::H264 => "H.264",
             CodecPref::Hevc => "HEVC (H.265)",
+            CodecPref::PyroWave => "PyroWave（CPU，实验）",
+            CodecPref::PyroWaveGpu => "PyroWave（GPU，实验）",
         }
+    }
+
+    pub fn is_pyrowave(self) -> bool {
+        matches!(self, CodecPref::PyroWave | CodecPref::PyroWaveGpu)
+    }
+
+    /// PyroWave is only wired through the Windows host/viewer today.
+    pub fn supported_here(self) -> bool {
+        !self.is_pyrowave() || cfg!(windows)
     }
 }
 
@@ -197,12 +239,46 @@ impl Default for Settings {
     }
 }
 
+/// Parses and validates a custom bitrate input in Mbit/s.
+///
+/// For PyroWave, no artificial min/max cap is imposed: any valid positive integer that fits
+/// the protocol's `u32` kbps field (`1..=4_294_967` Mbit/s) is accepted.
+/// For H.264/HEVC, valid positive integers are clamped to `2..=400` Mbit/s.
+pub fn parse_custom_mbps(raw: &str, pyrowave: bool) -> Result<u32, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入码率");
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("请输入合法数字");
+    }
+    let v = trimmed.parse::<u32>().map_err(|_| "码率数值超出范围")?;
+    if v == 0 {
+        return Err("码率必须大于 0");
+    }
+    if pyrowave {
+        if v.checked_mul(1000).is_none() {
+            return Err("码率数值超出范围");
+        }
+        Ok(v)
+    } else {
+        Ok(v.clamp(2, 400))
+    }
+}
+
 impl Settings {
     pub fn bitrate_kbps(&self, size: (u32, u32)) -> u32 {
         if self.quality == Quality::Custom {
+            if self.codec.is_pyrowave() {
+                return self.custom_mbps.max(1).saturating_mul(1000);
+            }
             return self.custom_mbps.clamp(2, 400) * 1000;
         }
         let px = size.0 as f64 * size.1 as f64 * self.fps as f64;
+        if self.codec.is_pyrowave() {
+            let bpp = self.quality.pyrowave_bpp();
+            return (px * bpp / 1000.0).round().clamp(1.0, u32::MAX as f64) as u32;
+        }
         ((px * self.quality.bpp() / 1000.0) as u32).clamp(3_000, 400_000)
     }
 
@@ -211,13 +287,21 @@ impl Settings {
     /// otherwise: lowest latency and decodes everywhere.
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
-            CodecPref::H264 => false,
+            CodecPref::H264 | CodecPref::PyroWave | CodecPref::PyroWaveGpu => false,
             CodecPref::Hevc => true,
-            CodecPref::Auto => hevc_available && (self.chroma_444 || size.0 as u64 * size.1 as u64 > 2560 * 1600),
+            CodecPref::Auto => {
+                hevc_available && (self.chroma_444 || size.0 as u64 * size.1 as u64 > 2560 * 1600)
+            }
         }
     }
 
-    pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
+    pub fn to_params(
+        &self,
+        password: &str,
+        display_id: u32,
+        native: Option<(u32, u32)>,
+        hevc_available: bool,
+    ) -> Params {
         let (w, h) = self.resolution.request();
         let size = self.resolution.estimate(native);
         let hevc = self.use_hevc(size, hevc_available);
@@ -227,6 +311,8 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
+            pyrowave: self.codec.is_pyrowave(),
+            pyrowave_gpu: self.codec == CodecPref::PyroWaveGpu,
             chroma_444: self.chroma_444 && hevc,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
@@ -264,7 +350,11 @@ pub struct HostConfig {
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT }
+        HostConfig {
+            enabled: false,
+            password: String::new(),
+            port: crate::proto::DEFAULT_PORT,
+        }
     }
 }
 
@@ -420,7 +510,9 @@ pub fn set_privacy_image_bytes(bytes: Option<&[u8]>) -> Result<(), String> {
     let dst = privacy_image_path().ok_or("找不到 uulan 的数据文件夹")?;
     let Some(bytes) = bytes else {
         return match std::fs::remove_file(&dst) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("删不掉 {}：{e}", dst.display())),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("删不掉 {}：{e}", dst.display()))
+            }
             _ => Ok(()),
         };
     };
@@ -483,7 +575,12 @@ pub fn check_password(typed: &str) -> Result<&str, &'static str> {
 pub fn new_password() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
     format!("{:06}", h.finish() % 1_000_000)
 }
 
@@ -514,14 +611,18 @@ impl Config {
     }
 
     pub fn remember(&mut self, h: SavedHost) {
-        self.hosts.retain(|x| !(x.addr == h.addr && x.port == h.port));
+        self.hosts
+            .retain(|x| !(x.addr == h.addr && x.port == h.port));
         self.hosts.insert(0, h);
         self.hosts.truncate(20);
     }
 }
 
 pub fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -575,20 +676,71 @@ mod tests {
     #[test]
     fn enum_ids_match_serde_names() {
         for r in Resolution::ALL {
-            let v: Resolution = serde_json::from_value(serde_json::Value::String(r.id().into())).unwrap();
+            let v: Resolution =
+                serde_json::from_value(serde_json::Value::String(r.id().into())).unwrap();
             assert_eq!(v, r);
         }
         for q in Quality::ALL {
-            let v: Quality = serde_json::from_value(serde_json::Value::String(q.id().into())).unwrap();
+            let v: Quality =
+                serde_json::from_value(serde_json::Value::String(q.id().into())).unwrap();
             assert_eq!(v, q);
         }
         for c in CodecPref::ALL {
-            let v: CodecPref = serde_json::from_value(serde_json::Value::String(c.id().into())).unwrap();
+            let v: CodecPref =
+                serde_json::from_value(serde_json::Value::String(c.id().into())).unwrap();
             assert_eq!(v, c);
         }
         for a in Appearance::ALL {
-            let v: Appearance = serde_json::from_value(serde_json::Value::String(a.id().into())).unwrap();
+            let v: Appearance =
+                serde_json::from_value(serde_json::Value::String(a.id().into())).unwrap();
             assert_eq!(v, a);
         }
+    }
+
+    #[test]
+    fn pyrowave_presets_scale_for_intra_coding() {
+        let mut s = Settings {
+            fps: 60,
+            quality: Quality::Ultra,
+            codec: CodecPref::Hevc,
+            ..Default::default()
+        };
+        let hevc_kbps = s.bitrate_kbps((1920, 1080));
+        s.codec = CodecPref::PyroWaveGpu;
+        let pyro_kbps = s.bitrate_kbps((1920, 1080));
+        assert!(pyro_kbps > hevc_kbps * 2, "pyro={pyro_kbps} hevc={hevc_kbps}");
+        // PyroWave presets and custom bitrates have no artificial 2..=400 Mbit/s bounds.
+        s.fps = 120;
+        s.quality = Quality::Original;
+        assert!(s.bitrate_kbps((3840, 2160)) > 400_000);
+        s.quality = Quality::Custom;
+        s.custom_mbps = 1;
+        assert_eq!(s.bitrate_kbps((1920, 1080)), 1_000);
+        s.custom_mbps = 1500;
+        assert_eq!(s.bitrate_kbps((1920, 1080)), 1_500_000);
+        // Non-PyroWave codecs keep their 2..=400 Mbit/s custom clamp.
+        s.codec = CodecPref::Hevc;
+        assert_eq!(s.bitrate_kbps((1920, 1080)), 400_000);
+        // Input validation checks numeric validity only for PyroWave.
+        assert_eq!(parse_custom_mbps("1", true), Ok(1));
+        assert_eq!(parse_custom_mbps("2500", true), Ok(2500));
+        assert!(parse_custom_mbps("", true).is_err());
+        assert!(parse_custom_mbps("0", true).is_err());
+        assert!(parse_custom_mbps("-5", true).is_err());
+        assert!(parse_custom_mbps("abc", true).is_err());
+        assert!(parse_custom_mbps("9999999999", true).is_err());
+    }
+
+    #[test]
+    fn legacy_pyrowave_codec_alias_loads() {
+        let json = r#"{
+            "settings": { "codec": "Pyrowave", "fps": 60, "resolution": "R1080" },
+            "hosts": [{ "addr": "127.0.0.1", "port": 41734, "name": "JX23", "password": "pw", "display_id": 1, "last_used": 1, "os": 1 }]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).expect("legacy Pyrowave config must load");
+        assert_eq!(cfg.settings.codec, CodecPref::PyroWave);
+        assert_eq!(cfg.settings.fps, 60);
+        assert_eq!(cfg.settings.resolution, Resolution::R1080);
+        assert_eq!(cfg.host("127.0.0.1", 41734).unwrap().password, "pw");
     }
 }

@@ -352,6 +352,8 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         fps: int("fps", 60) as u16,
         bitrate_kbps: int("kbps", 50_000) as u32,
         hevc,
+        pyrowave: false,
+        pyrowave_gpu: false,
         cursor_in_video: flag("cursor_in_video"),
         audio: flag("audio"),
         clipboard: flag("clipboard"),

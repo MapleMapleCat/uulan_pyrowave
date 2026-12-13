@@ -111,9 +111,41 @@ pub(super) enum Btn {
     Tool(Tool),
     /// Display tab: index into the host's display list.
     Display(usize),
+    /// Clickable latency pill in the title bar: toggles the live breakdown dropdown.
+    Latency,
     CapMin,
     CapMax,
     CapClose,
+}
+
+/// Structured status text in the title bar / fullscreen floating bar so the latency segment
+/// can be laid out, highlighted, and clicked independently.
+#[derive(Default, Clone)]
+pub(super) struct StatsBar {
+    pub prefix: String,
+    pub lat_full: String,
+    pub lat_short: String,
+    pub suffix: String,
+}
+
+struct TitleStatsLayout {
+    prefix_rc: RECT,
+    prefix: String,
+    lat_rc: Option<RECT>,
+    lat_text: String,
+    suffix_rc: Option<RECT>,
+    suffix: String,
+}
+
+struct FabLayout {
+    prefix: String,
+    prefix_rc: Option<RECT>,
+    lat_text: String,
+    lat_rc: Option<RECT>,
+    suffix: String,
+    suffix_rc: Option<RECT>,
+    icon_rc: RECT,
+    size: (i32, i32),
 }
 
 impl Btn {
@@ -495,7 +527,16 @@ impl Ui {
         if let Some((i, _, _)) = items.into_iter().find(|(_, rc, _)| inside(rc, x, y)) {
             return Some(i.btn);
         }
-        self.title_tabs(&text).0.into_iter().find(|t| inside(&t.rc, x, y)).map(|t| Btn::Display(t.k))
+        let (tabs, status_left) = self.title_tabs(&text);
+        if let Some(t) = tabs.into_iter().find(|t| inside(&t.rc, x, y)) {
+            return Some(Btn::Display(t.k));
+        }
+        if let Some(st) = self.title_stats_layout(&text, status_left) {
+            if st.lat_rc.is_some_and(|rc| inside(&rc, x, y)) {
+                return Some(Btn::Latency);
+            }
+        }
+        None
     }
 
     /// Display tabs after the host name in the title bar's text area, and where the status
@@ -548,15 +589,107 @@ impl Ui {
         }
     }
 
-    fn title_status(&self) -> String {
-        let mut t = String::new();
-        if self.game.get() {
-            t += "游戏模式  ·  ";
+    fn title_stats_layout(&self, text: &RECT, status_left: i32) -> Option<TitleStatsLayout> {
+        let s = self.scale();
+        let avail = text.right - status_left;
+        if avail <= (40.0 * s) as i32 {
+            return None;
         }
-        if self.req.borrow().settings.show_stats {
-            t += &self.stats_short.borrow();
+        let game_prefix = if self.game.get() { "游戏模式  ·  " } else { "" };
+        if !self.req.borrow().settings.show_stats {
+            if game_prefix.is_empty() {
+                return None;
+            }
+            return Some(TitleStatsLayout {
+                prefix_rc: RECT { left: status_left, ..*text },
+                prefix: game_prefix.to_string(),
+                lat_rc: None,
+                lat_text: String::new(),
+                suffix_rc: None,
+                suffix: String::new(),
+            });
         }
-        t
+        let sb = self.stats_bar.borrow();
+        if sb.lat_short.is_empty() {
+            if game_prefix.is_empty() {
+                return None;
+            }
+            return Some(TitleStatsLayout {
+                prefix_rc: RECT { left: status_left, ..*text },
+                prefix: game_prefix.to_string(),
+                lat_rc: None,
+                lat_text: String::new(),
+                suffix_rc: None,
+                suffix: String::new(),
+            });
+        }
+        let chev = if self.latency_pop_open() { " ▴" } else { " ▾" };
+        let lat_full_lbl = format!("{}{chev}", sb.lat_full);
+        let lat_short_lbl = format!("{}{chev}", sb.lat_short);
+        let prefix = format!("{game_prefix}{}", sb.prefix);
+        let suffix = sb.suffix.clone();
+        drop(sb);
+
+        let th = self.title_h();
+        let pad_x = (6.0 * s).round() as i32;
+        let pad_y = (5.0 * s).round() as i32;
+        let pw = self.text_width(&prefix);
+        let fw = self.text_width(&lat_full_lbl) + 2 * pad_x;
+        let sw = self.text_width(&lat_short_lbl) + 2 * pad_x;
+        let xw = self.text_width(&suffix);
+
+        if pw + fw + xw <= avail {
+            let lat_l = status_left + pw;
+            let lat_r = lat_l + fw;
+            Some(TitleStatsLayout {
+                prefix_rc: RECT { left: status_left, top: text.top, right: lat_l, bottom: text.bottom },
+                prefix,
+                lat_rc: Some(RECT { left: lat_l, top: pad_y, right: lat_r, bottom: th - pad_y }),
+                lat_text: lat_full_lbl,
+                suffix_rc: Some(RECT { left: lat_r, top: text.top, right: text.right, bottom: text.bottom }),
+                suffix,
+            })
+        } else if pw + sw + xw <= avail {
+            let lat_l = status_left + pw;
+            let lat_r = lat_l + sw;
+            Some(TitleStatsLayout {
+                prefix_rc: RECT { left: status_left, top: text.top, right: lat_l, bottom: text.bottom },
+                prefix,
+                lat_rc: Some(RECT { left: lat_l, top: pad_y, right: lat_r, bottom: th - pad_y }),
+                lat_text: lat_short_lbl,
+                suffix_rc: Some(RECT { left: lat_r, top: text.top, right: text.right, bottom: text.bottom }),
+                suffix,
+            })
+        } else if pw + sw <= avail {
+            let lat_l = status_left + pw;
+            let lat_r = lat_l + sw;
+            Some(TitleStatsLayout {
+                prefix_rc: RECT { left: status_left, top: text.top, right: lat_l, bottom: text.bottom },
+                prefix,
+                lat_rc: Some(RECT { left: lat_l, top: pad_y, right: lat_r, bottom: th - pad_y }),
+                lat_text: lat_short_lbl,
+                suffix_rc: None,
+                suffix: String::new(),
+            })
+        } else if sw <= avail {
+            Some(TitleStatsLayout {
+                prefix_rc: RECT::default(),
+                prefix: String::new(),
+                lat_rc: Some(RECT { left: status_left, top: pad_y, right: status_left + sw, bottom: th - pad_y }),
+                lat_text: lat_short_lbl,
+                suffix_rc: None,
+                suffix: String::new(),
+            })
+        } else {
+            Some(TitleStatsLayout {
+                prefix_rc: RECT { left: status_left, ..*text },
+                prefix: format!("{prefix}{lat_short_lbl}{suffix}"),
+                lat_rc: None,
+                lat_text: String::new(),
+                suffix_rc: None,
+                suffix: String::new(),
+            })
+        }
     }
 
     // ---- drawing ------------------------------------------------------------------
@@ -645,12 +778,38 @@ impl Ui {
                     let b = Some(Btn::Display(t.k));
                     self.draw_tab(hdc, t, hover == b, press == b, pal);
                 }
-                let status = self.title_status();
-                if !status.is_empty() {
-                    let s = self.scale();
-                    let r2 = RECT { left: status_left, ..trc };
-                    if r2.right - r2.left > (40.0 * s) as i32 {
-                        text(hdc, &status, &r2, pal.dim, DT_LEFT | DT_END_ELLIPSIS);
+                let s = self.scale();
+                if let Some(st) = self.title_stats_layout(&trc, status_left) {
+                    if !st.prefix.is_empty() {
+                        text(hdc, &st.prefix, &st.prefix_rc, pal.dim, DT_LEFT | DT_END_ELLIPSIS);
+                    }
+                    if let Some(lat_rc) = st.lat_rc {
+                        let is_open = self.latency_pop_open();
+                        let is_hover = hover == Some(Btn::Latency);
+                        let is_press = press == Some(Btn::Latency);
+                        let bg = if is_press {
+                            Some(pal.press)
+                        } else if is_hover {
+                            Some(pal.hover)
+                        } else if is_open {
+                            Some(pal.active)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = bg {
+                            round_fill(hdc, &lat_rc, (6.0 * s) as i32, c);
+                        }
+                        let fg = if is_open {
+                            pal.accent
+                        } else if is_hover || is_press {
+                            pal.text
+                        } else {
+                            pal.dim
+                        };
+                        text(hdc, &st.lat_text, &lat_rc, fg, DT_CENTER);
+                    }
+                    if let Some(suf_rc) = st.suffix_rc {
+                        text(hdc, &st.suffix, &suf_rc, pal.dim, DT_LEFT | DT_END_ELLIPSIS);
                     }
                 }
                 SelectObject(hdc, old);
@@ -700,7 +859,23 @@ impl Ui {
     }
 
     pub(super) fn title_button_rect(&self, b: Btn) -> RECT {
-        let rc = self.title_layout().0.into_iter().find(|(i, _, _)| i.btn == b).map(|(_, r, _)| r).unwrap_or_default();
+        let rc = if b == Btn::Latency {
+            let (_, text) = self.title_layout();
+            let (_, status_left) = self.title_tabs(&text);
+            self.title_stats_layout(&text, status_left)
+                .and_then(|st| st.lat_rc)
+                .unwrap_or_default()
+        } else {
+            self.title_layout()
+                .0
+                .into_iter()
+                .find(|(i, _, _)| i.btn == b)
+                .map(|(_, r, _)| r)
+                .unwrap_or_default()
+        };
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return RECT::default();
+        }
         let mut tl = POINT { x: rc.left, y: rc.top };
         let mut br = POINT { x: rc.right, y: rc.bottom };
         unsafe {
@@ -722,6 +897,7 @@ impl Ui {
                 }
             }
             Btn::Display(k) => self.run_cmd(Cmd::Display(k)),
+            Btn::Latency => self.toggle_latency_pop(),
             Btn::CapMin => self.run_cmd(Cmd::Minimize),
             Btn::CapClose => self.run_cmd(Cmd::Disconnect),
             Btn::CapMax => unsafe {
@@ -742,22 +918,77 @@ impl Ui {
         }
     }
 
-    /// The floating button, left to right: the stats text (when shown), the menu icon; and its
-    /// size. All of it opens the menu.
-    fn fab_layout(&self) -> (Option<RECT>, RECT, (i32, i32)) {
+    /// The floating button, left to right: stats (with clickable latency pill) + menu icon.
+    fn fab_layout(&self) -> FabLayout {
         let s = self.scale();
         let h = (FAB * s) as i32;
         let mut x = 0;
-        let mut stats = None;
-        let short = self.stats_short.borrow();
-        if self.req.borrow().settings.show_stats && !short.is_empty() {
+        let mut prefix = String::new();
+        let mut prefix_rc = None;
+        let mut lat_text = String::new();
+        let mut lat_rc = None;
+        let mut suffix = String::new();
+        let mut suffix_rc = None;
+
+        let sb = self.stats_bar.borrow().clone();
+        if self.req.borrow().settings.show_stats && !sb.lat_short.is_empty() {
+            let chev = if self.latency_pop_open() { " ▴" } else { " ▾" };
+            let full_lbl = format!("{}{chev}", sb.lat_full);
+            let short_lbl = format!("{}{chev}", sb.lat_short);
+            let pad_x = (6.0 * s).round() as i32;
+            let pad_y = (4.0 * s).round() as i32;
             let l = (12.0 * s) as i32;
-            let w = self.text_width(&short);
-            stats = Some(RECT { left: l, top: 0, right: l + w, bottom: h });
-            x = l + w + (2.0 * s) as i32;
+            let pw = self.text_width(&sb.prefix);
+            let fw = self.text_width(&full_lbl) + 2 * pad_x;
+            let sw = self.text_width(&short_lbl) + 2 * pad_x;
+            let xw = self.text_width(&sb.suffix);
+            let mon = self.monitor_rect();
+            let max_w = ((mon.right - mon.left) as f32 * 0.85) as i32 - h - l - (4.0 * s) as i32;
+            let (chosen_lat, lw) = if pw + fw + xw <= max_w {
+                (full_lbl, fw)
+            } else {
+                (short_lbl, sw)
+            };
+            x = l;
+            if pw > 0 {
+                prefix_rc = Some(RECT { left: x, top: 0, right: x + pw, bottom: h });
+                prefix = sb.prefix;
+                x += pw;
+            }
+            lat_rc = Some(RECT { left: x, top: pad_y, right: x + lw, bottom: h - pad_y });
+            lat_text = chosen_lat;
+            x += lw;
+            if xw > 0 {
+                suffix_rc = Some(RECT { left: x, top: 0, right: x + xw, bottom: h });
+                suffix = sb.suffix;
+                x += xw;
+            }
+            x += (2.0 * s) as i32;
         }
-        let icon = RECT { left: x, top: 0, right: x + h, bottom: h };
-        (stats, icon, (icon.right, h))
+        let icon_rc = RECT { left: x, top: 0, right: x + h, bottom: h };
+        FabLayout {
+            prefix,
+            prefix_rc,
+            lat_text,
+            lat_rc,
+            suffix,
+            suffix_rc,
+            icon_rc,
+            size: (icon_rc.right, h),
+        }
+    }
+
+    pub(super) fn edge_latency_screen_rect(&self) -> RECT {
+        let Some(rc) = self.fab_layout().lat_rc else {
+            return RECT::default();
+        };
+        let mut tl = POINT { x: rc.left, y: 0 };
+        let mut br = POINT { x: rc.right, y: (FAB * self.scale()) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.edge, &mut tl);
+            let _ = ClientToScreen(self.edge, &mut br);
+        }
+        RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
     }
 
     fn fab_y(&self) -> i32 {
@@ -776,7 +1007,7 @@ impl Ui {
                 return;
             }
             let mon = self.monitor_rect();
-            let (_, _, (w, h)) = self.fab_layout();
+            let (w, h) = self.fab_layout().size;
             let pos = self.req.borrow().settings.edge_pos.clamp(0.0, 1.0);
             let mw = mon.right - mon.left;
             let x = (mon.left + (pos * mw as f32) as i32 - w / 2).clamp(mon.left, (mon.right - w).max(mon.left));
@@ -800,23 +1031,45 @@ impl Ui {
                 let pal = &DARK;
                 let s = self.scale();
                 let menu = self.edge_menu.get();
-                let bg = if self.edge_press.get() {
+                let lat_open = self.latency_pop_open();
+                let hover_lat = self.edge_hover_lat.get();
+                let press_lat = self.edge_press_lat.get();
+                let bg = if self.edge_press.get() && !press_lat {
                     pal.press
-                } else if self.edge_hover.get() || menu {
+                } else if (self.edge_hover.get() && !hover_lat) || menu {
                     pal.hover
                 } else {
                     pal.bg
                 };
                 fill(hdc, &rc, bg);
-                let border = if menu { pal.accent } else { rgb(88, 88, 88) };
+                let border = if menu || lat_open { pal.accent } else { rgb(88, 88, 88) };
                 round_frame(hdc, &rc, (FAB_RADIUS * s) as i32, bg, border);
-                let (stats, icon, _) = self.fab_layout();
+                let fl = self.fab_layout();
                 let old = SelectObject(hdc, self.font.get());
-                if let Some(r) = stats {
-                    text(hdc, &self.stats_short.borrow(), &r, pal.text, DT_LEFT);
+                if let Some(r) = fl.prefix_rc {
+                    text(hdc, &fl.prefix, &r, pal.text, DT_LEFT);
+                }
+                if let Some(r) = fl.lat_rc {
+                    let lbg = if press_lat {
+                        Some(pal.press)
+                    } else if hover_lat {
+                        Some(pal.hover)
+                    } else if lat_open {
+                        Some(pal.active)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = lbg {
+                        round_fill(hdc, &r, (6.0 * s) as i32, c);
+                    }
+                    let fg = if lat_open { pal.accent } else { pal.text };
+                    text(hdc, &fl.lat_text, &r, fg, DT_CENTER);
+                }
+                if let Some(r) = fl.suffix_rc {
+                    text(hdc, &fl.suffix, &r, pal.text, DT_LEFT);
                 }
                 SelectObject(hdc, self.glyph_font.get());
-                text(hdc, &String::from_utf16_lossy(&[0xE700]), &icon, if menu { pal.accent } else { pal.text }, DT_CENTER);
+                text(hdc, &String::from_utf16_lossy(&[0xE700]), &fl.icon_rc, if menu { pal.accent } else { pal.text }, DT_CENTER);
                 SelectObject(hdc, old);
             });
         }
@@ -850,6 +1103,7 @@ impl Ui {
 
     pub(super) fn edge_mouse(&self, msg: u32, x: i32, y: i32) {
         unsafe {
+            let over_lat = self.fab_layout().lat_rc.is_some_and(|r| inside(&r, x, y));
             match msg {
                 WM_MOUSEMOVE => {
                     let mut tme = TRACKMOUSEEVENT {
@@ -866,6 +1120,7 @@ impl Ui {
                         let dx = p.x - sx;
                         if dragging || dx.abs() > (4.0 * self.scale()) as i32 {
                             self.edge_drag.set(Some((sx, wx, true)));
+                            self.edge_press_lat.set(false);
                             if self.edge_press.replace(false) {
                                 let _ = InvalidateRect(self.edge, None, false);
                             }
@@ -877,10 +1132,15 @@ impl Ui {
                             let _ = SetWindowPos(self.edge, None, nx, self.fab_y(), 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
                             let center = nx + w / 2 - mon.left;
                             self.req.borrow_mut().settings.edge_pos = center as f32 / (mon.right - mon.left).max(1) as f32;
+                            if self.latency_pop_open() {
+                                self.update_latency_pop();
+                            }
                             return;
                         }
                     }
-                    if !self.edge_hover.replace(true) {
+                    let h1 = !self.edge_hover.replace(true);
+                    let h2 = self.edge_hover_lat.replace(over_lat) != over_lat;
+                    if h1 || h2 {
                         let _ = InvalidateRect(self.edge, None, false);
                     }
                 }
@@ -892,21 +1152,30 @@ impl Ui {
                     let _ = GetWindowRect(self.edge, &mut rc);
                     self.edge_drag.set(Some((p.x, rc.left, false)));
                     self.edge_press.set(true);
+                    self.edge_press_lat.set(over_lat);
                     let _ = InvalidateRect(self.edge, None, false);
                 }
                 WM_LBUTTONUP => {
                     let _ = ReleaseCapture();
                     let drag = self.edge_drag.take();
                     let pressed = self.edge_press.replace(false);
+                    let pressed_lat = self.edge_press_lat.replace(false);
                     let _ = InvalidateRect(self.edge, None, false);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(self.edge, &mut rc);
                     if pressed && !drag.is_some_and(|d| d.2) && inside(&rc, x, y) {
-                        self.open_edge_menu();
+                        if pressed_lat && over_lat {
+                            self.toggle_latency_pop();
+                        } else {
+                            self.close_latency_pop();
+                            self.open_edge_menu();
+                        }
                     }
                 }
                 WM_MOUSELEAVE => {
-                    if self.edge_hover.replace(false) {
+                    let h1 = self.edge_hover.replace(false);
+                    let h2 = self.edge_hover_lat.replace(false);
+                    if h1 || h2 {
                         let _ = InvalidateRect(self.edge, None, false);
                     }
                 }

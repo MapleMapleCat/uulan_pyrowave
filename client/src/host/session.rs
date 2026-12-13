@@ -21,6 +21,104 @@ use std::time::{Duration, Instant};
 
 const HIDDEN_FPS: u32 = 10;
 
+/// Constant-frame-rate (CFR) pacing with credit-preserving preemption for fresh desktop updates.
+///
+/// Even when the desktop is completely static (Desktop Duplication yields no new frames),
+/// the host repeats the latest desktop image at the target `fps` so LAN streaming stays locked
+/// at maximum FPS and keeps the encode/UDP/decode pipeline warm with minimum latency.
+struct FramePacer {
+    next_due: Instant,
+    last_submit: Option<Instant>,
+    consecutive_repeats: u32,
+}
+
+impl FramePacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_due: now,
+            last_submit: None,
+            consecutive_repeats: 0,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.next_due = now;
+        self.last_submit = None;
+        self.consecutive_repeats = 0;
+    }
+
+    /// Earliest instant at which a real (fresh) frame may be submitted.
+    fn fresh_due(&self, interval: Duration, now: Instant) -> Instant {
+        let slack = (interval / 8).min(Duration::from_millis(1));
+        let base_due = self.next_due.checked_sub(slack).unwrap_or(now);
+        if self.consecutive_repeats >= 2 {
+            // Waking up from a genuinely still desktop: preempt immediately with 0 ms wait
+            // (spending the upcoming slot's credit in `on_submit` so average FPS stays exact).
+            now.min(base_due)
+        } else if self.consecutive_repeats == 1 {
+            // Single repeat between content frames: allow early preemption after half a frame
+            // while still preserving the exact long-term rate in `on_submit`.
+            let half = self.last_submit.map_or(now, |ls| ls + interval / 2);
+            half.min(base_due)
+        } else {
+            base_due
+        }
+    }
+
+    /// How long `cap.acquire` should wait before returning to submit a fresh or repeat frame.
+    fn acquire_timeout(
+        &self,
+        now: Instant,
+        interval: Duration,
+        has_pending: bool,
+        can_repeat: bool,
+    ) -> Duration {
+        let target = if has_pending {
+            self.fresh_due(interval, now)
+        } else if can_repeat {
+            self.next_due
+        } else {
+            return Duration::from_millis(16);
+        };
+        target
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(16))
+    }
+
+    fn should_submit_fresh(&self, now: Instant, interval: Duration) -> bool {
+        now >= self.fresh_due(interval, now)
+    }
+
+    fn should_submit_repeat(&self, now: Instant) -> bool {
+        now >= self.next_due
+    }
+
+    /// Briefly defers a skipped repeat frame (e.g. under transient encoder/UDP backpressure)
+    /// so `video_loop` yields to `acquire` instead of tight-spinning on an expired deadline.
+    fn defer_repeat(&mut self, now: Instant, interval: Duration) {
+        let step = (interval / 4).clamp(Duration::from_micros(500), Duration::from_millis(2));
+        self.next_due = now + step;
+    }
+
+    /// Records a frame submission and advances the pacing deadline without cumulative drift
+    /// or beat-frequency overshooting.
+    fn on_submit(&mut self, submit_start: Instant, interval: Duration, repeat: bool) {
+        self.last_submit = Some(submit_start);
+        if repeat {
+            self.consecutive_repeats = self.consecutive_repeats.saturating_add(1);
+        } else {
+            self.consecutive_repeats = 0;
+        }
+        let stepped = self.next_due + interval;
+        if stepped <= submit_start {
+            // Fell behind by a full interval: re-anchor instead of bursting catch-up frames.
+            self.next_due = submit_start + interval;
+        } else {
+            self.next_due = stepped;
+        }
+    }
+}
+
 /// One capture -> encode pipeline at a time. Switching displays replaces the session, and the
 /// new one's video thread waits here until the old one has closed its encoder and released
 /// Desktop Duplication: NVENC crashed when one encoder was torn down while the next was being
@@ -256,11 +354,32 @@ fn software_cap(size: (u32, u32)) -> (u32, u32) {
     ((size.0 as f64 * k) as u32, (size.1 as f64 * k) as u32)
 }
 
+/// Smooth UDP pacing for PyroWave intra frames: every frame is a full-sized keyframe
+/// (80–300 packets), so blasting at 750 Mbit/s floods Wi-Fi/router queues and makes RateControl
+/// cut bitrate on false congestion. Pace at ~2.5× target bitrate (within [80, DEFAULT_PACE_MBPS]).
+/// Pace at ~3.5× target bitrate (within [120, 1200] Mbit/s) so fast LAN links don't stretch
+/// per-frame transmit time or burn pacing spin CPU, while still smoothing Wi-Fi bursts as
+/// RateControl scales `effective_kbps` down on congestion.
+fn update_udp_pace(udp: &Udp, pyrowave: bool, effective_kbps: u32) {
+    if pyrowave {
+        // Pace at ~3.5x target bitrate (min 120 Mbit/s, no artificial upper cap) so unlocked
+        // PyroWave bitrates on fast LAN links are never throttled by the UDP pacer.
+        let mbps = ((effective_kbps as u64).saturating_mul(35) / 10_000).max(120);
+        udp.set_pace_mbps(mbps);
+    } else {
+        udp.set_pace_mbps(super::udp::DEFAULT_PACE_MBPS);
+    }
+}
+
 /// The controller's bitrate is for the full session size; a smaller stream needs less
 /// (sqrt: smaller pictures get more bits per pixel, so text stays crisp).
-fn effective_kbps(kbps: u32, base: (u32, u32), cur: (u32, u32)) -> u32 {
+fn effective_kbps(kbps: u32, base: (u32, u32), cur: (u32, u32), pyrowave: bool) -> u32 {
+    if cur == base {
+        return if pyrowave { kbps.max(1) } else { kbps.max(2_000) };
+    }
     let ratio = (cur.0 as f64 * cur.1 as f64) / (base.0 as f64 * base.1 as f64).max(1.0);
-    ((kbps as f64 * ratio.sqrt().clamp(0.5, 1.0)) as u32).max(2_000)
+    let floor = if pyrowave { 1 } else { 2_000 };
+    ((kbps as f64 * ratio.sqrt().clamp(0.5, 1.0)) as u32).max(floor)
 }
 
 pub fn run(server: Arc<Server>, stream: TcpStream) {
@@ -276,7 +395,9 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         Err(_) => return,
     };
     let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok((ty, body)) = read_msg(&mut rd) else { return };
+    let Ok((ty, body)) = read_msg(&mut rd) else {
+        return;
+    };
     let _ = rd.set_read_timeout(None);
     if ty == FILE_HELLO {
         return files_connect(&server, stream, ip, &body);
@@ -285,13 +406,34 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         return;
     }
     let mut r = Reader::new(&body);
-    let Some(version) = r.u16() else { return ack_error(&mut rd, 3, super::reason::BAD_HELLO) };
+    let Some(version) = r.u16() else {
+        return ack_error(&mut rd, 3, super::reason::BAD_HELLO);
+    };
     if version != VERSION {
-        log(format!("client protocol v{version}, host v{VERSION}: rejected"));
+        log(format!(
+            "client protocol v{version}, host v{VERSION}: rejected"
+        ));
         return ack_error(&mut rd, 2, &super::reason::version_mismatch(version));
     }
-    let (Some(req_w), Some(req_h), Some(req_fps), Some(req_kbps), Some(codec), Some(flags), Some(display_id), Some(pw_len)) =
-        (r.u16(), r.u16(), r.u16(), r.u32(), r.u8(), r.u8(), r.u32(), r.u16())
+    let (
+        Some(req_w),
+        Some(req_h),
+        Some(req_fps),
+        Some(req_kbps),
+        Some(codec),
+        Some(flags),
+        Some(display_id),
+        Some(pw_len),
+    ) = (
+        r.u16(),
+        r.u16(),
+        r.u16(),
+        r.u32(),
+        r.u8(),
+        r.u8(),
+        r.u32(),
+        r.u16(),
+    )
     else {
         log("malformed Hello: rejected");
         return ack_error(&mut rd, 3, super::reason::BAD_HELLO);
@@ -321,7 +463,14 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     // it first so the new session sees the real monitors or can remake the virtual one at its size.
     server.release_before_display_setup(want_spec);
 
-    let kbps = req_kbps.clamp(2_000, server.opts.max_kbps);
+    let hevc = codec == 1;
+    let pyrowave = codec == 2 || codec == 3;
+    let pyrowave_gpu = codec == 3;
+    let kbps = if pyrowave {
+        req_kbps.max(1)
+    } else {
+        req_kbps.clamp(2_000, server.opts.max_kbps)
+    };
     // Desktop Duplication frames have no cursor: the viewer draws it from the shapes we send,
     // unless it asked for the cursor in the video, which capture.rs then draws into the picture.
     let mut granted = flags & (F_CURSOR_IN_VIDEO | F_AUDIO | F_CLIPBOARD | F_TELEMETRY);
@@ -333,7 +482,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         }
     }
     granted |= flags & F_FILE_BROWSE;
-    let want_444 = (flags & F_CHROMA_444 != 0) && codec == 1;
+    let want_444 = (flags & F_CHROMA_444 != 0) && hevc;
     let file_clip_bidir = granted & F_FILE_CLIP_BIDIR != 0;
     let telemetry = granted & F_TELEMETRY != 0;
     // Monitors that idle turned off come back on, and stay on while the session runs (power.rs):
@@ -344,7 +493,10 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     if all.iter().all(|d| d.virt) {
         match super::power::wait_for_monitor(|| displays::all().iter().any(|d| !d.virt)) {
             Some(t) => {
-                log(format!("a monitor came on {} ms after waking", t.as_millis()));
+                log(format!(
+                    "a monitor came on {} ms after waking",
+                    t.as_millis()
+                ));
                 all = displays::all();
             }
             None => log("no monitor came on after waking"),
@@ -386,9 +538,14 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         last_keyframe_us: AtomicU64::new(0),
         hidden: AtomicBool::new(false),
         fps: AtomicU32::new(fps),
-        // With telemetry, start moderate and ramp up while the link stays clean (a 4K keyframe
-        // at 400 Mbit/s floods a Wi-Fi link before the first report could cut it).
-        kbps: AtomicU32::new(if telemetry { kbps.min(adapt::START_KBPS) } else { kbps }),
+        // With telemetry, start moderate for inter-frame codecs and ramp up while the link stays
+        // clean; for PyroWave start directly at the requested target bitrate (RateControl still
+        // backs off on real congestion).
+        kbps: AtomicU32::new(if telemetry && !pyrowave {
+            kbps.min(adapt::START_KBPS)
+        } else {
+            kbps
+        }),
         ceiling_kbps: kbps,
         adaptive: telemetry,
         viewport: Mutex::new(hello_viewport),
@@ -440,6 +597,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
             token,
             ip,
             telemetry,
+            pyrowave,
             Handlers {
                 mouse_move: Box::new(move |x, y| i1.mouse_move(x, y)),
                 mouse_rel: Box::new(move |dx, dy| i2.mouse_rel(dx, dy)),
@@ -454,9 +612,25 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         let req = (req_w as u32, req_h as u32);
         let _ = std::thread::Builder::new()
             .name("host-video".into())
-            .spawn(move || video_main(ctl, udp, display, req, codec == 1, want_444, cursor_in_video, token, tx));
+            .spawn(move || {
+                video_main(
+                    ctl,
+                    udp,
+                    display,
+                    req,
+                    hevc,
+                    pyrowave,
+                    pyrowave_gpu,
+                    want_444,
+                    cursor_in_video,
+                    token,
+                    tx,
+                )
+            });
     }
-    let init = rx.recv().unwrap_or_else(|_| Err(super::reason::err(super::reason::VIDEO_THREAD_DIED)));
+    let init = rx
+        .recv()
+        .unwrap_or_else(|_| Err(super::reason::err(super::reason::VIDEO_THREAD_DIED)));
     let init = match init {
         Ok(i) => i,
         Err(e) => {
@@ -484,7 +658,17 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         .u16(init.size.1 as u16)
         .u16(fps as u16)
         .u32(kbps)
-        .u8(init.hevc as u8)
+        .u8(if init.pyrowave {
+            if init.pyrowave_gpu {
+                3
+            } else {
+                2
+            }
+        } else if init.hevc {
+            1
+        } else {
+            0
+        })
         .u8(granted)
         .u32(display.id);
     write_displays(&mut w, &displays::infos(&all));
@@ -492,7 +676,11 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     ctl.send(T_HELLO_ACK, &w.0);
     if telemetry {
         let mut t = Writer::with_capacity(12);
-        t.u8(STREAM_TARGETS_SCHEMA).u8(0).u16(fps as u16).u32(ctl.kbps.load(Relaxed)).u32(1);
+        t.u8(STREAM_TARGETS_SCHEMA)
+            .u8(0)
+            .u16(fps as u16)
+            .u32(ctl.kbps.load(Relaxed))
+            .u32(1);
         ctl.send(T_STREAM_TARGETS, &t.0);
     }
     ctl.hello_sent.store(true, Relaxed);
@@ -502,7 +690,17 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         display.name,
         init.size.0,
         init.size.1,
-        if init.hevc { "HEVC" } else { "H.264" },
+        if init.pyrowave {
+            if init.pyrowave_gpu {
+                "PyroWave (GPU)"
+            } else {
+                "PyroWave (CPU)"
+            }
+        } else if init.hevc {
+            "HEVC"
+        } else {
+            "H.264"
+        },
         init.chroma_444,
         init.encoder,
         init.adapter,
@@ -511,21 +709,28 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         granted & F_FILE_CLIP != 0,
         file_clip_bidir
     ));
-    server.status(Some(format!("{ip} · {}×{} · {}", init.size.0, init.size.1, display.name)));
+    server.status(Some(format!(
+        "{ip} · {}×{} · {}",
+        init.size.0, init.size.1, display.name
+    )));
 
     if !cursor_in_video {
         let c = ctl.clone();
-        let _ = std::thread::Builder::new().name("host-cursor".into()).spawn(move || {
-            super::cursor::run(&c.stop, &c.cursor_scale, |t, p| {
-                c.send(t, &p);
-            })
-        });
+        let _ = std::thread::Builder::new()
+            .name("host-cursor".into())
+            .spawn(move || {
+                super::cursor::run(&c.stop, &c.cursor_scale, |t, p| {
+                    c.send(t, &p);
+                })
+            });
     }
     if granted & F_AUDIO != 0 {
         let (c, udp) = (ctl.clone(), server.udp.clone());
-        let _ = std::thread::Builder::new().name("host-audio".into()).spawn(move || {
-            super::audio::run(&c.stop, |pcm, us| udp.send_audio(pcm, 2, 48_000, us, token))
-        });
+        let _ = std::thread::Builder::new()
+            .name("host-audio".into())
+            .spawn(move || {
+                super::audio::run(&c.stop, |pcm, us| udp.send_audio(pcm, 2, 48_000, us, token))
+            });
     }
     if granted & F_CLIPBOARD != 0 {
         let (c, shelf) = (ctl.clone(), session.shelf.clone());
@@ -537,7 +742,13 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
             }
             Copied::Files(paths) => {
                 let clip = shelf.offer(paths);
-                log(format!("copied here: {} ({:?} files, {:?} bytes), clip {}", clip.label(), clip.files, clip.total, clip.id));
+                log(format!(
+                    "copied here: {} ({:?} files, {:?} bytes), clip {}",
+                    clip.label(),
+                    clip.files,
+                    clip.total,
+                    clip.id
+                ));
                 c.send(T_CLIPBOARD, &clip.encode());
             }
             Copied::ClearFiles => {
@@ -550,7 +761,12 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     while let Ok((ty, body)) = read_msg(&mut rd) {
         dispatch(&session, &inj, ty, &body);
     }
-    let reason = ctl.fail.lock().unwrap().take().unwrap_or_else(|| "connection closed".into());
+    let reason = ctl
+        .fail
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| "connection closed".into());
     session.stop(&reason, 0);
     server.finished(&session);
 }
@@ -559,9 +775,12 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
 fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) {
     let token = FileLink::hello_token(body);
     let cur = server.current.lock().unwrap().clone();
-    let Some(s) = cur.filter(|s| Some(s.token) == token && s.ip == ip && s.started.load(Relaxed) && !s.stopped.load(Relaxed))
-    else {
-        log(format!("file connection from {ip} refused: no such session"));
+    let Some(s) = cur.filter(|s| {
+        Some(s.token) == token && s.ip == ip && s.started.load(Relaxed) && !s.stopped.load(Relaxed)
+    }) else {
+        log(format!(
+            "file connection from {ip} refused: no such session"
+        ));
         return FileLink::reject(stream);
     };
     let weak = Arc::downgrade(&s);
@@ -570,7 +789,12 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             log(line);
         }
         match e {
-            FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. } => {
+            FileEvent::Done {
+                dir: Dir::Recv,
+                purpose: Purpose::Save,
+                items,
+                ..
+            } => {
                 if let Some(p) = items.first() {
                     super::reveal(p);
                 }
@@ -578,7 +802,10 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             // Files the viewer pasted: onto the clipboard, then Ctrl+V where the focus is.
             FileEvent::Paste(items) => {
                 let Some(s) = weak.upgrade() else { return };
-                let (cb, inj) = (s.clipboard.lock().unwrap().clone(), s.input.lock().unwrap().clone());
+                let (cb, inj) = (
+                    s.clipboard.lock().unwrap().clone(),
+                    s.input.lock().unwrap().clone(),
+                );
                 match (cb, inj) {
                     (Some(cb), Some(inj)) => cb.paste_files(items, Box::new(move || inj.paste())),
                     _ => log("paste: clipboard sync is off"),
@@ -647,31 +874,43 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
                 return log("file pull without a file connection");
             };
             // Off this thread: it injects input, and the clipboard may be busy for a moment.
-            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || match super::copied_files() {
-                Ok(paths) => {
-                    log(format!("sending {} copied item(s) to the viewer", paths.len()));
-                    link.send(paths);
-                }
-                Err(why) => link.notice(&why),
-            });
+            let _ = std::thread::Builder::new()
+                .name("host-file-pull".into())
+                .spawn(move || match super::copied_files() {
+                    Ok(paths) => {
+                        log(format!(
+                            "sending {} copied item(s) to the viewer",
+                            paths.len()
+                        ));
+                        link.send(paths);
+                    }
+                    Err(why) => link.notice(&why),
+                });
         }
         T_PRIVACY => privacy_request(s, r.u8().unwrap_or(PRIVACY_MODE_OFF)),
         T_PRIVACY_IMAGE => privacy_image_chunk(s, &mut r),
         T_CLIPBOARD => match r.u8() {
             Some(CLIP_TEXT) => {
-                if let (Ok(text), Some(cb)) = (String::from_utf8(r.rest().to_vec()), s.clipboard.lock().unwrap().clone()) {
+                if let (Ok(text), Some(cb)) = (
+                    String::from_utf8(r.rest().to_vec()),
+                    s.clipboard.lock().unwrap().clone(),
+                ) {
                     cb.apply(text);
                 }
             }
             Some(CLIP_FILES) if s.file_clip_bidir => {
-                if let (Some(clip), Some(cb)) = (crate::files::ClipFiles::decode(r.rest()), s.clipboard.lock().unwrap().clone()) {
+                if let (Some(clip), Some(cb)) = (
+                    crate::files::ClipFiles::decode(r.rest()),
+                    s.clipboard.lock().unwrap().clone(),
+                ) {
                     if clip.tops.is_empty() {
                         cb.withdraw_files();
                     } else {
                         let weak = Arc::downgrade(s);
-                        let link = crate::win::clipfiles::ClipLink::Dynamic(Arc::new(move |timeout| {
-                            weak.upgrade().and_then(|s| s.wait_file_link(timeout))
-                        }));
+                        let link =
+                            crate::win::clipfiles::ClipLink::Dynamic(Arc::new(move |timeout| {
+                                weak.upgrade().and_then(|s| s.wait_file_link(timeout))
+                            }));
                         cb.offer_files(clip, link);
                     }
                 }
@@ -701,17 +940,19 @@ fn privacy_request(s: &Arc<Session>, req: u8) {
     if tx.is_none() {
         let (t, rx) = std::sync::mpsc::channel::<u8>();
         let weak = Arc::downgrade(s);
-        let spawned = std::thread::Builder::new().name("host-privacy-ctl".into()).spawn(move || {
-            while let Ok(mut req) = rx.recv() {
-                while let Ok(r) = rx.try_recv() {
-                    req = r;
+        let spawned = std::thread::Builder::new()
+            .name("host-privacy-ctl".into())
+            .spawn(move || {
+                while let Ok(mut req) = rx.recv() {
+                    while let Ok(r) = rx.try_recv() {
+                        req = r;
+                    }
+                    let Some(s) = weak.upgrade() else { break };
+                    if let Some(state) = privacy_apply(&s, req) {
+                        s.ctl.send(T_PRIVACY, &[state]);
+                    }
                 }
-                let Some(s) = weak.upgrade() else { break };
-                if let Some(state) = privacy_apply(&s, req) {
-                    s.ctl.send(T_PRIVACY, &[state]);
-                }
-            }
-        });
+            });
         if let Err(e) = spawned {
             return log(format!("privacy screen: no thread: {e}"));
         }
@@ -730,7 +971,9 @@ struct PrivacyImageState {
 
 /// Reassembles a T_PRIVACY_IMAGE chunk from the viewer and live-updates the overlay if shown.
 fn privacy_image_chunk(s: &Session, r: &mut Reader) {
-    let (Some(total), Some(offset)) = (r.u32(), r.u32()) else { return };
+    let (Some(total), Some(offset)) = (r.u32(), r.u32()) else {
+        return;
+    };
     let chunk = r.rest();
     let updated: Option<Option<Vec<u8>>> = {
         let mut st = s.privacy_image.lock().unwrap();
@@ -738,12 +981,17 @@ fn privacy_image_chunk(s: &Session, r: &mut Reader) {
             st.rx = None;
             st.image = None;
             Some(None)
-        } else if total as u64 > crate::config::PRIVACY_IMAGE_MAX || offset as usize + chunk.len() > total as usize {
+        } else if total as u64 > crate::config::PRIVACY_IMAGE_MAX
+            || offset as usize + chunk.len() > total as usize
+        {
             st.rx = None;
             None
         } else {
             if offset == 0 {
-                st.rx = Some((total as usize, Vec::with_capacity((total as usize).min(4 << 20))));
+                st.rx = Some((
+                    total as usize,
+                    Vec::with_capacity((total as usize).min(4 << 20)),
+                ));
             }
             if let Some((want, buf)) = st.rx.as_mut() {
                 if *want == total as usize && buf.len() == offset as usize {
@@ -754,7 +1002,9 @@ fn privacy_image_chunk(s: &Session, r: &mut Reader) {
                             st.image = Some(done.clone());
                             Some(Some(done))
                         } else {
-                            log("privacy screen: viewer sent an unsupported image format, ignoring");
+                            log(
+                                "privacy screen: viewer sent an unsupported image format, ignoring",
+                            );
                             None
                         }
                     } else {
@@ -791,9 +1041,17 @@ fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
     if req != PRIVACY_MODE_COVER && req != PRIVACY_MODE_DISPLAYS_OFF {
         let here = req == PRIVACY_REQ_OFF_AT_HOST;
         if p.overlay.take().is_some() || was_dark {
-            log(if here { "privacy screen off (Ctrl+Alt+P typed here)" } else { "privacy screen off" });
+            log(if here {
+                "privacy screen off (Ctrl+Alt+P typed here)"
+            } else {
+                "privacy screen off"
+            });
         }
-        return Some(if here { PRIVACY_OFF_AT_HOST } else { PRIVACY_OFF });
+        return Some(if here {
+            PRIVACY_OFF_AT_HOST
+        } else {
+            PRIVACY_OFF
+        });
     }
     if p.overlay.is_none() {
         let weak = Arc::downgrade(s);
@@ -818,7 +1076,11 @@ fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
         }
     }
     if req == PRIVACY_MODE_COVER || p.dark.is_some() {
-        return Some(if p.dark.is_some() { PRIVACY_DISPLAYS_OFF } else { PRIVACY_ON });
+        return Some(if p.dark.is_some() {
+            PRIVACY_DISPLAYS_OFF
+        } else {
+            PRIVACY_ON
+        });
     }
     match super::display_off::Dark::start(s.dark_spec) {
         Ok((d, virt)) => {
@@ -860,6 +1122,8 @@ fn switch_display(s: &Session, d: Display) {
 struct VideoInit {
     size: (u32, u32),
     hevc: bool,
+    pyrowave: bool,
+    pyrowave_gpu: bool,
     chroma_444: bool,
     encoder: String,
     adapter: String,
@@ -867,7 +1131,9 @@ struct VideoInit {
 
 fn raise_priority() {
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
@@ -879,6 +1145,8 @@ fn video_main(
     display: Display,
     req: (u32, u32),
     hevc: bool,
+    pyrowave: bool,
+    pyrowave_gpu: bool,
     want_444: bool,
     cursor_in_video: bool,
     token: u32,
@@ -890,19 +1158,34 @@ fn video_main(
     let _mf = match crate::win::MfGuard::startup() {
         Ok(m) => m,
         Err(e) => {
-            let _ = init_tx.send(Err(e.context(super::reason::ForViewer(super::reason::NO_MEDIA_FEATURES.into()))));
+            let _ = init_tx.send(Err(e.context(super::reason::ForViewer(
+                super::reason::NO_MEDIA_FEATURES.into(),
+            ))));
             return;
         }
     };
     if ctl.stop.load(Relaxed) {
-        let _ = init_tx.send(Err(super::reason::err(super::reason::REPLACED_WHILE_STARTING)));
+        let _ = init_tx.send(Err(super::reason::err(
+            super::reason::REPLACED_WHILE_STARTING,
+        )));
         return;
     }
     raise_priority();
     let next_id = Arc::new(AtomicU32::new(1));
     let out: Output = {
         let udp = udp.clone();
-        Arc::new(move |e: Encoded| udp.send_frame(e.data, e.key, e.capture_us, e.id, token))
+        Arc::new(move |e: Encoded| {
+            udp.send_frame(
+                e.data,
+                e.key,
+                e.capture_us,
+                e.id,
+                token,
+                e.encode_us,
+                e.enc_done_us,
+                e.cap_wait_us,
+            )
+        })
     };
     // The capture, the encoder, the session and stream sizes, and how long each took to open.
     type Pipeline = (Capture, Encoder, (u32, u32), (u32, u32), [u128; 2]);
@@ -912,6 +1195,7 @@ fn video_main(
         cap.cursor_in_video = cursor_in_video;
         let t1 = Instant::now();
         let mut software = cap.software;
+        let mut want_pyrowave_gpu = pyrowave_gpu;
         loop {
             let mut base = fit(cap.native, req);
             if software {
@@ -920,10 +1204,24 @@ fn video_main(
             }
             // The viewer's window if it told us in Hello, else the full session size.
             let vp = *ctl.viewport.lock().unwrap();
-            let size = if vp.is_some() { window_size(cap.native, base, vp) } else { base };
+            let mut size = if vp.is_some() {
+                window_size(cap.native, base, vp)
+            } else {
+                base
+            };
+            if pyrowave {
+                // PyroWave 4:2:0 needs even dimensions.
+                size = (size.0.max(2) & !1, size.1.max(2) & !1);
+                base = (base.0.max(2) & !1, base.1.max(2) & !1);
+            }
             let (fps, kbps) = (ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed));
             let mut want_444 = hevc && want_444;
-            if want_444 && !cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, size) {
+            if want_444
+                && !cap.can_output(
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV,
+                    size,
+                )
+            {
                 log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
                 want_444 = false;
             }
@@ -933,21 +1231,35 @@ fn video_main(
                 size.0,
                 size.1,
                 fps,
-                effective_kbps(kbps, base, size),
+                effective_kbps(kbps, base, size, pyrowave),
                 hevc,
                 want_444,
+                pyrowave,
+                want_pyrowave_gpu,
                 software,
                 next_id.clone(),
                 out.clone(),
                 ctl.enc_stats.clone(),
             )?;
-            // No hardware encoder opened and the CPU took over: at about 1080p, not the full size.
-            if enc.software && !software && fit(cap.native, software_cap(base)) != base {
+            // No hardware encoder opened and the CPU H.264 encoder took over: cap at ~1080p.
+            if enc.software
+                && !enc.pyrowave
+                && !software
+                && fit(cap.native, software_cap(base)) != base
+            {
                 drop(enc);
                 software = true;
+                want_pyrowave_gpu = false;
                 continue;
             }
-            return Ok((cap, enc, base, size, [(t1 - t0).as_millis(), t1.elapsed().as_millis()]));
+            update_udp_pace(&udp, enc.pyrowave, effective_kbps(kbps, base, size, enc.pyrowave));
+            return Ok((
+                cap,
+                enc,
+                base,
+                size,
+                [(t1 - t0).as_millis(), t1.elapsed().as_millis()],
+            ));
         }
     };
     let (cap, enc, mut base, mut cur, ms) = match setup(&display) {
@@ -967,22 +1279,32 @@ fn video_main(
     let _ = init_tx.send(Ok(VideoInit {
         size: cur,
         hevc: enc.hevc,
+        pyrowave: enc.pyrowave,
+        pyrowave_gpu: enc.pyrowave_gpu,
         chroma_444: enc.chroma_444,
         encoder: enc.name.clone(),
         adapter: cap.adapter.clone(),
     }));
-    ctl.cursor_scale.store((cur.0 as f32 / cap.native.0.max(1) as f32).to_bits(), Relaxed);
+    ctl.cursor_scale.store(
+        (cur.0 as f32 / cap.native.0.max(1) as f32).to_bits(),
+        Relaxed,
+    );
     let mut cap = Some(cap);
     let mut enc = Some(enc);
     let mut current = (display.device.clone(), display.virt);
     loop {
         let c = cap.as_mut().unwrap();
-        let mut to = match video_loop(&ctl, &udp, c, &mut enc, base, &mut cur, &next_id, &out, token) {
+        let mut to = match video_loop(
+            &ctl, &udp, c, &mut enc, base, &mut cur, &next_id, &out, token,
+        ) {
             Ok(None) => break,
             Ok(Some(d)) => d,
             Err(e) => {
                 log(format!("video pipeline stopped: {e:#}"));
-                ctl.fail(format!("video pipeline: {e:#}"), super::reason::for_viewer(&e, "推流中途"));
+                ctl.fail(
+                    format!("video pipeline: {e:#}"),
+                    super::reason::for_viewer(&e, "推流中途"),
+                );
                 break;
             }
         };
@@ -1005,7 +1327,10 @@ fn video_main(
                 Ok(x) => break Ok(x),
                 Err(e) if !ctl.stop.load(Relaxed) && Instant::now() < deadline => {
                     if tries == 1 {
-                        log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
+                        log(format!(
+                            "video pipeline for {} waiting for display ({e:#})",
+                            to.name
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(250));
                     if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
@@ -1021,13 +1346,16 @@ fn video_main(
         }
         match switched {
             Ok((c, e, b, s, _)) => {
-                ctl.cursor_scale.store((s.0 as f32 / c.native.0.max(1) as f32).to_bits(), Relaxed);
+                ctl.cursor_scale
+                    .store((s.0 as f32 / c.native.0.max(1) as f32).to_bits(), Relaxed);
                 let new_444 = e.chroma_444;
                 cap = Some(c);
                 enc = Some(e);
                 (base, cur) = (b, s);
                 let mut w = Writer::with_capacity(8);
-                w.u16(cur.0 as u16).u16(cur.1 as u16).u32(next_id.load(Relaxed));
+                w.u16(cur.0 as u16)
+                    .u16(cur.1 as u16)
+                    .u32(next_id.load(Relaxed));
                 ctl.send(T_STREAM_SIZE, &w.0);
                 if new_444 != prev_444 {
                     ctl.send(T_CHROMA, &[new_444 as u8]);
@@ -1037,7 +1365,10 @@ fn video_main(
             }
             Err(e) => {
                 log(format!("video pipeline for {} failed: {e:#}", to.name));
-                ctl.fail(format!("video pipeline: {e:#}"), super::reason::for_viewer(&e, "切换显示器时"));
+                ctl.fail(
+                    format!("video pipeline: {e:#}"),
+                    super::reason::for_viewer(&e, "切换显示器时"),
+                );
                 break;
             }
         }
@@ -1046,7 +1377,10 @@ fn video_main(
     drop(enc);
     drop(cap);
     if t.elapsed() > Duration::from_millis(100) {
-        log(format!("video pipeline closed in {} ms", t.elapsed().as_millis()));
+        log(format!(
+            "video pipeline closed in {} ms",
+            t.elapsed().as_millis()
+        ));
     }
 }
 
@@ -1062,10 +1396,17 @@ fn video_loop(
     out: &Output,
     token: u32,
 ) -> Result<Option<Display>> {
-    let mut rate = ctl.adaptive.then(|| RateControl::new(ctl.ceiling_kbps, ctl.kbps.load(Relaxed), Instant::now()));
+    let initial_pyrowave = enc_slot.as_ref().is_some_and(|e| e.pyrowave);
+    let mut rate = ctl.adaptive.then(|| {
+        if initial_pyrowave {
+            RateControl::with_floor(ctl.ceiling_kbps, ctl.kbps.load(Relaxed), 1, Instant::now())
+        } else {
+            RateControl::new(ctl.ceiling_kbps, ctl.kbps.load(Relaxed), Instant::now())
+        }
+    });
     let mut targets_rev = 1u32;
     let mut pending: Option<u64> = None;
-    let mut next_due = Instant::now();
+    let mut pacer = FramePacer::new(Instant::now());
     let mut last_resize: Option<Instant> = None;
     let mut was_hidden = false;
     let mut last_log = Instant::now();
@@ -1076,20 +1417,43 @@ fn video_loop(
         if let Some(d) = ctl.switch_to.lock().unwrap().take() {
             return Ok(Some(d));
         }
-        let (hevc, chroma_444, software) =
-            enc_slot.as_ref().map_or((false, false, cap.software), |e| (e.hevc, e.chroma_444, e.software || cap.software));
+        let (hevc, chroma_444, software, pyrowave, pyrowave_gpu) = enc_slot
+            .as_ref()
+            .map_or((false, false, cap.software, false, false), |e| {
+                (
+                    e.hevc,
+                    e.chroma_444,
+                    e.software || cap.software,
+                    e.pyrowave,
+                    e.pyrowave_gpu,
+                )
+            });
         // Window-sized stream: re-create the encoder at the new size, continuing the frame ids.
-        if ctl.viewport_changed.load(Relaxed) && last_resize.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+        if ctl.viewport_changed.load(Relaxed)
+            && last_resize.map_or(true, |t| t.elapsed() >= Duration::from_secs(1))
+        {
             ctl.viewport_changed.store(false, Relaxed);
             let vp = *ctl.viewport.lock().unwrap();
-            let want = window_size(cap.native, base, vp);
+            let mut want = window_size(cap.native, base, vp);
+            if pyrowave {
+                want = (want.0.max(2) & !1, want.1.max(2) & !1);
+            }
             let tiny = want != base && want.0.abs_diff(cur.0) < (cur.0 / 20).max(32);
             if want != *cur && !tiny {
                 *enc_slot = None; // drained and shut down: no more ids from the old size
                 let first = next_id.load(Relaxed);
-                let fps = if ctl.hidden.load(Relaxed) { HIDDEN_FPS } else { ctl.fps.load(Relaxed) };
-                let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, want);
-                let want_444 = chroma_444 && cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, want);
+                let fps = if ctl.hidden.load(Relaxed) {
+                    HIDDEN_FPS
+                } else {
+                    ctl.fps.load(Relaxed)
+                };
+                let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, want, pyrowave);
+                update_udp_pace(udp, pyrowave, kbps);
+                let want_444 = chroma_444
+                    && cap.can_output(
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV,
+                        want,
+                    );
                 if chroma_444 && !want_444 {
                     log("4:4:4: the GPU can't convert the desktop to AYUV at this size, switching to 4:2:0");
                 }
@@ -1102,6 +1466,8 @@ fn video_loop(
                     kbps,
                     hevc,
                     want_444,
+                    pyrowave,
+                    pyrowave_gpu,
                     software,
                     next_id.clone(),
                     out.clone(),
@@ -1113,11 +1479,17 @@ fn video_loop(
                 if chroma_444 && !e.chroma_444 {
                     ctl.send(T_CHROMA, &[0]);
                 }
-                log(format!("stream {}x{} -> {}x{} (window {:?})", cur.0, cur.1, want.0, want.1, vp));
+                log(format!(
+                    "stream {}x{} -> {}x{} (window {:?})",
+                    cur.0, cur.1, want.0, want.1, vp
+                ));
                 *cur = want;
                 *enc_slot = Some(e);
                 was_hidden = false;
-                ctl.cursor_scale.store((cur.0 as f32 / cap.native.0.max(1) as f32).to_bits(), Relaxed);
+                ctl.cursor_scale.store(
+                    (cur.0 as f32 / cap.native.0.max(1) as f32).to_bits(),
+                    Relaxed,
+                );
                 last_resize = Some(Instant::now());
                 if cap.has_image() {
                     pending = Some(now_us());
@@ -1127,39 +1499,63 @@ fn video_loop(
         let enc = enc_slot.as_ref().unwrap();
         // Minimized viewer: nobody is looking, so a low frame rate.
         let hidden = ctl.hidden.load(Relaxed);
-        let fps = if hidden { HIDDEN_FPS } else { ctl.fps.load(Relaxed).max(1) };
+        let fps = if hidden {
+            HIDDEN_FPS
+        } else {
+            ctl.fps.load(Relaxed).max(1)
+        };
         if hidden != was_hidden {
-            let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, *cur);
-            enc.set_rate(fps, if hidden { (kbps * HIDDEN_FPS / ctl.fps.load(Relaxed).max(1)).max(2_000) } else { kbps });
-            log(if hidden { "viewer minimized: 10 fps" } else { "viewer restored" });
+            let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, *cur, pyrowave);
+            let floor = if pyrowave { 1 } else { 2_000 };
+            let target_kbps = if hidden {
+                ((kbps as u64 * HIDDEN_FPS as u64 / ctl.fps.load(Relaxed).max(1) as u64) as u32)
+                    .max(floor)
+            } else {
+                kbps
+            };
+            enc.set_rate(fps, target_kbps);
+            update_udp_pace(udp, pyrowave, target_kbps);
+            log(if hidden {
+                "viewer minimized: 10 fps"
+            } else {
+                "viewer restored"
+            });
+            if !hidden {
+                pacer.reset(Instant::now());
+            }
             was_hidden = hidden;
         }
         if let Some(rc) = rate.as_mut() {
             for rep in udp.take_telemetry(token) {
-                let Some((kbps, why)) = rc.on_report(rep, udp.stats.bytes.load(Relaxed), Instant::now()) else { continue };
+                let Some((kbps, why)) =
+                    rc.on_report(rep, udp.stats.bytes.load(Relaxed), Instant::now())
+                else {
+                    continue;
+                };
                 let old = ctl.kbps.swap(kbps, Relaxed);
                 if !hidden {
-                    enc.set_rate(fps, effective_kbps(kbps, base, *cur));
+                    let eff = effective_kbps(kbps, base, *cur, pyrowave);
+                    enc.set_rate(fps, eff);
+                    update_udp_pace(udp, pyrowave, eff);
                 }
-                log(format!("bitrate {} -> {} Mbit/s: {why}", old / 1000, kbps / 1000));
+                log(format!(
+                    "bitrate {} -> {} Mbit/s: {why}",
+                    old / 1000,
+                    kbps / 1000
+                ));
                 targets_rev += 1;
                 let mut t = Writer::with_capacity(12);
-                t.u8(STREAM_TARGETS_SCHEMA).u8(3).u16(ctl.fps.load(Relaxed) as u16).u32(kbps).u32(targets_rev);
+                t.u8(STREAM_TARGETS_SCHEMA)
+                    .u8(3)
+                    .u16(ctl.fps.load(Relaxed) as u16)
+                    .u32(kbps)
+                    .u32(targets_rev);
                 ctl.send(T_STREAM_TARGETS, &t.0);
             }
         }
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let timeout = match pending {
-            Some(_) => {
-                let rem = next_due.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    0
-                } else {
-                    rem.as_micros().div_ceil(1000).min(16) as u32
-                }
-            }
-            None => 16,
-        };
+        let can_repeat = !hidden && cap.has_image();
+        let timeout = pacer.acquire_timeout(Instant::now(), interval, pending.is_some(), can_repeat);
         let got = cap.acquire(timeout)?;
         if ctl.hello_sent.load(Relaxed) && cap.secure_desktop != secure_desktop {
             secure_desktop = cap.secure_desktop;
@@ -1199,45 +1595,99 @@ fn video_loop(
                 pending = Some(now_us());
             }
         }
-        if let Some(t) = pending {
-            if Instant::now() >= next_due && enc.wait_ready(Duration::from_millis(2)) {
-                // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
-                let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
-                let tex = match converted {
-                    None => None,
-                    Some(Ok(tex)) => Some(tex),
-                    // 4:4:4 conversion failed after all: carry on in 4:2:0 (the viewer follows the
-                    // SPS of the next keyframe) rather than ending the session.
-                    Some(Err(e)) if enc.chroma_444 => {
-                        log(format!("4:4:4: conversion failed ({e:#}), switching to 4:2:0"));
-                        *enc_slot = None;
-                        let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, *cur);
-                        *enc_slot = Some(Encoder::new(
-                            &cap.device,
-                            cap.vendor,
-                            cur.0,
-                            cur.1,
-                            fps,
-                            kbps,
-                            hevc,
-                            false,
-                            software,
-                            next_id.clone(),
-                            out.clone(),
-                            ctl.enc_stats.clone(),
-                        )?);
-                        ctl.send(T_CHROMA, &[0]);
-                        continue;
-                    }
-                    Some(Err(e)) => return Err(e),
+        let now = Instant::now();
+        let submit = if let Some(t) = pending {
+            if pacer.should_submit_fresh(now, interval) {
+                Some((t, false))
+            } else {
+                None
+            }
+        } else if !hidden && cap.has_image() && pacer.should_submit_repeat(now) {
+            // Static desktop CFR keep-hot: keep fixed maximum FPS for minimum latency on LAN,
+            // skipping only if the async encoder or UDP pacer already has a full frame queued.
+            let max_backlog_us = (interval.as_micros() as u64).max(1_000);
+            if enc.pyrowave_busy() || udp.backlog_us() >= max_backlog_us {
+                pacer.defer_repeat(now, interval);
+                None
+            } else {
+                Some((now_us(), true))
+            }
+        } else {
+            None
+        };
+        if let Some((t, is_repeat)) = submit {
+            let ready_wait = if is_repeat {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(2)
+            };
+            if enc.wait_ready(ready_wait) {
+                // Anchor the next frame deadline BEFORE conversion/encoding so
+                // encode time isn't added on top of the frame interval.
+                let submit_start = Instant::now();
+                let enc_in_us = now_us();
+                let cap_wait_us = if is_repeat {
+                    u32::MAX
+                } else {
+                    enc_in_us.saturating_sub(t).min(u32::MAX as u64 - 1) as u32
                 };
-                match tex {
-                    Some(tex) => enc.submit(&tex, t)?,
-                    None => enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?,
+                if enc.pyrowave_zerocopy() && cap.can_copy_bgra(cur.0, cur.1) {
+                    enc.submit_pyrowave_gpu(cap, t, enc_in_us, cap_wait_us)?;
+                } else {
+                    // No GPU video processor or encoder (or PyroWave CPU/fallback feed): read back NV12 on CPU.
+                    let converted = if enc.software || enc.pyrowave {
+                        None
+                    } else {
+                        Some(cap.convert(cur.0, cur.1, enc.chroma_444))
+                    };
+                    let tex = match converted {
+                        None => None,
+                        Some(Ok(tex)) => Some(tex),
+                        // 4:4:4 conversion failed after all: carry on in 4:2:0 (the viewer follows the
+                        // SPS of the next keyframe) rather than ending the session.
+                        Some(Err(e)) if enc.chroma_444 => {
+                            log(format!(
+                                "4:4:4: conversion failed ({e:#}), switching to 4:2:0"
+                            ));
+                            *enc_slot = None;
+                            let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, *cur, pyrowave);
+                            *enc_slot = Some(Encoder::new(
+                                &cap.device,
+                                cap.vendor,
+                                cur.0,
+                                cur.1,
+                                fps,
+                                kbps,
+                                hevc,
+                                false,
+                                pyrowave,
+                                pyrowave_gpu,
+                                software,
+                                next_id.clone(),
+                                out.clone(),
+                                ctl.enc_stats.clone(),
+                            )?);
+                            ctl.send(T_CHROMA, &[0]);
+                            continue;
+                        }
+                        Some(Err(e)) => return Err(e),
+                    };
+                    match tex {
+                        Some(tex) => enc.submit(&tex, t, enc_in_us, cap_wait_us)?,
+                        None => enc.submit_nv12(
+                            cap.convert_cpu(cur.0, cur.1)?,
+                            t,
+                            enc_in_us,
+                            cap_wait_us,
+                        )?,
+                    }
                 }
-                pending = None;
-                let slack = (interval / 8).min(Duration::from_millis(2));
-                next_due = Instant::now() + interval - slack;
+                if !is_repeat {
+                    pending = None;
+                }
+                pacer.on_submit(submit_start, interval, is_repeat);
+            } else if is_repeat {
+                pacer.defer_repeat(now, interval);
             }
         }
         if last_log.elapsed() >= Duration::from_secs(5) {
@@ -1256,7 +1706,11 @@ fn video_loop(
                 u.frames.load(Relaxed),
                 u.retx_deduped.load(Relaxed),
             ];
-            let d: Vec<u64> = now.iter().zip(prev.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+            let d: Vec<u64> = now
+                .iter()
+                .zip(prev.iter())
+                .map(|(a, b)| a.wrapping_sub(*b))
+                .collect();
             log(format!(
                 "{}x{} capture {:.0} fps | encode {:.0} fps avg {:.1} ms (key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {} (dup {}), target {} Mbit/s",
                 cur.0,
@@ -1285,11 +1739,121 @@ mod tests {
         assert_eq!(fit((2560, 1440), (0, 0)), (2560, 1440));
         assert_eq!(fit((2560, 1440), (1920, 1080)), (1920, 1080));
         assert_eq!(fit((2560, 1600), (1920, 1080)), (1728, 1080));
-        assert_eq!(window_size((2560, 1440), (2560, 1440), Some((1280, 800))), (1280, 720));
+        assert_eq!(
+            window_size((2560, 1440), (2560, 1440), Some((1280, 800))),
+            (1280, 720)
+        );
         // The CPU path keeps to about 1080p, same shape.
         assert_eq!(software_cap((1280, 800)), (1280, 800));
         assert_eq!(fit((3840, 2160), software_cap((3840, 2160))), (1920, 1080));
         let (w, h) = fit((2560, 1600), software_cap((2560, 1600)));
-        assert!(w * h <= 1920 * 1080 && w.abs_diff(h * 16 / 10) <= 2, "{w}x{h}");
+        assert!(
+            w * h <= 1920 * 1080 && w.abs_diff(h * 16 / 10) <= 2,
+            "{w}x{h}"
+        );
+    }
+
+    #[test]
+    fn pacer_holds_fixed_fps_on_static_desktop() {
+        for fps in [60u32, 120, 240] {
+            let interval = Duration::from_secs_f64(1.0 / fps as f64);
+            let t0 = Instant::now();
+            let mut pacer = FramePacer::new(t0);
+            let mut now = t0;
+            let end = t0 + Duration::from_secs(2);
+            let mut sent = 0u32;
+            while now < end {
+                let wait = pacer.acquire_timeout(now, interval, false, true);
+                now += wait;
+                if pacer.should_submit_repeat(now) {
+                    sent += 1;
+                    pacer.on_submit(now, interval, true);
+                    now += Duration::from_micros(300); // simulated submit/copy cost
+                }
+            }
+            let actual_fps = sent as f64 / 2.0;
+            assert!(
+                (actual_fps - fps as f64).abs() <= 1.5,
+                "static desktop target {fps} fps got {actual_fps:.1} fps"
+            );
+        }
+    }
+
+    #[test]
+    fn pacer_preempts_repeat_and_avoids_drift_or_beat_doubling() {
+        let interval = Duration::from_secs_f64(1.0 / 120.0);
+        let t0 = Instant::now();
+
+        // 1. After a still desktop (>=2 repeats), a fresh update at +1 ms preempts with 0 wait.
+        let mut pacer = FramePacer::new(t0);
+        pacer.on_submit(t0, interval, true);
+        pacer.on_submit(t0 + interval, interval, true);
+        let wake = t0 + interval + Duration::from_millis(1);
+        assert!(pacer.should_submit_fresh(wake, interval));
+        assert_eq!(pacer.acquire_timeout(wake, interval, true, true), Duration::ZERO);
+
+        // 2. 180 Hz continuous fresh content under 120 fps cap stays locked near 120 fps.
+        let mut pacer = FramePacer::new(t0);
+        let mut now = t0;
+        let mut next_content = t0;
+        let content_step = Duration::from_secs_f64(1.0 / 180.0);
+        let mut pending = false;
+        let mut sent = 0u32;
+        while now < t0 + Duration::from_secs(2) {
+            let wait = pacer.acquire_timeout(now, interval, pending, true);
+            let deadline = now + wait;
+            if next_content <= deadline {
+                now = next_content;
+                next_content += content_step;
+                pending = true;
+            } else {
+                now = deadline;
+            }
+            if pending && pacer.should_submit_fresh(now, interval) {
+                sent += 1;
+                pending = false;
+                pacer.on_submit(now, interval, false);
+            } else if !pending && pacer.should_submit_repeat(now) {
+                sent += 1;
+                pacer.on_submit(now, interval, true);
+            }
+        }
+        let fps_180 = sent as f64 / 2.0;
+        assert!(
+            (118.0..=123.0).contains(&fps_180),
+            "180 Hz content @ 120 cap drifted to {fps_180:.1} fps"
+        );
+
+        // 3. 90 Hz content under 120 fps cap must not double-fire to 180 fps.
+        let mut pacer = FramePacer::new(t0);
+        let mut now = t0;
+        let mut next_content = t0;
+        let content_step = Duration::from_secs_f64(1.0 / 90.0);
+        let mut pending = false;
+        let mut sent = 0u32;
+        while now < t0 + Duration::from_secs(2) {
+            let wait = pacer.acquire_timeout(now, interval, pending, true);
+            let deadline = now + wait;
+            if next_content <= deadline {
+                now = next_content;
+                next_content += content_step;
+                pending = true;
+            } else {
+                now = deadline;
+            }
+            if pending && pacer.should_submit_fresh(now, interval) {
+                sent += 1;
+                pending = false;
+                pacer.on_submit(now, interval, false);
+            } else if !pending && pacer.should_submit_repeat(now) {
+                sent += 1;
+                pacer.on_submit(now, interval, true);
+            }
+        }
+        let fps_90 = sent as f64 / 2.0;
+        assert!(
+            (105.0..=132.0).contains(&fps_90),
+            "90 Hz content @ 120 cap beat-doubled to {fps_90:.1} fps"
+        );
     }
 }

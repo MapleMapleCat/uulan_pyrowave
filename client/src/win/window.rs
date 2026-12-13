@@ -4,6 +4,8 @@
 
 #[path = "chrome.rs"]
 mod chrome;
+#[path = "latency_pop.rs"]
+mod latency_pop;
 #[path = "place.rs"]
 mod place;
 #[path = "xfer.rs"]
@@ -12,34 +14,34 @@ mod xfer;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use super::cursor::{Cursors, Shape};
-use chrome::{Btn, TITLE_H};
 use super::renderer::fit;
 use super::{
-    clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
-    WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
-    WM_APP_STREAM_SIZE,
+    clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CLIP_NOTICE, WM_APP_CONNECTED,
+    WM_APP_EVENTS, WM_APP_FATAL, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_HOTKEY, WM_APP_MENU,
+    WM_APP_NO_444, WM_APP_PASTE, WM_APP_PING, WM_APP_STREAM_SIZE,
 };
-use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
-use std::path::PathBuf;
 use crate::config::Settings;
+use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
 use crate::session::{bye_message, SessionCtl, SessionRequest};
-use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use anyhow::{anyhow, Result};
+use chrome::{Btn, TITLE_H};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
@@ -47,7 +49,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The monitor the session window will open on: Hello's screen trailer (net::Params::screen).
 pub(super) fn session_screen(req: &SessionRequest) -> Option<(u16, u16, u16)> {
-    place::screen(&req.settings.window_places, place::Memory::new(&req.addr, req.port).host())
+    place::screen(
+        &req.settings.window_places,
+        place::Memory::new(&req.addr, req.port).host(),
+    )
 }
 
 pub struct Config {
@@ -129,6 +134,8 @@ struct Ui {
     /// Fullscreen floating button (opens the menu).
     edge: HWND,
     font: Cell<HFONT>,
+    bold_font: Cell<HFONT>,
+    small_font: Cell<HFONT>,
     glyph_font: Cell<HFONT>,
     cap_font: Cell<HFONT>,
     /// Window is active (title text brightness).
@@ -137,6 +144,8 @@ struct Ui {
     title_press: Cell<Option<Btn>>,
     edge_hover: Cell<bool>,
     edge_press: Cell<bool>,
+    edge_hover_lat: Cell<bool>,
+    edge_press_lat: Cell<bool>,
     /// The menu is open from the floating button (drawn lit).
     edge_menu: Cell<bool>,
     /// (cursor x, window x at press, dragging)
@@ -202,7 +211,8 @@ struct Ui {
     clip_notices: Arc<Mutex<VecDeque<String>>>,
     bar_label: RefCell<String>,
     bar_size: Cell<(i32, i32)>,
-    stats_short: RefCell<String>,
+    stats_bar: RefCell<chrome::StatsBar>,
+    lat_pop: latency_pop::LatencyPop,
     notice: RefCell<Option<(String, Instant)>>,
     /// Where the window was when it closed (remembered per host in the settings).
     place: place::Memory,
@@ -228,18 +238,30 @@ pub struct Handle {
 /// Outer size of a window that wasn't placed before, on a monitor with this work area and DPI:
 /// the video at 1:1 under the title bar if it fits, else 90% of the work area.
 fn default_size(video: (u32, u32), work: &RECT, dpi: u32) -> (i32, i32) {
-    let (ww, wh) = ((work.right - work.left).max(0) as u32, (work.bottom - work.top).max(0) as u32);
+    let (ww, wh) = (
+        (work.right - work.left).max(0) as u32,
+        (work.bottom - work.top).max(0) as u32,
+    );
     let th = (TITLE_H * dpi as f32 / 96.0).round() as u32;
-    let max = ((ww as f32 * 0.9) as u32, ((wh as f32 * 0.9) as u32).saturating_sub(th));
+    let max = (
+        (ww as f32 * 0.9) as u32,
+        ((wh as f32 * 0.9) as u32).saturating_sub(th),
+    );
     let (cw, ch) = if video.0 <= max.0 && video.1 <= max.1 {
         video
     } else {
         let r = fit(max, video);
         ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
     };
-    let mut rc = RECT { left: 0, top: 0, right: cw as i32, bottom: (ch + th) as i32 };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: cw as i32,
+        bottom: (ch + th) as i32,
+    };
     unsafe {
-        let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
+        let _ =
+            AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
     }
     // No caption or top frame: the client starts at the window's top edge.
     (rc.right - rc.left, rc.bottom)
@@ -291,14 +313,14 @@ fn register_classes(hinst: HINSTANCE) -> bool {
     })
 }
 
-fn make_font(scale: f32) -> HFONT {
+fn make_font_sized(scale: f32, px: f32, weight: FONT_WEIGHT) -> HFONT {
     unsafe {
         CreateFontW(
-            -(13.5 * scale) as i32,
+            -(px * scale) as i32,
             0,
             0,
             0,
-            FW_NORMAL.0 as i32,
+            weight.0 as i32,
             0,
             0,
             0,
@@ -310,6 +332,18 @@ fn make_font(scale: f32) -> HFONT {
             w!("Microsoft YaHei UI"),
         )
     }
+}
+
+fn make_font(scale: f32) -> HFONT {
+    make_font_sized(scale, 13.5, FW_NORMAL)
+}
+
+fn make_bold_font(scale: f32) -> HFONT {
+    make_font_sized(scale, 13.5, FW_SEMIBOLD)
+}
+
+fn make_small_font(scale: f32) -> HFONT {
+    make_font_sized(scale, 12.0, FW_NORMAL)
 }
 
 pub fn create(cfg: Config, client: Client) -> Result<Handle> {
@@ -325,10 +359,21 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
         // session closed; centered on the primary monitor at the default size if there is none
         // or that monitor is gone. Created right there, so it starts with that monitor's DPI.
         let place = place::Memory::new(&cfg.req.addr, cfg.req.port);
-        let start = place::start(&cfg.req.settings.window_places, place.host(), |work, dpi| default_size(video, work, dpi));
-        let (x, y, w, h) = start.as_ref().map_or((CW_USEDEFAULT, CW_USEDEFAULT, 800, 600), |s| {
-            (s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top)
-        });
+        let start = place::start(
+            &cfg.req.settings.window_places,
+            place.host(),
+            |work, dpi| default_size(video, work, dpi),
+        );
+        let (x, y, w, h) = start
+            .as_ref()
+            .map_or((CW_USEDEFAULT, CW_USEDEFAULT, 800, 600), |s| {
+                (
+                    s.rect.left,
+                    s.rect.top,
+                    s.rect.right - s.rect.left,
+                    s.rect.bottom - s.rect.top,
+                )
+            });
         let maximize = start.as_ref().is_some_and(|s| s.maximized);
         super::log_crumb(&format!(
             "window_place {x},{y} {w}x{h} dpi={} max={maximize}",
@@ -420,6 +465,8 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             bar,
             edge,
             font: Cell::new(make_font(scale)),
+            bold_font: Cell::new(make_bold_font(scale)),
+            small_font: Cell::new(make_small_font(scale)),
             glyph_font: Cell::new(chrome::make_glyph_font(16.0 * scale)),
             cap_font: Cell::new(chrome::make_glyph_font(10.0 * scale)),
             active: Cell::new(true),
@@ -427,6 +474,8 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             title_press: Cell::new(None),
             edge_hover: Cell::new(false),
             edge_press: Cell::new(false),
+            edge_hover_lat: Cell::new(false),
+            edge_press_lat: Cell::new(false),
             edge_menu: Cell::new(false),
             edge_drag: Cell::new(None),
             edge_shape: Cell::new((0, 0)),
@@ -475,7 +524,8 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             clip_notices,
             bar_label: RefCell::new(String::new()),
             bar_size: Cell::new((0, 0)),
-            stats_short: RefCell::new(String::new()),
+            stats_bar: RefCell::new(chrome::StatsBar::default()),
+            lat_pop: latency_pop::LatencyPop::default(),
             notice: RefCell::new(None),
             place,
         });
@@ -498,7 +548,13 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
         SetTimer(hwnd, 1, 1000, None);
         SetTimer(hwnd, 2, 200, None);
         ui.install(client, 1);
-        Ok(Handle { hwnd, video_wnd, hinst, cleaned: false, maximize })
+        Ok(Handle {
+            hwnd,
+            video_wnd,
+            hinst,
+            cleaned: false,
+            maximize,
+        })
     }
 }
 
@@ -517,7 +573,14 @@ impl Handle {
     pub fn show_and_hook(&self) -> Result<()> {
         let ui = ui().expect("ui state");
         unsafe {
-            let _ = ShowWindow(self.hwnd, if self.maximize { SW_SHOWMAXIMIZED } else { SW_SHOW });
+            let _ = ShowWindow(
+                self.hwnd,
+                if self.maximize {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOW
+                },
+            );
             if ui.req.borrow().settings.fullscreen {
                 ui.toggle_fullscreen();
             }
@@ -546,6 +609,8 @@ impl Handle {
             }
             let _ = ClipCursor(None);
             let _ = DeleteObject(ui.font.get());
+            let _ = DeleteObject(ui.bold_font.get());
+            let _ = DeleteObject(ui.small_font.get());
             let _ = DeleteObject(ui.glyph_font.get());
             let _ = DeleteObject(ui.cap_font.get());
         }
@@ -615,7 +680,12 @@ fn add_sub(menu: HMENU, sub: HMENU, text: &str) {
 /// `icons`: their size and color (`chrome::prepare_menu`).
 unsafe fn populate_menu(menu: HMENU, entries: &[Entry], icons: (i32, COLORREF)) {
     // One column for the check mark or the icon: a toggle that is on shows the check.
-    let mi = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_STYLE, dwStyle: MNS_CHECKORBMP, ..Default::default() };
+    let mi = MENUINFO {
+        cbSize: std::mem::size_of::<MENUINFO>() as u32,
+        fMask: MIM_STYLE,
+        dwStyle: MNS_CHECKORBMP,
+        ..Default::default()
+    };
     let _ = SetMenuInfo(menu, &mi);
     for e in entries {
         match e {
@@ -627,7 +697,14 @@ unsafe fn populate_menu(menu: HMENU, entries: &[Entry], icons: (i32, COLORREF)) 
                     set_menu_icon(menu, *icon, icons);
                 }
             }
-            Entry::Item { label, cmd, checked, enabled, keys, icon } => {
+            Entry::Item {
+                label,
+                cmd,
+                checked,
+                enabled,
+                keys,
+                icon,
+            } => {
                 let mut flags = MF_STRING;
                 if *checked {
                     flags |= MF_CHECKED;
@@ -649,10 +726,17 @@ unsafe fn populate_menu(menu: HMENU, entries: &[Entry], icons: (i32, COLORREF)) 
 
 /// The icon of the item just appended.
 unsafe fn set_menu_icon(menu: HMENU, icon: Option<Icon>, (px, color): (i32, COLORREF)) {
-    let Some(bmp) = icon.and_then(|i| chrome::menu_icon(i, px, color)) else { return };
+    let Some(bmp) = icon.and_then(|i| chrome::menu_icon(i, px, color)) else {
+        return;
+    };
     let n = GetMenuItemCount(menu);
     if n > 0 {
-        let mii = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bmp, ..Default::default() };
+        let mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            hbmpItem: bmp,
+            ..Default::default()
+        };
         let _ = SetMenuItemInfoW(menu, (n - 1) as u32, true, &mii);
     }
 }
@@ -679,26 +763,42 @@ impl Ui {
 
     fn install(&self, client: Client, gen: u32) {
         // Frames go through the channel to the decoder thread (decoding must not run on udp-rx).
-        let Client { info, input, stats, audio, frames, frame_sink: _, events, closer } = client;
+        let Client {
+            info,
+            input,
+            stats,
+            audio,
+            frames,
+            frame_sink: _,
+            events,
+            closer,
+        } = client;
         {
             let shared = self.shared.clone();
             let hwnd = self.hwnd.0 as isize;
-            let _ = std::thread::Builder::new().name("events".into()).spawn(move || {
-                while let Ok(ev) = events.recv() {
-                    shared.events.lock().unwrap().push_back((gen, ev));
-                    post(hwnd, WM_APP_EVENTS, 0);
-                }
-            });
+            let _ = std::thread::Builder::new()
+                .name("events".into())
+                .spawn(move || {
+                    while let Ok(ev) = events.recv() {
+                        shared.events.lock().unwrap().push_back((gen, ev));
+                        post(hwnd, WM_APP_EVENTS, 0);
+                    }
+                });
         }
         // Ctrl<->Command only applies to a Mac host.
         input.swap_ctrl_cmd.store(
             self.req.borrow().settings.swap_ctrl_cmd && info.host_os == crate::proto::OS_MAC,
             Relaxed,
         );
+        let pyrowave_gpu = self.req.borrow().settings.codec
+            == crate::config::CodecPref::PyroWaveGpu
+            || info.pyrowave_gpu;
         let _ = self.streams.send(Stream {
             frames,
             video: (info.width, info.height),
             hevc: info.hevc,
+            pyrowave: info.pyrowave,
+            pyrowave_gpu,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -733,7 +833,13 @@ impl Ui {
             self.last_privacy_rev.set(rev);
             input.sync_privacy_image();
         }
-        *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
+        *self.conn.borrow_mut() = Some(Conn {
+            gen,
+            info,
+            input,
+            stats,
+            _closer: closer,
+        });
         self.sync_local_files_if_needed();
         self.refresh_cursor();
         self.update_title();
@@ -766,11 +872,19 @@ impl Ui {
             params.chroma_444 = false;
             super::log_crumb(&format!(
                 "4:4:4 not requested: {} ({})",
-                if self.no_444.get() { "failed earlier in this window" } else { "this GPU can't" },
+                if self.no_444.get() {
+                    "failed earlier in this window"
+                } else {
+                    "this GPU can't"
+                },
                 super::d3d11va::describe_444()
             ));
         }
-        if params.chroma_444 && req.hevc_available && req.settings.codec != crate::config::CodecPref::H264 {
+        if params.chroma_444
+            && !params.pyrowave
+            && req.hevc_available
+            && req.settings.codec != crate::config::CodecPref::H264
+        {
             params.hevc = true;
         }
         if !params.hevc {
@@ -789,33 +903,35 @@ impl Ui {
         self.pending.set(true);
         let shared = self.shared.clone();
         let hwnd = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new().name("connect".into()).spawn(move || {
-            let mut result = Err(String::from("cancelled"));
-            for i in 0..tries {
-                if i > 0 {
-                    std::thread::sleep(Duration::from_millis(1000));
-                }
-                if shared.quit.load(Relaxed) {
-                    break;
-                }
-                match crate::net::connect(&req.addr, req.port, &params) {
-                    Ok(c) => {
-                        result = Ok(c);
+        let _ = std::thread::Builder::new()
+            .name("connect".into())
+            .spawn(move || {
+                let mut result = Err(String::from("cancelled"));
+                for i in 0..tries {
+                    if i > 0 {
+                        std::thread::sleep(Duration::from_millis(1000));
+                    }
+                    if shared.quit.load(Relaxed) {
                         break;
                     }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        let permanent = msg.contains("密码") || msg.contains("版本");
-                        result = Err(msg);
-                        if permanent {
+                    match crate::net::connect(&req.addr, req.port, &params) {
+                        Ok(c) => {
+                            result = Ok(c);
                             break;
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let permanent = msg.contains("密码") || msg.contains("版本");
+                            result = Err(msg);
+                            if permanent {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            *shared.connected.lock().unwrap() = Some((gen, result));
-            post(hwnd, WM_APP_CONNECTED, 0);
-        });
+                *shared.connected.lock().unwrap() = Some((gen, result));
+                post(hwnd, WM_APP_CONNECTED, 0);
+            });
     }
 
     /// Applies changed stream settings: the host restarts capture/encoding with them.
@@ -830,7 +946,9 @@ impl Ui {
     }
 
     fn on_connected(&self) {
-        let Some((gen, result)) = self.shared.connected.lock().unwrap().take() else { return };
+        let Some((gen, result)) = self.shared.connected.lock().unwrap().take() else {
+            return;
+        };
         if gen != self.gen.get() {
             return;
         }
@@ -848,7 +966,12 @@ impl Ui {
                 *self.lost.borrow_mut() = None;
                 if self.reverting.replace(false) {
                     self.set_notice("新设置无法生效，已恢复原设置");
-                } else if self.notice.borrow().as_ref().is_some_and(|(n, _)| n.starts_with("正在") || n.starts_with("连接中断")) {
+                } else if self
+                    .notice
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(n, _)| n.starts_with("正在") || n.starts_with("连接中断"))
+                {
                     self.clear_notice();
                 }
             }
@@ -899,12 +1022,20 @@ impl Ui {
         let why = host_error.map_or(why, |(_, text)| text);
         // A network hiccup or the Mac restarting capture: reconnect in place, but not in a loop.
         let now = Instant::now();
-        if self.last_auto.get().is_some_and(|t| now - t < Duration::from_secs(10)) {
+        if self
+            .last_auto
+            .get()
+            .is_some_and(|t| now - t < Duration::from_secs(10))
+        {
             return self.fail(format!("连接已断开：{why}"));
         }
         self.last_auto.set(Some(now));
         self.drop_conn();
-        self.set_notice(&if retry { format!("连接中断，正在重连…（{why}）") } else { "连接中断，正在重连…".to_string() });
+        self.set_notice(&if retry {
+            format!("连接中断，正在重连…（{why}）")
+        } else {
+            "连接中断，正在重连…".to_string()
+        });
         *self.lost.borrow_mut() = Some(why);
         self.start_connect(3);
     }
@@ -923,10 +1054,23 @@ impl Ui {
                 continue; // from a connection we already replaced
             }
             match ev {
-                Event::CursorShape { id, hot_x, hot_y, w, h, bgra } => {
+                Event::CursorShape {
+                    id,
+                    hot_x,
+                    hot_y,
+                    w,
+                    h,
+                    bgra,
+                } => {
                     self.cursors.borrow_mut().add(
                         id,
-                        Shape { w: w as u32, h: h as u32, hot_x: hot_x as u32, hot_y: hot_y as u32, bgra },
+                        Shape {
+                            w: w as u32,
+                            h: h as u32,
+                            hot_x: hot_x as u32,
+                            hot_y: hot_y as u32,
+                            bgra,
+                        },
                     );
                     self.cursor_id.set(id);
                     self.refresh_cursor();
@@ -938,7 +1082,9 @@ impl Ui {
                     }
                 }
                 Event::Clipboard(text) => {
-                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+                    self.file_jobs
+                        .borrow_mut()
+                        .retain(|j| !matches!(j, FileJob::Offer(_)));
                     self.ole_clip.invalidate();
                     if let Some(seq) = clipboard::set_text(self.hwnd, &text) {
                         self.clip_seq.set(seq);
@@ -951,12 +1097,23 @@ impl Ui {
                     // Live target_fps / target_kbps are already stored atomically on Stats by tcp-rx.
                 }
                 Event::Bye(code) => self.bye.set(Some(code)),
-                Event::HostError { retry, text } => *self.host_error.borrow_mut() = Some((retry, text)),
-                Event::SecureDesktop(true) => self.set_notice(crate::session::SECURE_DESKTOP_NOTICE),
+                Event::HostError { retry, text } => {
+                    *self.host_error.borrow_mut() = Some((retry, text))
+                }
+                Event::SecureDesktop(true) => {
+                    self.set_notice(crate::session::SECURE_DESKTOP_NOTICE)
+                }
                 Event::SecureDesktop(false) => {}
-                Event::InputBlocked(Some(app)) => self.set_notice(&crate::session::input_blocked_notice(&app)),
+                Event::InputBlocked(Some(app)) => {
+                    self.set_notice(&crate::session::input_blocked_notice(&app))
+                }
                 Event::InputBlocked(None) => {
-                    if self.notice.borrow().as_ref().is_some_and(|(n, _)| n.contains("Windows 拦下了远程的鼠标键盘")) {
+                    if self
+                        .notice
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(n, _)| n.contains("Windows 拦下了远程的鼠标键盘"))
+                    {
                         self.clear_notice();
                     }
                 }
@@ -994,7 +1151,12 @@ impl Ui {
 
     /// Runs `job` on the file connection, opening it first if need be (off the UI thread).
     fn file_job(&self, job: FileJob) {
-        let Some((gen, addr, token)) = self.conn.borrow().as_ref().map(|c| (c.gen, c.info.addr, c.info.token)) else {
+        let Some((gen, addr, token)) = self
+            .conn
+            .borrow()
+            .as_ref()
+            .map(|c| (c.gen, c.info.addr, c.info.token))
+        else {
             return self.set_notice("未连接，无法传输文件");
         };
         if let Some((g, link)) = self.files.borrow().as_ref() {
@@ -1007,24 +1169,28 @@ impl Ui {
             return;
         }
         let (shared, hwnd) = (self.shared.clone(), self.hwnd.0 as isize);
-        let _ = std::thread::Builder::new().name("files-connect".into()).spawn(move || {
-            let s2 = shared.clone();
-            let ev: crate::files::EventFn = Arc::new(move |e| {
-                s2.file_events.lock().unwrap().push_back(e);
-                post(hwnd, WM_APP_FILE_EVENTS, 0);
+        let _ = std::thread::Builder::new()
+            .name("files-connect".into())
+            .spawn(move || {
+                let s2 = shared.clone();
+                let ev: crate::files::EventFn = Arc::new(move |e| {
+                    s2.file_events.lock().unwrap().push_back(e);
+                    post(hwnd, WM_APP_FILE_EVENTS, 0);
+                });
+                let dest: crate::files::DestFn = Arc::new(|p| match p {
+                    crate::files::Purpose::Save => shell::downloads(None),
+                    p => crate::files::default_dest(p),
+                });
+                let r = FileLink::connect(addr, token, dest, ev).map_err(|e| format!("{e:#}"));
+                *shared.files_link.lock().unwrap() = Some((gen, r));
+                post(hwnd, WM_APP_FILES, 0);
             });
-            let dest: crate::files::DestFn = Arc::new(|p| match p {
-                crate::files::Purpose::Save => shell::downloads(None),
-                p => crate::files::default_dest(p),
-            });
-            let r = FileLink::connect(addr, token, dest, ev).map_err(|e| format!("{e:#}"));
-            *shared.files_link.lock().unwrap() = Some((gen, r));
-            post(hwnd, WM_APP_FILES, 0);
-        });
     }
 
     fn on_files_link(&self) {
-        let Some((gen, r)) = self.shared.files_link.lock().unwrap().take() else { return };
+        let Some((gen, r)) = self.shared.files_link.lock().unwrap().take() else {
+            return;
+        };
         self.files_connecting.set(false);
         let jobs: Vec<FileJob> = self.file_jobs.borrow_mut().drain(..).collect();
         let current = self.conn.borrow().as_ref().map(|c| c.gen) == Some(gen);
@@ -1068,7 +1234,8 @@ impl Ui {
                 }
             }
             FileJob::Offer(clip) => {
-                self.ole_clip.offer(clip, super::clipfiles::ClipLink::Ready(link.clone()));
+                self.ole_clip
+                    .offer(clip, super::clipfiles::ClipLink::Ready(link.clone()));
             }
             FileJob::Pull => {
                 if let Some(i) = self.input() {
@@ -1081,13 +1248,24 @@ impl Ui {
                 // Popup menus and this window follow the title bar's appearance.
                 let dark = !chrome::title_light();
                 chrome::prepare_menu(false, 96);
-                let host = self.conn.borrow().as_ref().map(|c| c.info.host_name.clone()).unwrap_or_default();
+                let host = self
+                    .conn
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.info.host_name.clone())
+                    .unwrap_or_default();
                 let notice = Box::new(|label: String| {
                     if let Some(ui) = ui() {
                         ui.set_notice(&format!("正在请对方发送{label}…"));
                     }
                 });
-                super::browse::open(self.hwnd, link.clone(), &format!("从「{host}」下载"), dark, notice);
+                super::browse::open(
+                    self.hwnd,
+                    link.clone(),
+                    &format!("从「{host}」下载"),
+                    dark,
+                    notice,
+                );
             }
         }
     }
@@ -1105,11 +1283,18 @@ impl Ui {
     /// Files were copied on the host: offered on this PC's clipboard (pasted on demand), or
     /// withdrawn when `clip.tops` is empty.
     fn on_host_copied(&self, clip: crate::files::ClipFiles) {
-        let on = self.conn.borrow().as_ref().is_some_and(|c| c.info.file_clip) && self.req.borrow().settings.clipboard;
+        let on = self
+            .conn
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.info.file_clip)
+            && self.req.borrow().settings.clipboard;
         if !on {
             return;
         }
-        self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+        self.file_jobs
+            .borrow_mut()
+            .retain(|j| !matches!(j, FileJob::Offer(_)));
         if clip.tops.is_empty() {
             self.ole_clip.withdraw();
         } else {
@@ -1156,7 +1341,13 @@ impl Ui {
             if let Some(m) = e.message().filter(|_| !e.is_progress()) {
                 self.set_notice(&m);
             }
-            if let FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. } = &e {
+            if let FileEvent::Done {
+                dir: Dir::Recv,
+                purpose: Purpose::Save,
+                items,
+                ..
+            } = &e
+            {
                 // In fullscreen Explorer would cover the session; the notice says where they are.
                 if let (Some(p), false) = (items.first(), self.fullscreen()) {
                     shell::reveal(p);
@@ -1176,17 +1367,19 @@ impl Ui {
         let notices = self.clip_notices.clone();
         let rev = self.ctl.privacy_image_rev.clone();
         let hwnd = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new().name("privacy-image".into()).spawn(move || {
-            let msg = match uulan_ui::set_privacy_image_file(&p) {
-                Ok(()) => {
-                    rev.fetch_add(1, Relaxed);
-                    "隐私屏图片已更新（开启隐私屏时将在对方电脑显示）".to_string()
-                }
-                Err(e) => e,
-            };
-            notices.lock().unwrap().push_back(msg);
-            post(hwnd, WM_APP_CLIP_NOTICE, 0);
-        });
+        let _ = std::thread::Builder::new()
+            .name("privacy-image".into())
+            .spawn(move || {
+                let msg = match uulan_ui::set_privacy_image_file(&p) {
+                    Ok(()) => {
+                        rev.fetch_add(1, Relaxed);
+                        "隐私屏图片已更新（开启隐私屏时将在对方电脑显示）".to_string()
+                    }
+                    Err(e) => e,
+                };
+                notices.lock().unwrap().push_back(msg);
+                post(hwnd, WM_APP_CLIP_NOTICE, 0);
+            });
     }
 
     fn pick_and_send(&self, folders: bool) {
@@ -1237,7 +1430,11 @@ impl Ui {
         if super::clipfiles::is_our_seq(seq) {
             return;
         }
-        let bidir = self.conn.borrow().as_ref().is_some_and(|c| c.info.clipboard && c.info.file_clip_bidir);
+        let bidir = self
+            .conn
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.info.clipboard && c.info.file_clip_bidir);
         if !bidir || !self.req.borrow().settings.clipboard || !clipboard::has_files() {
             return;
         }
@@ -1263,11 +1460,9 @@ impl Ui {
             return; // our own write
         }
         self.clip_seq.set(seq);
-        let (clip_on, bidir) = self
-            .conn
-            .borrow()
-            .as_ref()
-            .map_or((false, false), |c| (c.info.clipboard, c.info.file_clip_bidir));
+        let (clip_on, bidir) = self.conn.borrow().as_ref().map_or((false, false), |c| {
+            (c.info.clipboard, c.info.file_clip_bidir)
+        });
         let enabled = clip_on && self.req.borrow().settings.clipboard;
         if !enabled {
             return;
@@ -1304,7 +1499,10 @@ impl Ui {
         unsafe {
             let _ = GetClientRect(self.video_wnd, &mut rc);
         }
-        ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32)
+        (
+            (rc.right - rc.left).max(0) as u32,
+            (rc.bottom - rc.top).max(0) as u32,
+        )
     }
 
     fn scale(&self) -> f32 {
@@ -1329,7 +1527,11 @@ impl Ui {
     fn current_cursor(&self) -> HCURSOR {
         // Hidden only when the host draws it into the video: hosts that can't keep sending pointer
         // shapes, and hiding ours then would leave no pointer at all. Game mode locks the mouse.
-        let in_video = self.conn.borrow().as_ref().is_some_and(|c| c.info.cursor_in_video);
+        let in_video = self
+            .conn
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.info.cursor_in_video);
         if self.game.get() || in_video {
             return HCURSOR::default();
         }
@@ -1337,7 +1539,10 @@ impl Ui {
         if id == 0 {
             return self.arrow;
         }
-        self.cursors.borrow_mut().get(id, self.cursor_scale()).unwrap_or(self.arrow)
+        self.cursors
+            .borrow_mut()
+            .get(id, self.cursor_scale())
+            .unwrap_or(self.arrow)
     }
 
     fn cursor_inside(&self) -> bool {
@@ -1416,28 +1621,47 @@ impl Ui {
 
     fn clip(&self) {
         unsafe {
-            if !self.game.get() || GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd).as_bool() {
+            if !self.game.get()
+                || GetForegroundWindow() != self.hwnd
+                || IsIconic(self.hwnd).as_bool()
+            {
                 return;
             }
             let mut rc = RECT::default();
             let _ = GetClientRect(self.video_wnd, &mut rc);
-            let mut tl = POINT { x: rc.left, y: rc.top };
-            let mut br = POINT { x: rc.right, y: rc.bottom };
+            let mut tl = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            let mut br = POINT {
+                x: rc.right,
+                y: rc.bottom,
+            };
             let _ = ClientToScreen(self.video_wnd, &mut tl);
             let _ = ClientToScreen(self.video_wnd, &mut br);
-            let r = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+            let r = RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            };
             let _ = ClipCursor(Some(&r));
         }
     }
 
     fn toggle_game(&self) {
+        self.close_latency_pop();
         let on = !self.game.get();
         self.game.set(on);
         unsafe {
             let rid = RAWINPUTDEVICE {
                 usUsagePage: 1, // generic desktop
                 usUsage: 2,     // mouse
-                dwFlags: if on { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
+                dwFlags: if on {
+                    RAWINPUTDEVICE_FLAGS(0)
+                } else {
+                    RIDEV_REMOVE
+                },
                 hwndTarget: if on { self.hwnd } else { HWND::default() },
             };
             let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
@@ -1495,16 +1719,23 @@ impl Ui {
     }
 
     fn toggle_fullscreen(&self) {
+        self.close_latency_pop();
         unsafe {
             let hwnd = self.hwnd;
             match self.saved.take() {
                 None => {
-                    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                    let mut wp = WINDOWPLACEMENT {
+                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
                     let _ = GetWindowPlacement(hwnd, &mut wp);
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     self.saved.set(Some((style, wp)));
                     let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
                     let _ = GetMonitorInfoW(mon, &mut mi);
                     let r = mi.rcMonitor;
                     SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
@@ -1531,7 +1762,11 @@ impl Ui {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOOWNERZORDER
+                            | SWP_FRAMECHANGED,
                     );
                 }
             }
@@ -1564,25 +1799,97 @@ impl Ui {
         let Some(c) = conn.as_ref() else { return };
         let s = c.stats.take();
         let i = &c.info;
-        let codec = match (i.hevc, i.chroma_444) {
-            (true, true) => "HEVC 4:4:4",
-            (true, false) => "HEVC",
-            (false, true) => "H.264 4:4:4",
-            (false, false) => "H.264",
+        let codec = if i.pyrowave {
+            if i.pyrowave_gpu {
+                "PyroWave GPU"
+            } else {
+                "PyroWave"
+            }
+        } else {
+            match (i.hevc, i.chroma_444) {
+                (true, true) => "HEVC 4:4:4",
+                (true, false) => "HEVC",
+                (false, true) => "H.264 4:4:4",
+                (false, false) => "H.264",
+            }
         };
         let ss = self.shared.stream_size.load(Relaxed);
-        let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
+        let (sw, sh) = if ss != 0 {
+            ((ss >> 32) as u32, ss as u32)
+        } else {
+            (i.width, i.height)
+        };
         let mbps = s.bytes as f64 * 8.0 / 1e6;
-        let tgt_fps = if s.target_fps > 0 { s.target_fps } else { i.fps };
+        let tgt_fps = if s.target_fps > 0 {
+            s.target_fps
+        } else {
+            i.fps
+        };
         let fps_tag = if tgt_fps != i.fps {
             format!("{}/{} fps", s.rendered, tgt_fps)
         } else {
             format!("{} fps", s.rendered)
         };
-        *self.stats_short.borrow_mut() = format!(
-            "{}×{} {}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
-            sw, sh, codec, fps_tag, s.latency_avg_ms, mbps
-        );
+        let enc = s.encode_avg_ms;
+        let xfer = s.transfer_avg_ms;
+        let dec = s.decode_stage_ms();
+        let ren = s.present_avg_ms;
+        let (total_ms, lat_full, lat_short) = if s.has_host_timing {
+            let total = s.pipeline_latency_ms();
+            (
+                total,
+                format!("延迟 {total:.1} ms (编{enc:.1} 传{xfer:.1} 解{dec:.1} 显{ren:.1})"),
+                format!("延迟 {total:.1} ms"),
+            )
+        } else if s.latency_avg_ms > 0.0 {
+            (
+                s.latency_avg_ms,
+                format!(
+                    "延迟 {:.1} ms (传{xfer:.1} 解{dec:.1} 显{ren:.1})",
+                    s.latency_avg_ms
+                ),
+                format!("延迟 {:.1} ms", s.latency_avg_ms),
+            )
+        } else {
+            let partial = xfer + dec + ren;
+            (
+                partial,
+                format!("延迟 {partial:.1} ms (传{xfer:.1} 解{dec:.1} 显{ren:.1})"),
+                format!("延迟 {partial:.1} ms"),
+            )
+        };
+        let decoder_label = self.shared.decoder_name.lock().unwrap().clone();
+        let vsync = self.req.borrow().settings.vsync;
+        *self.stats_bar.borrow_mut() = chrome::StatsBar {
+            prefix: format!("{sw}×{sh} {codec}  ·  {fps_tag}  ·  "),
+            lat_full,
+            lat_short,
+            suffix: format!("  ·  {mbps:.0} Mbit/s"),
+        };
+        self.set_latency_detail(latency_pop::LatencyDetail {
+            has_host_timing: s.has_host_timing,
+            total_ms,
+            encode_ms: enc,
+            transfer_ms: xfer,
+            tx_queue_ms: s.tx_queue_avg_ms,
+            tx_pace_ms: s.tx_pace_avg_ms,
+            rtt_ms: s.rtt_ms,
+            reasm_ms: s.reasm_avg_ms,
+            decode_total_ms: dec,
+            dec_queue_ms: s.queue_avg_ms,
+            dec_exec_ms: s.decode_avg_ms,
+            present_ms: ren,
+            cap_wait_ms: s.cap_wait_avg_ms,
+            e2e_avg_ms: s.latency_avg_ms,
+            latency_max_ms: s.latency_max_ms,
+            codec_label: codec.to_string(),
+            decoder_label,
+            vsync,
+            fps_tag,
+            mbps,
+            nacks: s.nacks,
+            dropped: s.dropped,
+        });
     }
 
     fn host_name(&self) -> String {
@@ -1620,10 +1927,11 @@ impl Ui {
         self.update_bar();
     }
 
-    /// Title bar, fullscreen edge tab and notice toast.
+    /// Title bar, fullscreen edge tab, latency breakdown dropdown and notice toast.
     fn update_bar(&self) {
         self.invalidate_title();
         self.update_edge();
+        self.update_latency_pop();
         self.update_toast();
         self.update_xfer();
     }
@@ -1633,7 +1941,10 @@ impl Ui {
     fn ui_stream(&self) -> Option<session_ui::Stream> {
         let dec = self.shared.decoder_name.lock().unwrap().clone();
         let dec = (!dec.is_empty()).then_some(dec);
-        self.conn.borrow().as_ref().map(|c| session_ui::Stream::from_info(&c.info, dec))
+        self.conn
+            .borrow()
+            .as_ref()
+            .map(|c| session_ui::Stream::from_info(&c.info, dec))
     }
 
     fn with_ui_state<R>(&self, f: impl FnOnce(&session_ui::State<'_>) -> R) -> R {
@@ -1670,7 +1981,13 @@ impl Ui {
         } else {
             self.title_button_rect(Btn::Tool(Tool::More))
         };
-        self.popup_menu(MenuKind::Full, POINT { x: anchor.left, y: anchor.bottom + 2 });
+        self.popup_menu(
+            MenuKind::Full,
+            POINT {
+                x: anchor.left,
+                y: anchor.bottom + 2,
+            },
+        );
     }
 
     fn build_menu(&self, kind: MenuKind) -> Option<HMENU> {
@@ -1689,7 +2006,10 @@ impl Ui {
 
     /// `right`: the menu's right edge at `pt` (it opens to the left).
     pub(super) fn popup_menu_aligned(&self, kind: MenuKind, pt: POINT, right: bool) {
-        let Some(menu) = self.build_menu(kind) else { return };
+        self.close_latency_pop();
+        let Some(menu) = self.build_menu(kind) else {
+            return;
+        };
         unsafe {
             // Keys typed while the menu is open belong to the menu, not the remote host.
             self.menu_open.set(true);
@@ -1697,7 +2017,10 @@ impl Ui {
             let _ = SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN | if right { TPM_RIGHTALIGN } else { TPM_LEFTALIGN },
+                TPM_RETURNCMD
+                    | TPM_NONOTIFY
+                    | TPM_TOPALIGN
+                    | if right { TPM_RIGHTALIGN } else { TPM_LEFTALIGN },
                 pt.x,
                 pt.y,
                 0,
@@ -1716,7 +2039,11 @@ impl Ui {
     }
 
     fn run_cmd(&self, cmd: Cmd) {
-        let conn_info = self.conn.borrow().as_ref().map(|c| (c.info.host_os, c.info.displays.clone()));
+        let conn_info = self
+            .conn
+            .borrow()
+            .as_ref()
+            .map(|c| (c.info.host_os, c.info.displays.clone()));
         let mut reconnect = false;
         {
             let mut r = self.req.borrow_mut();
@@ -1728,9 +2055,10 @@ impl Ui {
                     Cmd::SwapCtrlCmd => {
                         if let Some(c) = self.conn.borrow().as_ref() {
                             c.input.release_all();
-                            c.input
-                                .swap_ctrl_cmd
-                                .store(r.settings.swap_ctrl_cmd && c.info.host_os == crate::proto::OS_MAC, Relaxed);
+                            c.input.swap_ctrl_cmd.store(
+                                r.settings.swap_ctrl_cmd && c.info.host_os == crate::proto::OS_MAC,
+                                Relaxed,
+                            );
                         }
                     }
                     Cmd::Vsync => self.shared.vsync.store(r.settings.vsync, Relaxed),
@@ -1770,7 +2098,11 @@ impl Ui {
                 if let Some(i) = self.input() {
                     let mut p = self.privacy.get();
                     use crate::proto::{PRIVACY_MODE_COVER, PRIVACY_MODE_DISPLAYS_OFF};
-                    let mode = if cmd == Cmd::DisplayOff { PRIVACY_MODE_DISPLAYS_OFF } else { PRIVACY_MODE_COVER };
+                    let mode = if cmd == Cmd::DisplayOff {
+                        PRIVACY_MODE_DISPLAYS_OFF
+                    } else {
+                        PRIVACY_MODE_COVER
+                    };
                     let (send, note) = p.toggle(mode);
                     self.privacy.set(p);
                     self.set_notice(note);
@@ -1826,7 +2158,17 @@ impl Ui {
     fn resync_mods() {
         let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0;
         let mut m = 0u8;
-        for (i, vk) in [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT].into_iter().enumerate() {
+        for (i, vk) in [
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LSHIFT,
+            VK_RSHIFT,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if down(vk) {
                 m |= 1 << i;
             }
@@ -1937,7 +2279,10 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     if code == HC_ACTION as i32 {
         track_mods(&*(lparam.0 as *const KBDLLHOOKSTRUCT));
         if let Some(ui) = ui() {
-            if !ui.menu_open.get() && GetForegroundWindow() == ui.hwnd && !IsIconic(ui.hwnd).as_bool() {
+            if !ui.menu_open.get()
+                && GetForegroundWindow() == ui.hwnd
+                && !IsIconic(ui.hwnd).as_bool()
+            {
                 let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 if ui.on_key(k) {
                     return LRESULT(1);
@@ -1948,7 +2293,12 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn bar_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let _cb = CbGuard::enter(2, hwnd, msg, wparam.0, lparam.0 as usize);
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -1969,7 +2319,12 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-unsafe extern "system" fn edge_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn edge_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let _cb = CbGuard::enter(5, hwnd, msg, wparam.0, lparam.0 as usize);
     let Some(ui) = ui().filter(|u| u.edge == hwnd) else {
         if msg == WM_PAINT {
@@ -2000,14 +2355,20 @@ unsafe extern "system" fn edge_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 }
 
 /// The video child: swap chain target and everything the mouse does to the Mac.
-unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn video_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let _cb = CbGuard::enter(4, hwnd, msg, wparam.0, lparam.0 as usize);
     let Some(ui) = ui().filter(|u| u.video_wnd == hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
     match msg {
         WM_SIZE => {
-            ui.shared.set_size(lo(lparam) as u16 as u32, hi(lparam) as u16 as u32);
+            ui.shared
+                .set_size(lo(lparam) as u16 as u32, hi(lparam) as u16 as u32);
             ui.refresh_cursor();
             if wparam.0 as u32 != SIZE_MINIMIZED {
                 // Report the new video area once the drag settles; the host re-sizes the stream to it.
@@ -2038,14 +2399,23 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            if msg == WM_LBUTTONDOWN {
+                ui.close_latency_pop();
+            }
             ui.button(0, msg == WM_LBUTTONDOWN, lparam);
             LRESULT(0)
         }
         WM_RBUTTONDOWN | WM_RBUTTONUP => {
+            if msg == WM_RBUTTONDOWN {
+                ui.close_latency_pop();
+            }
             ui.button(1, msg == WM_RBUTTONDOWN, lparam);
             LRESULT(0)
         }
         WM_MBUTTONDOWN | WM_MBUTTONUP => {
+            if msg == WM_MBUTTONDOWN {
+                ui.close_latency_pop();
+            }
             ui.button(2, msg == WM_MBUTTONDOWN, lparam);
             LRESULT(0)
         }
@@ -2088,7 +2458,11 @@ fn notice_time(text: &str) -> Duration {
 fn track_leave(hwnd: HWND, nonclient: bool) {
     let mut tme = TRACKMOUSEEVENT {
         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: if nonclient { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE },
+        dwFlags: if nonclient {
+            TME_LEAVE | TME_NONCLIENT
+        } else {
+            TME_LEAVE
+        },
         hwndTrack: hwnd,
         dwHoverTime: 0,
     };
@@ -2121,7 +2495,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let top = (*p).rgrc[0].top;
             let r = DefWindowProcW(hwnd, msg, wparam, lparam);
             // Maximized windows hang over the screen edge by the frame thickness.
-            (*p).rgrc[0].top = top + if IsZoomed(hwnd).as_bool() { ui.frame_thickness() } else { 0 };
+            (*p).rgrc[0].top = top
+                + if IsZoomed(hwnd).as_bool() {
+                    ui.frame_thickness()
+                } else {
+                    0
+                };
             r
         }
         WM_NCHITTEST if !ui.fullscreen() => {
@@ -2129,7 +2508,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if def.0 as u32 != HTCLIENT {
                 return def;
             }
-            let mut p = POINT { x: lo(lparam), y: hi(lparam) };
+            let mut p = POINT {
+                x: lo(lparam),
+                y: hi(lparam),
+            };
             let _ = ScreenToClient(hwnd, &mut p);
             let f = ui.frame_thickness();
             if !IsZoomed(hwnd).as_bool() && p.y < f {
@@ -2166,6 +2548,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ui.invalidate_title();
             if active {
                 ui.sync_local_files_if_needed();
+            } else {
+                ui.close_latency_pop();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -2206,6 +2590,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let hit = ui.title_hit(lo(lparam), hi(lparam));
+            if hit != Some(Btn::Latency) {
+                ui.close_latency_pop();
+            }
             ui.title_press.set(hit);
             if hit.is_some() {
                 SetCapture(hwnd);
@@ -2228,9 +2615,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         // Caption buttons: handled here so DefWindowProc never draws classic ones.
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption_btn(wparam.0 as u32).is_some() => {
+            ui.close_latency_pop();
             ui.title_press.set(caption_btn(wparam.0 as u32));
             ui.invalidate_title();
             LRESULT(0)
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+            ui.close_latency_pop();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCLBUTTONUP if caption_btn(wparam.0 as u32).is_some() => {
             let b = caption_btn(wparam.0 as u32).unwrap();
@@ -2282,6 +2674,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_ACTIVATEAPP => {
             if wparam.0 == 0 {
+                ui.close_latency_pop();
                 ui.focus_lost();
             }
             LRESULT(0)
@@ -2315,7 +2708,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         i.sync_privacy_image();
                     }
                 }
-                let expired = ui.notice.borrow().as_ref().is_some_and(|(n, t)| t.elapsed() > notice_time(n));
+                let expired = ui
+                    .notice
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(n, t)| t.elapsed() > notice_time(n));
                 if expired && !ui.pending.get() {
                     ui.clear_notice();
                 }
@@ -2326,13 +2723,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETTINGCHANGE => {
             chrome::system_theme_changed();
             ui.invalidate_title();
+            ui.update_latency_pop();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
             let r = &*(lparam.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             let sc = ((wparam.0 & 0xFFFF) as f32 / 96.0).max(1.0);
             let old = ui.font.replace(make_font(sc));
+            let _ = DeleteObject(old);
+            let old = ui.bold_font.replace(make_bold_font(sc));
+            let _ = DeleteObject(old);
+            let old = ui.small_font.replace(make_small_font(sc));
             let _ = DeleteObject(old);
             let old = ui.glyph_font.replace(chrome::make_glyph_font(16.0 * sc));
             let _ = DeleteObject(old);
@@ -2340,6 +2750,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = DeleteObject(old);
             ui.bar_size.set((0, 0));
             ui.edge_shape.set((0, 0));
+            ui.reset_latency_pop_shape();
             ui.layout();
             ui.update_bar();
             LRESULT(0)

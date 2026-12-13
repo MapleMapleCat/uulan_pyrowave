@@ -43,7 +43,7 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc
+  --codec auto|h264|hevc|pyrowave|pyrowave-gpu
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -143,6 +143,10 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
+                    "pyrowave" | "pyrowave-cpu" | "pw" | "pw-cpu" => CodecPref::PyroWave,
+                    "pyrowave-gpu" | "pyrowave-vulkan" | "pw-gpu" | "pw-vk" => {
+                        CodecPref::PyroWaveGpu
+                    }
                     c => bail!("unknown codec {c}"),
                 }
             }
@@ -189,7 +193,12 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
         (None, None) => None,
         _ => bail!("--width and --height go together"),
     };
-    if s.fps == 0 || bitrate.is_some_and(|b| b < 500) {
+    let bad_bitrate = match bitrate {
+        Some(0) => true,
+        Some(b) if !s.codec.is_pyrowave() && b < 500 => true,
+        _ => false,
+    };
+    if s.fps == 0 || bad_bitrate {
         bail!("stream parameters out of range");
     }
     Ok(Some(Cli {
@@ -473,7 +482,17 @@ fn run_cli(cli: Cli) -> Result<()> {
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            if i.hevc { "HEVC" } else { "H.264" },
+            if i.pyrowave {
+                if i.pyrowave_gpu {
+                    "PyroWave (GPU)"
+                } else {
+                    "PyroWave (CPU)"
+                }
+            } else if i.hevc {
+                "HEVC"
+            } else {
+                "H.264"
+            },
             i.width,
             i.height,
             i.fps,

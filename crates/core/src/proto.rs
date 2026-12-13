@@ -2,7 +2,19 @@
 
 pub const VERSION: u16 = 2;
 pub const MAGIC: u16 = 0x4C53;
+/// Baseline video fragment payload size (safe for legacy peers and pre-PMTUD startup).
 pub const MAX_PAYLOAD: usize = 1376;
+/// Common UDP header (8 B) + video fragment header (16 B).
+pub const VIDEO_HEADER: usize = 24;
+/// Baseline UDP datagram payload size (24 B video header + 1376 B video payload = 1400 B).
+pub const BASE_UDP_PAYLOAD: usize = VIDEO_HEADER + MAX_PAYLOAD;
+/// Maximum UDP datagram payload probed/accepted via DPLPMTUD (16384 B IPv4 MTU - 28 B IPv4/UDP).
+/// Covers standard 1500 Ethernet/Wi-Fi, 4088/9000 Jumbo Frames, and 16K Thunderbolt/loopback.
+pub const PMTUD_MAX_UDP_PAYLOAD: usize = 16_356;
+/// Maximum single-fragment video payload allowed when DPLPMTUD discovers a larger path MTU.
+pub const PMTUD_MAX_VIDEO_PAYLOAD: usize = PMTUD_MAX_UDP_PAYLOAD - VIDEO_HEADER;
+/// Minimum U_MTU_PROBE / U_MTU_ACK UDP payload length: 8 B header + u32 probe_id + u16 udp_len.
+pub const MTU_PROBE_HDR: usize = 14;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;
@@ -179,6 +191,55 @@ pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_MOUSE_REL: u8 = 0x17;
 pub const U_AUDIO: u8 = 0x18;
 pub const U_TELEMETRY: u8 = 0x19;
+/// Host -> client DPLPMTUD probe: u32 probe_id, u16 udp_len, zero-padded to `udp_len` bytes total
+/// UDP payload (sent with DF=1). Silently ignored by legacy viewers.
+pub const U_MTU_PROBE: u8 = 0x1A;
+/// Client -> host DPLPMTUD probe acknowledgement: u32 probe_id, u16 udp_len (14 B total).
+pub const U_MTU_ACK: u8 = 0x1B;
+/// Host -> client GF(256) Reed-Solomon FEC parity shard for a group of U_VIDEO fragments.
+/// Silently ignored by legacy viewers; only sent when viewer advertises `U_HELLO_F_FEC`.
+pub const U_FEC: u8 = 0x1C;
+/// Host -> client PyroWave block-aligned ALF packet carrying whole SequenceHeader / 32x32 blocks.
+/// Silently ignored by legacy viewers; only sent when viewer advertises `U_HELLO_F_PYROWAVE_ALF`.
+pub const U_PYRO_BLK: u8 = 0x1D;
+
+/// `U_HELLO` UDP header flags (ignored by legacy hosts).
+pub const U_HELLO_F_FEC: u8 = 1 << 0;
+pub const U_HELLO_F_PYROWAVE_ALF: u8 = 1 << 1;
+
+/// `U_VIDEO` UDP header flags.
+pub const VID_F_KEY: u8 = 1 << 0;
+/// This frame carries adaptive `U_FEC` parity shards (viewer grants a short grace window before NACK).
+pub const VID_F_FEC: u8 = 1 << 1;
+
+/// `U_FEC` UDP header (8 B) + FEC metadata header (24 B) = 32 B.
+pub const FEC_HEADER: usize = 32;
+/// Maximum data fragments per FEC group (keeps parity emission low-latency and `K + R <= 255`).
+pub const FEC_MAX_DATA_SHARDS: usize = 48;
+/// Maximum parity shards per FEC group.
+pub const FEC_MAX_PARITY_SHARDS: usize = 12;
+/// Maximum single-shard FEC payload length under PMTUD.
+pub const PMTUD_MAX_FEC_PAYLOAD: usize = PMTUD_MAX_UDP_PAYLOAD - FEC_HEADER;
+
+/// `U_PYRO_BLK` UDP header (8 B) + ALF metadata header (24 B) = 32 B.
+pub const PYRO_BLK_HEADER: usize = 32;
+/// Maximum single-packet PyroWave ALF payload length under PMTUD.
+pub const PMTUD_MAX_PYRO_PAYLOAD: usize = PMTUD_MAX_UDP_PAYLOAD - PYRO_BLK_HEADER;
+/// `U_PYRO_BLK` UDP header flags.
+pub const PYRO_F_KEY: u8 = 1 << 0;
+/// Packet contains critical Level 4 coarse blocks (and/or SequenceHeader); UEP-protected.
+pub const PYRO_F_CRITICAL: u8 = 1 << 1;
+/// Packet begins with the 8-byte PyroWave SequenceHeader.
+pub const PYRO_F_HAS_SEQ_HDR: u8 = 1 << 2;
+/// Frame also carries `U_FEC` parity shards (reserved/optional).
+pub const PYRO_F_FEC: u8 = 1 << 3;
+/// Every Level 4 critical block (`0..level4_end`) was emitted by the encoder, so the viewer can
+/// safely trigger `allow_partial` decode once `0..crit_pkts` and > 90% of blocks arrive.
+pub const PYRO_F_PARTIAL_OK: u8 = 1 << 4;
+
+/// U_HEARTBEAT flags bit0: payload carries 16-byte per-frame host timing trailer after frame_id:
+/// `u32 encode_us, u32 tx_queue_us, u32 tx_pace_us, u32 cap_wait_us` (`u32::MAX` = repeat frame).
+pub const HB_F_TIMING: u8 = 1 << 0;
 
 // LAN discovery (UDP, control port + 2)
 pub const D_REQUEST: u8 = 0x30;

@@ -1,0 +1,193 @@
+#version 450
+// PyroWave GPU 端 RDO 第一阶段：块级率失真聚合 + 128 桶拉格朗日斜率分桶统计。
+//
+// 流水线位置与核心职责：
+// - 位于编码端 `quant.comp` 之后、`rdo_finalize.comp` 之前；
+// - 将每个 32x32 宏观块内 16 个 8x8 槽位的 `SlotStats` 聚合成 q=0..15 的块级总字数（含块头与槽头开销）
+//   和总加权平方失真；
+// - 计算各量化档位相对 q=0 的边际拉格朗日斜率 λ = ΔD / ΔR，映射到 0..127 的 128 档对数桶号，
+//   并在 q=0..15 上做严格单调化；随后把每步码字节省量累加进 `bucket[128 × 16 subdivisions]`，
+//   同时在稀疏操作表 `rdo_ops` 中记录紧凑 2 B 操作项 `uint16_t((saving << 4) | quant)`。
+//
+// 工作组与调度映射：
+// - `local_size_x = 64`（要求 subgroup size >= 16），1D 调度 `dispatch(block_count, 1, 1)`；
+// - 每个 workgroup 负责 1 个 32x32 块：64 线程划为 4 组 `q_group`（0..3）× 16 个 8x8 槽位（`slot` 0..15），
+//   每个 16-lane 簇并行归约同一量化档 q 下 16 个槽位的 bit 成本与失真。
+//
+// Binding 与 Push Constants 布局：
+// - `binding=0`（slot_stats）：只读 `quant.comp` 产出的 64 B 单缓存行对齐统计块；
+// - `binding=1`（rdo_ops）：写出紧凑 2 B 稀疏操作表，按 `[mono_bucket][block_index]` 排布，
+//   元素布局 `bits[4..15]=saving（节省 32-bit 字数）, bits[0..3]=quant（目标量化档 1..15）`；
+// - `binding=2`（bucket）：128 桶 × 16 子区（共 2048 项）的字数节省直方图，通过 `atomicAdd` 累加；
+// - `binding=3`（consumed）：`consumed[0]` 原子累加全帧 q=0 基线码流总字数；
+// - Push Constants（RdoPush）：`block_count` 全帧 32x32 块总数、`shamt` 块号转 16 子区编号的右移位数、
+//   `per_subdivision` 每子区最大块数、`blocks_aligned` 对齐到 `16 * per_subdivision` 的行步长。
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x = 64) in;
+
+// 每 8x8 槽位的 64 B RD 统计块：words[0] 存 (num_planes<<16 | cost[0])，words[q] 存 (f16(dist[q])<<16 | cost[q])。
+struct SlotStats {
+    uint words[16];
+};
+
+layout(std430, binding = 0) readonly buffer SlotStatsBuf { SlotStats stats[]; } slot_stats;
+layout(std430, binding = 1) writeonly buffer RdoOps { uint16_t ops[]; } rdo_ops;
+layout(std430, binding = 2) buffer Bucket { uint bucket[]; } bucket;
+layout(std430, binding = 3) buffer Consumed { uint consumed[]; } consumed;
+layout(std430, binding = 6) readonly buffer BlockState { uint state[]; } block_state;
+
+layout(push_constant) uniform RdoPush {
+    uint block_count;     // 全帧有效 32x32 块总数
+    uint shamt;           // log2(per_subdivision)，用 `block_index >> shamt` 映射到 0..15 子区
+    uint per_subdivision; // 每个子区容纳的 32x32 块数量（2 的幂，用于并行细粒度切分）
+    uint blocks_aligned;  // 16 * per_subdivision，rdo_ops 中每个桶的行跨距
+} pc;
+
+// 块级聚合缓存：保存本 32x32 块在 q = 0..15 各档位下的 32-bit 总字数与总加权失真。
+shared uint s_words[16];
+shared float s_dist[16];
+
+// 将拉格朗日斜率 λ = (d - base_d) / (base_cost - cost)（每节省 1 个 32-bit 字引入的加权失真）
+// 对数映射到 0..127 的 128 档桶号：桶号越小代表“以极低失真省码字”，RDO 会优先裁切小桶号。
+uint distortion_to_bucket(float d, float cost, float base_d, float base_cost) {
+    if (cost == base_cost) {
+        return 0u;
+    }
+    float numerator = max(d - base_d, 0.0);
+    float denominator = base_cost - cost;
+    if (numerator <= 0.0 || denominator <= 0.0) {
+        return 0u;
+    }
+    // 以 0.5 档/倍频程量化 log2(λ)，偏移 60 覆盖足够宽的动态范围；+0.5 做四舍五入。
+    float index = 60.0 + 2.0 * log2(numerator / denominator);
+    return uint(max(index + 0.5, 0.0));
+}
+
+// 16-lane 子组并行单调化：保证 q = 0..15 的桶号严格递增（mono[q] >= mono[q-1] + 1）且上限不超过 127。
+// 严格递增确保同一块的不同量化档绝不会撞进同一桶的同一 `rdo_ops[bucket][block]` 槽位，与 CPU `make_monotonic` 数学等价。
+uint inclusive_max_clustered16(uint v, uint lane) {
+    // 为后续更高的档位预留递增空间，防止在 127 处饱和碰撞。
+    v = (lane < 16u) ? min(v, 128u - 16u + lane) : 0u;
+    for (uint step = 1u; step < 16u; step <<= 1u) {
+        uint up = subgroupShuffleUp(v, step) + step;
+        if (lane >= step && lane < 16u) {
+            v = max(v, up);
+        }
+    }
+    return min(v, 127u);
+}
+
+void main() {
+    uint block_index = gl_WorkGroupID.x;
+    // 增量判脏后仅 `UPDATE (1 / 3)` 块参与 RDO 码率分配；`SKIP (0)` 与 `CLEAR (2)` 直接跳过。
+    if ((block_state.state[block_index] & 1u) == 0u) {
+        return;
+    }
+    uint lid = gl_LocalInvocationIndex;
+    uint slot = lid & 15u;    // 0..15：32x32 块内的 8x8 槽位号
+    uint q_group = lid >> 4u; // 0..3：4 组线程交错处理 q = q_group, q_group+4, q_group+8, q_group+12
+
+    uint record = block_index * 16u + slot;
+    uint w0_slot = slot_stats.stats[record].words[0];
+    uint num_planes = w0_slot >> 16u;
+
+    // 1) 块级 RD 聚合：每个 16-lane 簇对同一量化档 q 下的 16 个 8x8 槽位求和。
+    //    若整组 16 个 8x8 槽全为零，跳过全部 SlotStats 访存与归约。
+    if (subgroupAll(num_planes == 0u)) {
+        if (slot == 0u) {
+            for (uint q = q_group; q < 16u; q += 4u) {
+                s_words[q] = 0u;
+                s_dist[q] = 0.0;
+            }
+        }
+    } else {
+        // 对 1..15 位平面的非空槽，整槽丢弃失真位于 words[num_planes] 高 16 位，缓存到寄存器复用。
+        float discard_dist = (num_planes > 0u && num_planes <= 15u)
+            ? unpackHalf2x16(slot_stats.stats[record].words[num_planes]).y
+            : 0.0;
+
+        for (uint q = q_group; q < 16u; q += 4u) {
+            uint cost = 0u;
+            float dist = 0.0;
+            if (num_planes != 0u) {
+                if (q == 0u) {
+                    // w0_slot 已在寄存器中，q=0 零额外访存（失真为 0）。
+                    cost = w0_slot & 0xffffu;
+                } else if (q < num_planes) {
+                    uint w = slot_stats.stats[record].words[q];
+                    cost = w & 0xffffu;
+                    dist = unpackHalf2x16(w).y;
+                } else {
+                    // q >= num_planes 时整槽系数全部被量化至 0，码字成本为 0，失真取整槽丢弃失真。
+                    dist = discard_dist;
+                }
+                if (cost != 0u) {
+                    // 每个活跃 8x8 槽位在 v1 码流中额外占用 3 B（16-bit 控制字 + 8-bit qscale）= 24 bit。
+                    cost += 24u;
+                }
+            }
+
+            // 16-lane 簇内归约：SIMD16 直接 subgroupAdd，SIMD32/64 用 4 步 XOR butterfly 归约低 16 lane。
+            if (gl_SubgroupSize == 16u) {
+                cost = subgroupAdd(cost);
+                dist = subgroupAdd(dist);
+            } else {
+                cost += subgroupShuffleXor(cost, 1u);
+                cost += subgroupShuffleXor(cost, 2u);
+                cost += subgroupShuffleXor(cost, 4u);
+                cost += subgroupShuffleXor(cost, 8u);
+                dist += subgroupShuffleXor(dist, 1u);
+                dist += subgroupShuffleXor(dist, 2u);
+                dist += subgroupShuffleXor(dist, 4u);
+                dist += subgroupShuffleXor(dist, 8u);
+            }
+
+            if (slot == 0u) {
+                // 非空 32x32 块需加上 8 B（64 bit）块头，并向上对齐到 32-bit 字。
+                s_words[q] = cost != 0u ? ((cost + 64u + 31u) >> 5u) : 0u;
+                s_dist[q] = dist;
+            }
+        }
+    }
+
+    barrier();
+
+    // 2) 仅 Subgroup 0（覆盖 lid 0..15，每 lane 对应一个量化档 q）执行桶号计算、子组单调化与稀疏桶表写入。
+    if (lid < gl_SubgroupSize) {
+        uint w0 = s_words[0];
+        if (w0 == 0u) {
+            return;
+        }
+
+        uint lane = gl_SubgroupInvocationID;
+        float cost_f = lane < 16u ? float(s_words[lane]) : float(w0);
+        float dist_f = lane < 16u ? s_dist[lane] : 0.0;
+        uint b = (lane == 0u || lane >= 16u)
+            ? 0u
+            : distortion_to_bucket(dist_f, cost_f, s_dist[0], float(w0));
+        uint mono_bucket = inclusive_max_clustered16(b, lane);
+
+        if (lane == 0u) {
+            // lane 0 汇总本块在 q=0 下的基线总字数到全局 consumed[0]。
+            atomicAdd(consumed.consumed[0], w0);
+        } else if (lane < 16u) {
+            // 仅当档位 lane 相比 lane-1 确实节省了 32-bit 字数时，才向对应 (bucket, subdivision) 记账并写操作项。
+            uint saving = s_words[lane - 1u] - s_words[lane];
+            if (saving != 0u) {
+                uint subdivision = block_index >> pc.shamt;
+                atomicAdd(bucket.bucket[mono_bucket * 16u + subdivision], saving);
+                // 单块最大字数 <= 558 < 4096 (12 bit)，quant 1..15 (4 bit)，恰好打包进 16 bit。
+                rdo_ops.ops[mono_bucket * pc.blocks_aligned + block_index] =
+                    uint16_t((min(saving, 4095u) << 4u) | lane);
+            }
+        }
+    }
+}

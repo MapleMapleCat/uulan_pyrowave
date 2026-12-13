@@ -1,0 +1,26 @@
+#version 450
+// 将解码端三路 R8_UNORM 平面（Y、Cb、Cr，BT.709 Limited 16..235 / 16..240）直接转为
+// 单平面 R8G8B8A8_UNORM（Full Range）写入外部共享纹理，用于 D3D11/DXGI 全分辨率零拷贝渲染。
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(r8, set = 0, binding = 0) uniform readonly image2D uY;
+layout(r8, set = 0, binding = 1) uniform readonly image2D uCb;
+layout(r8, set = 0, binding = 2) uniform readonly image2D uCr;
+layout(rgba8, set = 0, binding = 3) uniform writeonly image2D uRgba;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uRgba);
+    if (p.x >= sz.x || p.y >= sz.y) {
+        return;
+    }
+    ivec2 csz = imageSize(uCb);
+    ivec2 cp = (csz == sz) ? p : min(p >> 1, csz - ivec2(1));
+    float y  = (imageLoad(uY, p).x - (16.0 / 255.0)) * (255.0 / 219.0);
+    float cb = (imageLoad(uCb, cp).x - (128.0 / 255.0)) * (255.0 / 224.0);
+    float cr = (imageLoad(uCr, cp).x - (128.0 / 255.0)) * (255.0 / 224.0);
+    float r = clamp(y + 1.5748 * cr, 0.0, 1.0);
+    float g = clamp(y - 0.18732427 * cb - 0.46812427 * cr, 0.0, 1.0);
+    float b = clamp(y + 1.8556 * cb, 0.0, 1.0);
+    imageStore(uRgba, p, vec4(r, g, b, 1.0));
+}

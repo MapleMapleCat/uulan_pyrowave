@@ -3,15 +3,19 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod alf;
 pub mod config;
 pub mod discovery;
+pub mod fec;
 pub mod files;
 pub mod headless;
 pub mod net;
 pub mod placement;
+pub mod pmtud;
 pub mod proto;
 pub mod session;
 pub mod session_ui;
+pub mod udp_offload;
 pub mod update;
 
 use std::sync::OnceLock;
