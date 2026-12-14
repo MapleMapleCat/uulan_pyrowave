@@ -12,11 +12,14 @@ use uulan_pyrowave::{
 };
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_CPU_ACCESS_WRITE,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_DECODER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 
@@ -90,6 +93,11 @@ struct PyroWaveDecoder {
     cpu_upload: Option<PyroWaveCpuUpload>,
     width: u32,
     height: u32,
+    chroma_444: bool,
+    /// Active frame_id currently being fed via zero-reassembly `push_chunk()`.
+    streamed_fid: Option<u32>,
+    /// Accumulated CPU `push_packet` prep time (µs) for `streamed_fid`.
+    streamed_prep_us: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -136,12 +144,113 @@ fn interleave_uv_row(cb: &[u8], cr: &[u8], dst: &mut [u8]) {
     }
 }
 
-impl PyroWaveDecoder {
-    fn new(device: &ID3D11Device, width: u32, height: u32, gpu: bool) -> Result<Self> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-            bail!("PyroWave 4:2:0 needs non-zero even dimensions");
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ycbcr444_to_rgba_row_avx2(y_row: &[u8], cb_row: &[u8], cr_row: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let w = y_row.len();
+    let mut x = 0usize;
+    let y_ptr = y_row.as_ptr();
+    let cb_ptr = cb_row.as_ptr();
+    let cr_ptr = cr_row.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    let v16 = _mm256_set1_epi16(16);
+    let v128 = _mm256_set1_epi16(128);
+    let cy = _mm256_set1_epi16(596); // (255/219) * 512
+    let cr_r = _mm256_set1_epi16(918); // 1.5748 * (255/224) * 512
+    let cb_g = _mm256_set1_epi16(-109); // -0.18732427 * (255/224) * 512
+    let cr_g = _mm256_set1_epi16(-273); // -0.46812427 * (255/224) * 512
+    let cb_b = _mm256_set1_epi16(1082); // 1.8556 * (255/224) * 512
+    let alpha = _mm256_set1_epi8(-1i8);
+
+    while x + 16 <= w {
+        let y8 = _mm_loadu_si128(y_ptr.add(x) as *const __m128i);
+        let cb8 = _mm_loadu_si128(cb_ptr.add(x) as *const __m128i);
+        let cr8 = _mm_loadu_si128(cr_ptr.add(x) as *const __m128i);
+
+        let c = _mm256_slli_epi16(_mm256_sub_epi16(_mm256_cvtepu8_epi16(y8), v16), 6);
+        let d = _mm256_slli_epi16(_mm256_sub_epi16(_mm256_cvtepu8_epi16(cb8), v128), 6);
+        let e = _mm256_slli_epi16(_mm256_sub_epi16(_mm256_cvtepu8_epi16(cr8), v128), 6);
+
+        let yt = _mm256_mulhrs_epi16(c, cy);
+        let r16 = _mm256_add_epi16(yt, _mm256_mulhrs_epi16(e, cr_r));
+        let g16 = _mm256_add_epi16(
+            yt,
+            _mm256_add_epi16(_mm256_mulhrs_epi16(d, cb_g), _mm256_mulhrs_epi16(e, cr_g)),
+        );
+        let b16 = _mm256_add_epi16(yt, _mm256_mulhrs_epi16(d, cb_b));
+
+        let r_u8 = _mm256_packus_epi16(r16, r16);
+        let g_u8 = _mm256_packus_epi16(g16, g16);
+        let b_u8 = _mm256_packus_epi16(b16, b16);
+
+        let rg = _mm256_unpacklo_epi8(r_u8, g_u8);
+        let ba = _mm256_unpacklo_epi8(b_u8, alpha);
+        let rgba_0_2 = _mm256_unpacklo_epi16(rg, ba);
+        let rgba_1_3 = _mm256_unpackhi_epi16(rg, ba);
+        let out0 = _mm256_permute2x128_si256(rgba_0_2, rgba_1_3, 0x20);
+        let out1 = _mm256_permute2x128_si256(rgba_0_2, rgba_1_3, 0x31);
+        _mm256_storeu_si256(dst_ptr.add(x * 4) as *mut __m256i, out0);
+        _mm256_storeu_si256(dst_ptr.add(x * 4 + 32) as *mut __m256i, out1);
+        x += 16;
+    }
+    if x < w {
+        ycbcr444_to_rgba_row_scalar(&y_row[x..], &cb_row[x..], &cr_row[x..], &mut dst[x * 4..]);
+    }
+}
+
+fn ycbcr444_to_rgba_row_scalar(y_row: &[u8], cb_row: &[u8], cr_row: &[u8], dst: &mut [u8]) {
+    for (x, out) in dst.chunks_exact_mut(4).take(y_row.len()).enumerate() {
+        let c = y_row[x] as i32 - 16;
+        let d = cb_row[x] as i32 - 128;
+        let e = cr_row[x] as i32 - 128;
+        let y298 = 298 * c + 128;
+        out[0] = ((y298 + 459 * e) >> 8).clamp(0, 255) as u8;
+        out[1] = ((y298 - 55 * d - 136 * e) >> 8).clamp(0, 255) as u8;
+        out[2] = ((y298 + 541 * d) >> 8).clamp(0, 255) as u8;
+        out[3] = 255;
+    }
+}
+
+/// Converts one BT.709 limited-range 4:4:4 YCbCr row into Full-Range RGBA8 (`R8G8B8A8_UNORM`),
+/// matching `ycbcr_to_rgba.comp` for the CPU / non-zerocopy PyroWave 4:4:4 upload path.
+fn ycbcr444_to_rgba_row(y_row: &[u8], cb_row: &[u8], cr_row: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(y_row.len(), cb_row.len());
+    debug_assert_eq!(y_row.len(), cr_row.len());
+    debug_assert!(dst.len() >= y_row.len() * 4);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked at runtime; slice bounds verified by caller/debug_assert.
+        unsafe {
+            ycbcr444_to_rgba_row_avx2(y_row, cb_row, cr_row, dst);
         }
-        let info = VideoInfo::new(width, height, ChromaSubsampling::Chroma420);
+        return;
+    }
+    ycbcr444_to_rgba_row_scalar(y_row, cb_row, cr_row, dst);
+}
+
+impl PyroWaveDecoder {
+    fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        gpu: bool,
+        chroma_444: bool,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 || (!chroma_444 && (width % 2 != 0 || height % 2 != 0)) {
+            bail!(
+                "PyroWave {} needs non-zero{} dimensions",
+                if chroma_444 { "4:4:4" } else { "4:2:0" },
+                if chroma_444 { "" } else { " even" }
+            );
+        }
+        let chroma = if chroma_444 {
+            ChromaSubsampling::Chroma444
+        } else {
+            ChromaSubsampling::Chroma420
+        };
+        let info = VideoInfo::new(width, height, chroma);
         let force_cpu = std::env::var("UULAN_PYROWAVE_CPU")
             .is_ok_and(|v| !v.is_empty() && v != "0");
         let acceleration = if !gpu || force_cpu {
@@ -197,7 +306,8 @@ impl PyroWaveDecoder {
                     match setup_zc {
                         Ok(zc) => {
                             super::log_crumb(&format!(
-                                "pyrowave decoder: Vulkan→D3D11 zero-copy ready ({width}x{height})"
+                                "pyrowave decoder: Vulkan→D3D11 zero-copy ready ({width}x{height} {})",
+                                if chroma_444 { "4:4:4" } else { "4:2:0" }
                             ));
                             zerocopy = Some(zc);
                         }
@@ -212,13 +322,22 @@ impl PyroWaveDecoder {
         }
 
         let cpu_upload = if zerocopy.is_none() {
+            let (tex_fmt, gpu_bind, fmt_tag) = if chroma_444 {
+                (
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    "RGBA8",
+                )
+            } else {
+                (DXGI_FORMAT_NV12, D3D11_BIND_DECODER.0 as u32, "NV12")
+            };
             let make = |cpu: bool| -> Result<ID3D11Texture2D> {
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
                     Height: height,
                     MipLevels: 1,
                     ArraySize: if cpu { 1 } else { 4 },
-                    Format: DXGI_FORMAT_NV12,
+                    Format: tex_fmt,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -228,7 +347,7 @@ impl PyroWaveDecoder {
                     } else {
                         D3D11_USAGE_DEFAULT
                     },
-                    BindFlags: if cpu { 0 } else { D3D11_BIND_DECODER.0 as u32 },
+                    BindFlags: if cpu { 0 } else { gpu_bind },
                     CPUAccessFlags: if cpu {
                         D3D11_CPU_ACCESS_WRITE.0 as u32
                     } else {
@@ -241,17 +360,20 @@ impl PyroWaveDecoder {
                     device
                         .CreateTexture2D(&desc, None, Some(&mut texture))
                         .with_context(|| {
-                            format!("CreateTexture2D (PyroWave NV12, staging={cpu})")
+                            format!("CreateTexture2D (PyroWave {fmt_tag}, staging={cpu})")
                         })?;
                 }
-                texture.ok_or_else(|| anyhow!("CreateTexture2D (PyroWave NV12) returned null"))
+                texture.ok_or_else(|| {
+                    anyhow!("CreateTexture2D (PyroWave {fmt_tag}) returned null")
+                })
             };
-            let texture = make(false).context("allocate PyroWave GPU NV12 texture")?;
+            let texture = make(false)
+                .with_context(|| format!("allocate PyroWave GPU {fmt_tag} texture"))?;
             let staging = [
-                make(true).context("allocate PyroWave staging NV12 texture 0")?,
-                make(true).context("allocate PyroWave staging NV12 texture 1")?,
-                make(true).context("allocate PyroWave staging NV12 texture 2")?,
-                make(true).context("allocate PyroWave staging NV12 texture 3")?,
+                make(true).with_context(|| format!("allocate PyroWave staging {fmt_tag} texture 0"))?,
+                make(true).with_context(|| format!("allocate PyroWave staging {fmt_tag} texture 1"))?,
+                make(true).with_context(|| format!("allocate PyroWave staging {fmt_tag} texture 2"))?,
+                make(true).with_context(|| format!("allocate PyroWave staging {fmt_tag} texture 3"))?,
             ];
             Some(PyroWaveCpuUpload {
                 context,
@@ -269,13 +391,42 @@ impl PyroWaveDecoder {
             cpu_upload,
             width,
             height,
+            chroma_444,
+            streamed_fid: None,
+            streamed_prep_us: 0,
         })
     }
 
+    fn push_chunk(&mut self, frame_id: u32, data: &[u8]) -> Result<()> {
+        if self.streamed_fid != Some(frame_id) {
+            self.streamed_fid = Some(frame_id);
+            self.streamed_prep_us = 0;
+        }
+        let t_prep = crate::net::now_us();
+        self.codec.push_packet(data).context("PyroWave stream packet")?;
+        self.streamed_prep_us = self
+            .streamed_prep_us
+            .saturating_add(crate::net::now_us().saturating_sub(t_prep));
+        Ok(())
+    }
+
+    fn finish_streamed(&mut self, sample_time: i64) -> Result<Option<Decoded>> {
+        let cpu_prep_us = self.streamed_prep_us;
+        self.streamed_prep_us = 0;
+        self.streamed_fid = None;
+        self.finish_frame(sample_time, cpu_prep_us)
+    }
+
     fn decode(&mut self, data: &[u8], sample_time: i64) -> Result<Option<Decoded>> {
+        self.streamed_fid = None;
+        self.streamed_prep_us = 0;
         let t_prep = crate::net::now_us();
         self.codec.push_packet(data).context("PyroWave packet")?;
         let cpu_prep_us = crate::net::now_us().saturating_sub(t_prep);
+        self.finish_frame(sample_time, cpu_prep_us)
+    }
+
+    fn finish_frame(&mut self, sample_time: i64, cpu_prep_us: u64) -> Result<Option<Decoded>> {
         if let Some(zc) = self.zerocopy.as_mut() {
             if !self.codec.frame_ready(true) {
                 return Ok(None);
@@ -310,6 +461,7 @@ impl PyroWaveDecoder {
                 )
                 .context("PyroWave zero-copy decode")?;
             if seq.is_none() {
+                zc.vk_val -= 1;
                 return Ok(None);
             }
             zc.vk_to_d3d.d3d_wait(zc.vk_val)?;
@@ -331,6 +483,7 @@ impl PyroWaveDecoder {
 
         let up = self.cpu_upload.as_mut().expect("cpu_upload initialized");
         let (w, h) = (self.width as usize, self.height as usize);
+        let is_444 = self.chroma_444;
         let cw = w / 2;
         let ch = h / 2;
         let index = up.slice;
@@ -347,23 +500,34 @@ impl PyroWaveDecoder {
                         .context("map PyroWave staging texture")?;
                     let pitch = mapped.RowPitch as usize;
                     let base = mapped.pData as *mut u8;
-                    if pitch == w {
-                        std::ptr::copy_nonoverlapping(y_plane.as_ptr(), base, w * h);
-                    } else {
+                    if is_444 {
                         for row in 0..h {
-                            std::ptr::copy_nonoverlapping(
-                                y_plane[row * w..].as_ptr(),
-                                base.add(row * pitch),
-                                w,
-                            );
+                            let dst =
+                                std::slice::from_raw_parts_mut(base.add(row * pitch), w * 4);
+                            let y_row = &y_plane[row * w..(row + 1) * w];
+                            let cb_row = &cb_plane[row * w..(row + 1) * w];
+                            let cr_row = &cr_plane[row * w..(row + 1) * w];
+                            ycbcr444_to_rgba_row(y_row, cb_row, cr_row, dst);
                         }
-                    }
-                    let uv_base = base.add(pitch * h);
-                    for row in 0..ch {
-                        let dst = std::slice::from_raw_parts_mut(uv_base.add(row * pitch), w);
-                        let cb_row = &cb_plane[row * cw..(row + 1) * cw];
-                        let cr_row = &cr_plane[row * cw..(row + 1) * cw];
-                        interleave_uv_row(cb_row, cr_row, dst);
+                    } else {
+                        if pitch == w {
+                            std::ptr::copy_nonoverlapping(y_plane.as_ptr(), base, w * h);
+                        } else {
+                            for row in 0..h {
+                                std::ptr::copy_nonoverlapping(
+                                    y_plane[row * w..].as_ptr(),
+                                    base.add(row * pitch),
+                                    w,
+                                );
+                            }
+                        }
+                        let uv_base = base.add(pitch * h);
+                        for row in 0..ch {
+                            let dst = std::slice::from_raw_parts_mut(uv_base.add(row * pitch), w);
+                            let cb_row = &cb_plane[row * cw..(row + 1) * cw];
+                            let cr_row = &cr_plane[row * cw..(row + 1) * cw];
+                            interleave_uv_row(cb_row, cr_row, dst);
+                        }
                     }
                     ctx.Unmap(staging, 0);
                     ctx.CopySubresourceRegion(dst_tex, index, 0, 0, 0, staging, 0, None);
@@ -387,6 +551,8 @@ impl PyroWaveDecoder {
     }
 
     fn flush(&mut self) {
+        self.streamed_fid = None;
+        self.streamed_prep_us = 0;
         self.codec.reset();
     }
 }
@@ -498,20 +664,22 @@ impl Decoder {
         Self::open(device, hevc, width, height, fps, Backend::Auto)
     }
 
-    /// Native Rust PyroWave decoder: decodes to NV12 and uploads to a texture array slice.
+    /// Native Rust PyroWave decoder: decodes to NV12 (4:2:0) or RGBA8 (4:4:4 / Vulkan zero-copy).
     pub fn new_pyrowave(
         device: &ID3D11Device,
         width: u32,
         height: u32,
         gpu: bool,
+        chroma_444: bool,
     ) -> Result<Self> {
-        let inner = PyroWaveDecoder::new(device, width, height, gpu)?;
-        let name = if inner.zerocopy.is_some() {
-            "PyroWave (Vulkan, zero-copy)"
-        } else if inner.codec.backend_name() == "vulkan" {
-            "PyroWave (Vulkan)"
-        } else {
-            "PyroWave (CPU)"
+        let inner = PyroWaveDecoder::new(device, width, height, gpu, chroma_444)?;
+        let name = match (inner.zerocopy.is_some(), inner.codec.backend_name() == "vulkan", chroma_444) {
+            (true, _, true) => "PyroWave 4:4:4 (Vulkan, zero-copy)",
+            (true, _, false) => "PyroWave (Vulkan, zero-copy)",
+            (false, true, true) => "PyroWave 4:4:4 (Vulkan)",
+            (false, true, false) => "PyroWave (Vulkan)",
+            (false, false, true) => "PyroWave 4:4:4 (CPU)",
+            (false, false, false) => "PyroWave (CPU)",
         };
         Ok(Decoder {
             inner: Inner::Pyro(inner),
@@ -519,7 +687,7 @@ impl Decoder {
             hevc: false,
             width,
             height,
-            is_444: false,
+            is_444: chroma_444,
             name,
             stream_changed: false,
         })
@@ -622,6 +790,24 @@ impl Decoder {
             Inner::Pyro(p) => p.decode(data, sample_time),
         };
         r
+    }
+
+    /// Feeds one self-contained `U_PYRO_BLK` packet directly into the PyroWave decoder while the
+    /// rest of the frame is still arriving on the wire (zero whole-frame reassembly).
+    pub fn push_pyro_chunk(&mut self, frame_id: u32, data: &[u8]) -> Result<()> {
+        match &mut self.inner {
+            Inner::Pyro(p) => p.push_chunk(frame_id, data),
+            _ => Ok(()),
+        }
+    }
+
+    /// Triggers decode for a PyroWave frame whose packets were already pushed via `push_pyro_chunk`.
+    pub fn finish_pyro_streamed(&mut self, frame_id: u32) -> Result<Option<Decoded>> {
+        let sample_time = (frame_id as i64) * 10_000;
+        match &mut self.inner {
+            Inner::Pyro(p) => p.finish_streamed(sample_time),
+            _ => Ok(None),
+        }
     }
 
     /// Discards everything queued inside the decoder (after loss, before a keyframe).
@@ -885,7 +1071,8 @@ mod tests {
             .unwrap();
             let encoded = encoder.encode(&frame, 4 << 20).unwrap();
             let mut decoder =
-                Decoder::new_pyrowave(&device, width as u32, height as u32, dec_gpu).unwrap();
+                Decoder::new_pyrowave(&device, width as u32, height as u32, dec_gpu, false)
+                    .unwrap();
             if let Some(expected) = want_dec_name {
                 assert_eq!(decoder.name, expected);
             } else {
@@ -988,15 +1175,19 @@ mod tests {
         }
 
         let cases = [
-            (crate::config::CodecPref::PyroWaveGpu, 2560u32, 1440u32, 80_000u32),
-            (crate::config::CodecPref::PyroWave, 1920u32, 1080u32, 50_000u32),
+            (crate::config::CodecPref::PyroWaveGpu, false, 2560u32, 1440u32, 80_000u32),
+            (crate::config::CodecPref::PyroWaveGpu, true, 2560u32, 1440u32, 100_000u32),
+            (crate::config::CodecPref::PyroWave, false, 1920u32, 1080u32, 50_000u32),
+            (crate::config::CodecPref::PyroWave, true, 1920u32, 1080u32, 60_000u32),
         ];
 
-        for (pref, w, h, kbps) in cases {
+        for (pref, chroma_444, w, h, kbps) in cases {
             let mut settings = crate::config::Settings::default();
             settings.codec = pref;
-            let params = settings.to_params("pw", 0, Some((w, h)), true);
+            settings.chroma_444 = chroma_444;
+            let params = settings.to_params("pw", 0, Some((w, h)), false);
             assert!(params.pyrowave);
+            assert_eq!(params.chroma_444, chroma_444);
             assert_eq!(
                 params.pyrowave_gpu,
                 pref == crate::config::CodecPref::PyroWaveGpu
@@ -1015,7 +1206,7 @@ mod tests {
                 60,
                 kbps,
                 false,
-                false,
+                params.chroma_444,
                 params.pyrowave,
                 params.pyrowave_gpu,
                 !params.pyrowave_gpu,
@@ -1025,21 +1216,26 @@ mod tests {
             )
             .unwrap();
             assert!(enc.pyrowave);
+            assert_eq!(enc.chroma_444, chroma_444);
+            let want_prefix = if chroma_444 { "PyroWave 4:4:4" } else { "PyroWave" };
             if pref == crate::config::CodecPref::PyroWave {
                 assert!(!enc.pyrowave_gpu);
                 assert!(enc.software);
-                assert_eq!(enc.name, "PyroWave (CPU)");
+                assert_eq!(enc.name, format!("{want_prefix} (CPU)"));
             } else if enc.pyrowave_gpu {
                 assert!(!enc.software);
-                assert!(enc.name.starts_with("PyroWave (Vulkan"), "{}", enc.name);
+                assert!(enc.name.starts_with(&format!("{want_prefix} (Vulkan")), "{}", enc.name);
             }
 
-            let mut decoder = Decoder::new_pyrowave(&device, w, h, params.pyrowave_gpu).unwrap();
+            let mut decoder =
+                Decoder::new_pyrowave(&device, w, h, params.pyrowave_gpu, params.chroma_444)
+                    .unwrap();
+            assert_eq!(decoder.is_444(), chroma_444);
             if pref == crate::config::CodecPref::PyroWave {
-                assert_eq!(decoder.name, "PyroWave (CPU)");
+                assert_eq!(decoder.name, format!("{want_prefix} (CPU)"));
             }
 
-            // Prepare a synthetic BGRA desktop frame and convert with the host's exact NV12 path.
+            // Prepare a synthetic BGRA desktop frame and convert with the host's exact path.
             let mut bgra = vec![0u8; (w * h * 4) as usize];
             for row in 0..h as usize {
                 for col in 0..w as usize {
@@ -1051,13 +1247,23 @@ mod tests {
                 }
             }
             let mut nv12 = Vec::new();
-            crate::pixels::bgra_to_nv12(&bgra, (w * 4) as usize, (w, h), (w, h), &mut nv12);
+            let mut i444 = Vec::new();
+            if chroma_444 {
+                crate::pixels::bgra_to_i444(&bgra, (w * 4) as usize, (w, h), (w, h), &mut i444);
+            } else {
+                crate::pixels::bgra_to_nv12(&bgra, (w * 4) as usize, (w, h), (w, h), &mut nv12);
+            }
 
             let t_enc = Instant::now();
             for frame_idx in 0..3u64 {
                 let cap_us = 1000 + frame_idx * 16_667;
-                enc.submit_nv12(&nv12, cap_us, crate::net::now_us(), u32::MAX)
-                    .unwrap();
+                if chroma_444 {
+                    enc.submit_i444(&i444, cap_us, crate::net::now_us(), u32::MAX)
+                        .unwrap();
+                } else {
+                    enc.submit_nv12(&nv12, cap_us, crate::net::now_us(), u32::MAX)
+                        .unwrap();
+                }
                 assert!(
                     enc.wait_pyrowave_idle(std::time::Duration::from_secs(5)),
                     "async PyroWave encoder timed out"
@@ -1151,10 +1357,10 @@ mod tests {
                 }
             };
             eprintln!(
-                "pipeline {:?} {}x{}: enc={} ({:.2} ms/f, {} B/f) -> dec={} ({:.2} ms/f) | PSNR {:.2} dB",
-                pref, w, h, enc.name, enc_ms, avg_bytes, decoder.name, dec_ms, psnr
+                "pipeline {:?} 444={} {}x{}: enc={} ({:.2} ms/f, {} B/f) -> dec={} ({:.2} ms/f) | PSNR {:.2} dB",
+                pref, chroma_444, w, h, enc.name, enc_ms, avg_bytes, decoder.name, dec_ms, psnr
             );
-            assert!(psnr > 35.0, "unexpectedly low PSNR {psnr:.2} dB for {pref:?}");
+            assert!(psnr > 35.0, "unexpectedly low PSNR {psnr:.2} dB for {pref:?} 444={chroma_444}");
         }
     }
 
@@ -1172,5 +1378,31 @@ mod tests {
             }
             assert_eq!(got, exp, "mismatch at cw={cw}");
         }
+    }
+
+    #[test]
+    fn ycbcr444_to_rgba_row_matches_scalar_and_bt709() {
+        for w in [0usize, 1, 7, 15, 16, 17, 31, 32, 65, 256] {
+            let y: Vec<u8> = (0..w).map(|i| (16 + (i * 29) % 220) as u8).collect();
+            let cb: Vec<u8> = (0..w).map(|i| (16 + (i * 43) % 225) as u8).collect();
+            let cr: Vec<u8> = (0..w).map(|i| (16 + (i * 61) % 225) as u8).collect();
+            let mut got = vec![0u8; w * 4];
+            let mut exp = vec![0u8; w * 4];
+            ycbcr444_to_rgba_row(&y, &cb, &cr, &mut got);
+            ycbcr444_to_rgba_row_scalar(&y, &cb, &cr, &mut exp);
+            for (i, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 2,
+                    "w={w} byte {i}: avx2={a} vs scalar={b}"
+                );
+            }
+        }
+        // Pure white (235,128,128), black (16,128,128), red (63,102,240), blue (32,240,118).
+        let mut rgba = vec![0u8; 16];
+        ycbcr444_to_rgba_row(&[235, 16, 63, 32], &[128, 128, 102, 240], &[128, 128, 240, 118], &mut rgba);
+        assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 255]);
+        assert!(rgba[8] >= 253 && rgba[9] <= 2 && rgba[10] <= 2 && rgba[11] == 255, "{:?}", &rgba[8..12]);
+        assert!(rgba[12] <= 2 && rgba[13] <= 2 && rgba[14] >= 253 && rgba[15] == 255, "{:?}", &rgba[12..16]);
     }
 }

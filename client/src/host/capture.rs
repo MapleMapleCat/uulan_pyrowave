@@ -249,6 +249,7 @@ pub struct Capture {
     nv12_staging: Option<([ID3D11Texture2D; 2], u32, u32, usize)>,
     nv12_gpu_fallback_logged: bool,
     nv12: Vec<u8>,
+    i444: Vec<u8>,
     /// True when `src` came from GDI snapshot (already rotated to desktop orientation).
     src_rotated: bool,
     vp: Option<Vp>,
@@ -315,6 +316,7 @@ impl Capture {
                 nv12_staging: None,
                 nv12_gpu_fallback_logged: false,
                 nv12: Vec::new(),
+                i444: Vec::new(),
                 src_rotated: false,
                 vp: None,
                 vendor: desc.VendorId,
@@ -774,6 +776,75 @@ impl Capture {
             }
             self.ctx.Unmap(&staging, 0);
             Ok(&self.nv12)
+        }
+    }
+
+    /// The newest desktop image as planar YCbCr 4:4:4 (`[Y, Cb, Cr]`, each `w * h` bytes,
+    /// BT.709 limited range) in memory for PyroWave 4:4:4 CPU / non-zerocopy fallback encoding.
+    pub fn convert_cpu_i444(&mut self, w: u32, h: u32) -> Result<&[u8]> {
+        unsafe {
+            let (src, sw, sh) = self
+                .src
+                .clone()
+                .ok_or_else(|| anyhow!("no desktop image yet"))?;
+            self.update_pointer();
+            if self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM
+                && self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            {
+                return Err(anyhow!(
+                    "desktop image format {:?} is not BGRA",
+                    self.src_format
+                ));
+            }
+            if self.staging.as_ref().map(|s| (s.1, s.2, s.3)) != Some((sw, sh, self.src_format)) {
+                self.staging = None;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: sw,
+                    Height: sh,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: self.src_format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut t))
+                    .context("readback texture")?;
+                self.staging = Some((t.unwrap(), sw, sh, self.src_format));
+            }
+            let staging = self.staging.as_ref().unwrap().0.clone();
+            self.ctx.CopyResource(&staging, &src);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                .context("map readback texture")?;
+            let pitch = m.RowPitch as usize;
+            let pixels = std::slice::from_raw_parts(
+                m.pData as *const u8,
+                pitch * (sh as usize - 1) + sw as usize * 4,
+            );
+            let turns = self.scanout_turns();
+            if turns == 0 {
+                crate::pixels::bgra_to_i444(pixels, pitch, (sw, sh), (w, h), &mut self.i444);
+            } else {
+                let (upright, uw, uh) = crate::pixels::rotate_bgra(pixels, pitch, (sw, sh), turns);
+                crate::pixels::bgra_to_i444(
+                    &upright,
+                    uw as usize * 4,
+                    (uw, uh),
+                    (w, h),
+                    &mut self.i444,
+                );
+            }
+            self.ctx.Unmap(&staging, 0);
+            Ok(&self.i444)
         }
     }
 

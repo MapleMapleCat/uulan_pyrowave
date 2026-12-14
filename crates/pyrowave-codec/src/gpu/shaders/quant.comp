@@ -76,6 +76,20 @@ layout(std430, binding = 2) buffer Payload {
     layout(offset = 8) uint8_t data[];     // q=0 符号字节 + 位平面字节暂存区
 } payload;
 layout(std430, binding = 3) writeonly buffer SlotStatsBuf { SlotStats stats[]; } slot_stats;
+layout(set = 0, binding = 4) uniform sampler2D uRefBand;
+layout(std430, binding = 5) writeonly buffer BlockModes { uint modes[]; } block_modes;
+layout(std430, binding = 6) readonly buffer PrevNonzero { uint nz[]; } prev_nonzero;
+layout(std430, binding = 7) readonly buffer TdcParams {
+    uint is_tdc_frame;
+    uint refresh_start;
+    uint refresh_end;
+    float hysteresis;
+} tdc_params;
+
+// TDC 帧用于 32x32 块级 L2 能量归约与活跃槽汇总（128 线程、subgroup >= 8 最多 16 个子组）。
+shared float s_intra_e[16];
+shared float s_diff_e[16];
+shared uint s_any_active;
 
 layout(push_constant) uniform Registers {
     uint bw;               // 子带像素宽
@@ -106,14 +120,64 @@ void main() {
     uint gy = gl_WorkGroupID.y * 4u + (slot >> 2u);
     bool in_range = gx < pc.bx8 && gy < pc.by8;
 
-    // 1) 单次算 uv + 2 条 textureGatherOffset 读本 4x2 子块（越界由 border_sampler 自动补 0），
-    //    并乘以频带基础量化分辨率 `quant_resolution`。
+    uint block_index = pc.block32_start + gl_WorkGroupID.y * pc.bx32 + gl_WorkGroupID.x;
+    uint out_index = block_index * 16u + slot;
+
+    // 1) 单次算 uv + 2 条 textureGatherOffset 读本 4x2 子块（越界由 border_sampler 自动补 0）。
     //    v0 覆盖左侧 2x2，v1 覆盖右侧 2x2，分量重排 `.wxzy` 对应 (0,0),(0,1),(1,0),(1,1)。
     uint px0 = gx * 8u + 4u * (sub >> 2u);
     uint py0 = gy * 8u + 2u * (sub & 3u);
     vec2 uv = vec2(float(px0), float(py0)) * pc.inv_res;
-    vec4 v0 = textureGatherOffset(uBand, uv, ivec2(1, 1)).wxzy * pc.quant_resolution;
-    vec4 v1 = textureGatherOffset(uBand, uv, ivec2(3, 1)).wxzy * pc.quant_resolution;
+    vec4 w0 = textureGatherOffset(uBand, uv, ivec2(1, 1)).wxzy;
+    vec4 w1 = textureGatherOffset(uBand, uv, ivec2(3, 1)).wxzy;
+
+    bool is_tdc_frame = tdc_params.is_tdc_frame != 0u;
+    bool use_tdc = false;
+    vec4 v0;
+    vec4 v1;
+
+    if (is_tdc_frame) {
+        vec4 r0 = textureGatherOffset(uRefBand, uv, ivec2(1, 1)).wxzy;
+        vec4 r1 = textureGatherOffset(uRefBand, uv, ivec2(3, 1)).wxzy;
+        vec4 d0 = w0 - r0;
+        vec4 d1 = w1 - r1;
+
+        bool in_refresh = (block_index >= tdc_params.refresh_start) && (block_index < tdc_params.refresh_end);
+        if (!in_refresh) {
+            float local_intra = in_range ? (dot(w0, w0) + dot(w1, w1)) : 0.0;
+            float local_diff = in_range ? (dot(d0, d0) + dot(d1, d1)) : 0.0;
+            float sg_i = subgroupAdd(local_intra);
+            float sg_d = subgroupAdd(local_diff);
+            if (gl_SubgroupInvocationID == 0u) {
+                s_intra_e[gl_SubgroupID] = sg_i;
+                s_diff_e[gl_SubgroupID] = sg_d;
+            }
+            if (lid == 0u) {
+                s_any_active = 0u;
+            }
+            barrier();
+            float total_intra = 0.0;
+            float total_diff = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                total_intra += s_intra_e[s];
+                total_diff += s_diff_e[s];
+            }
+            use_tdc = (total_diff <= total_intra * tdc_params.hysteresis);
+        } else {
+            if (lid == 0u) {
+                s_any_active = 0u;
+            }
+            barrier();
+        }
+        v0 = (use_tdc ? d0 : w0) * pc.quant_resolution;
+        v1 = (use_tdc ? d1 : w1) * pc.quant_resolution;
+    } else {
+        if (lid == 0u) {
+            block_modes.modes[block_index] = 0u;
+        }
+        v0 = w0 * pc.quant_resolution;
+        v1 = w1 * pc.quant_resolution;
+    }
 
     vec4 av0 = abs(v0);
     vec4 av1 = abs(v1);
@@ -151,9 +215,27 @@ void main() {
     uint sub_max = max(um2.x, um2.y);
     uint max_mag = subgroupClusteredMax(sub_max, SUB);
 
-    uint block_index = pc.block32_start + gl_WorkGroupID.y * pc.bx32 + gl_WorkGroupID.x;
-    uint out_index = block_index * 16u + slot;
     bool active_slot = (max_mag != 0u) && in_range;
+
+    // TDC 帧在任意子组早退前，汇总整个 32x32 块是否存在活跃槽并写出块模式（0=INTRA, 1=TDC, 2=SKIP, 3=CLEAR）。
+    if (is_tdc_frame) {
+        if (subgroupAny(active_slot) && gl_SubgroupInvocationID == 0u) {
+            atomicOr(s_any_active, 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+            uint any_act = s_any_active;
+            uint mode;
+            if (use_tdc) {
+                mode = (any_act != 0u) ? 1u : 2u;
+            } else if (any_act != 0u) {
+                mode = 0u;
+            } else {
+                mode = (prev_nonzero.nz[block_index] != 0u) ? 3u : 2u;
+            }
+            block_modes.modes[block_index] = mode;
+        }
+    }
 
     // 空槽仅写 8 B SlotMeta + 4 B words[0]=0；全子组为空直接返回。
     if (!active_slot && sub == 0u && in_range) {

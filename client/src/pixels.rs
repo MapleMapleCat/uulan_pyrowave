@@ -123,6 +123,77 @@ fn write_chroma(rows: &[Vec<i32>; 2], y: usize, w: usize, uv: &mut [u8]) {
     }
 }
 
+/// Converts a BGRA image (`stride` bytes per row) to planar YCbCr 4:4:4 (`[Y, Cb, Cr]`, each
+/// `w * h` bytes, BT.709 limited range) into `out`, shrinking by averaging covered source pixels.
+pub fn bgra_to_i444(
+    src: &[u8],
+    stride: usize,
+    (sw, sh): (u32, u32),
+    (w, h): (u32, u32),
+    out: &mut Vec<u8>,
+) {
+    let (sw, sh, w, h) = (
+        sw.max(1) as usize,
+        sh.max(1) as usize,
+        w.max(1) as usize,
+        h.max(1) as usize,
+    );
+    let plane = w * h;
+    out.clear();
+    out.resize(plane * 3, 0);
+    let (y_plane, rest) = out.split_at_mut(plane);
+    let (cb_plane, cr_plane) = rest.split_at_mut(plane);
+    if (sw, sh) == (w, h) {
+        for y in 0..h {
+            let line = &src[y * stride..y * stride + w * 4];
+            let y_row = &mut y_plane[y * w..(y + 1) * w];
+            let cb_row = &mut cb_plane[y * w..(y + 1) * w];
+            let cr_row = &mut cr_plane[y * w..(y + 1) * w];
+            for (x, p) in line.chunks_exact(4).enumerate() {
+                let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                y_row[x] = luma(b, g, r);
+                let (u, v) = chroma(b, g, r);
+                cb_row[x] = u;
+                cr_row[x] = v;
+            }
+        }
+        return;
+    }
+    let xs = spans(sw, w);
+    let ys = spans(sh, h);
+    let mut acc = vec![0u32; sw * 3];
+    for (y, &(ya, yb)) in ys.iter().enumerate() {
+        acc.fill(0);
+        for sy in ya..yb {
+            let line = &src[sy * stride..sy * stride + sw * 4];
+            for (a, p) in acc.chunks_exact_mut(3).zip(line.chunks_exact(4)) {
+                a[0] += p[0] as u32;
+                a[1] += p[1] as u32;
+                a[2] += p[2] as u32;
+            }
+        }
+        let y_row = &mut y_plane[y * w..(y + 1) * w];
+        let cb_row = &mut cb_plane[y * w..(y + 1) * w];
+        let cr_row = &mut cr_plane[y * w..(y + 1) * w];
+        for (o, &(xa, xb)) in xs.iter().enumerate() {
+            let n = ((yb - ya) * (xb - xa)) as u32;
+            let (mut b, mut g, mut r) = (0u32, 0u32, 0u32);
+            for a in acc[xa * 3..xb * 3].chunks_exact(3) {
+                b += a[0];
+                g += a[1];
+                r += a[2];
+            }
+            let b = ((b + n / 2) / n) as i32;
+            let g = ((g + n / 2) / n) as i32;
+            let r = ((r + n / 2) / n) as i32;
+            y_row[o] = luma(b, g, r);
+            let (u, v) = chroma(b, g, r);
+            cb_row[o] = u;
+            cr_row[o] = v;
+        }
+    }
+}
+
 /// Draws a straight-alpha BGRA pointer image (`shape_w` pixels wide) over `region`, a `rw`×`rh`
 /// BGRA patch of the screen whose top-left is the shape's pixel (`ox`, `oy`).
 pub fn blend_pointer(region: &mut [u8], (rw, rh): (u32, u32), shape: &[u8], shape_w: u32, (ox, oy): (u32, u32)) {
@@ -209,5 +280,31 @@ mod tests {
         let mut region = solid(1, 1, [100, 100, 100, 255]);
         blend_pointer(&mut region, (1, 1), &shape, 2, (0, 1));
         assert_eq!(region, [178, 178, 178, 255]);
+    }
+
+    #[test]
+    fn i444_preserves_per_pixel_chroma_and_scales() {
+        // 2×1: pixel 0 pure red, pixel 1 pure blue — 4:4:4 must keep both chromas distinct.
+        let src = [0, 0, 255, 255, 255, 0, 0, 255];
+        let mut out = Vec::new();
+        bgra_to_i444(&src, 8, (2, 1), (2, 1), &mut out);
+        assert_eq!(out.len(), 6);
+        // Y: red=63, blue=32; Cb: red=102, blue=240; Cr: red=240, blue=118.
+        assert_eq!(&out[0..2], &[63, 32]);
+        assert_eq!(&out[2..4], &[102, 240]);
+        assert_eq!(&out[4..6], &[240, 118]);
+
+        // Downscale 4×2 (left red, right blue) with padded 24-byte stride -> 2×1.
+        let mut padded = vec![0xAAu8; 24 * 2];
+        for y in 0..2 {
+            for x in 0..4 {
+                let px = if x < 2 { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+                padded[y * 24 + x * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        bgra_to_i444(&padded, 24, (4, 2), (2, 1), &mut out);
+        assert_eq!(&out[0..2], &[63, 32]);
+        assert_eq!(&out[2..4], &[102, 240]);
+        assert_eq!(&out[4..6], &[240, 118]);
     }
 }

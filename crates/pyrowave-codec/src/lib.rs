@@ -55,7 +55,7 @@ pub use bitstream::{BlockHeader, Pwv1Header, SequenceHeader};
 pub use color::{ColorOptions, RgbFrameRef, RgbImage8, RgbOrder};
 pub use container::{Pwv1Reader, Pwv1Writer};
 pub use decoder::{DecodedFrame, Decoder, DecoderOptions, PushStatus};
-pub use encoder::{EncodedBlock, EncodedFrame, Encoder, EncoderOptions};
+pub use encoder::{EncodedBlock, EncodedFrame, Encoder, EncoderOptions, TdcConfig};
 pub use error::{Error, Result};
 pub use format::{
     ChromaSiting, ChromaSubsampling, ColorPrimaries, Plane, TransferFunction, VideoInfo,

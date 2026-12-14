@@ -398,9 +398,13 @@ mod tests {
             ..Default::default()
         };
 
-        for (w, h) in [(1920u32, 1080u32), (2560u32, 1440u32)] {
-            let mut info =
-                uulan_pyrowave::VideoInfo::new(w, h, uulan_pyrowave::ChromaSubsampling::Chroma420);
+        for (w, h, chroma) in [
+            (1920u32, 1080u32, uulan_pyrowave::ChromaSubsampling::Chroma420),
+            (1920u32, 1080u32, uulan_pyrowave::ChromaSubsampling::Chroma444),
+            (2560u32, 1440u32, uulan_pyrowave::ChromaSubsampling::Chroma420),
+            (2560u32, 1440u32, uulan_pyrowave::ChromaSubsampling::Chroma444),
+        ] {
+            let mut info = uulan_pyrowave::VideoInfo::new(w, h, chroma);
             info.ycbcr_range = uulan_pyrowave::YcbcrRange::Limited;
 
             let mut enc = uulan_pyrowave::Encoder::with_options(
@@ -551,8 +555,12 @@ mod tests {
                     10.0 * (255.0 * 255.0 / mse).log10()
                 }
             };
-            eprintln!("single-plane zero-copy {w}x{h}: RGB PSNR = {psnr:.2} dB ({} B/f)", bs.len());
-            assert!(psnr > 35.0, "low RGB PSNR {psnr:.2} dB at {w}x{h}");
+            eprintln!(
+                "single-plane zero-copy {w}x{h} {:?}: RGB PSNR = {psnr:.2} dB ({} B/f)",
+                chroma,
+                bs.len()
+            );
+            assert!(psnr > 35.0, "low RGB PSNR {psnr:.2} dB at {w}x{h} {chroma:?}");
 
             // Drop codec objects before shared views/images/fences.
             drop(enc);

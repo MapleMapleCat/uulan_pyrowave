@@ -31,9 +31,6 @@ pub(crate) const IDWT_MIXED_SPV: &[u8] =
 pub(crate) const IDWT_FP32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/idwt_fp32.spv"));
 /// 8×8 自适应量化与各量化档位率失真（RD）统计内核。
 pub(crate) const QUANT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant.spv"));
-/// GPU 32×32 块级增量判脏内核：对满质量量化块计算 64-bit 指纹并与上一帧对比输出 SKIP/UPDATE/CLEAR。
-pub(crate) const BLOCK_DIFF_SPV: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/block_diff.spv"));
 /// GPU RDO 阶段 1：逐块扫描各量化步长的码率-失真斜率并累加到 2048 个 λ 直方图桶。
 pub(crate) const RDO_ANALYZE_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rdo_analyze.spv"));
@@ -47,8 +44,18 @@ pub(crate) const RDO_RESOLVE_SPV: &[u8] =
 pub(crate) const PACK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pack.spv"));
 /// 诊断用：原版 PyroWave 的 `block_packing.comp`，仅在 `UULAN_PIPELINE_PROBE` 下编译用于静态指标对比，不参与派发。
 pub(crate) const ORIG_PACK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/orig_pack.spv"));
-/// GPU 解码端熵解包与反量化内核：直接将恢复的系数写入小波金字塔存储图像。
-pub(crate) const DEQUANT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant.spv"));
+/// GPU 解码端熵解包与反量化内核（`R16_SFLOAT` 存储图像变体，支持 TDC 原地累加/跳过）。
+pub(crate) const DEQUANT_R16F_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dequant_r16f.spv"));
+/// GPU 解码端熵解包与反量化内核（`R32_SFLOAT` 存储图像变体，支持 TDC 原地累加/跳过）。
+pub(crate) const DEQUANT_R32F_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dequant_r32f.spv"));
+/// GPU 编码端 TDC 闭环参考金字塔更新内核（`R16_SFLOAT`，与解码端 `dequant` 同源反量化）。
+pub(crate) const UPDATE_REF_R16F_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/update_ref_r16f.spv"));
+/// GPU 编码端 TDC 闭环参考金字塔更新内核（`R32_SFLOAT`，与解码端 `dequant` 同源反量化）。
+pub(crate) const UPDATE_REF_R32F_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/update_ref_r32f.spv"));
 /// 前置 GPU 缩放、传输函数（EOTF/OETF）变换与 RGB→YCbCr 预处理内核，通过 4 个特化常量按需实例化管线。
 pub(crate) const SCALER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scaler.spv"));
 /// 解码端 Cb/Cr → 交错 NV12 UV 平面打包内核（用于 D3D11/DXGI NV12 零拷贝输出）。

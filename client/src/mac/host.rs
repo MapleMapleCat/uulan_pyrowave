@@ -219,7 +219,7 @@ impl HostSession for MacSession {
         let c = ctx(self.id).ok_or_else(|| anyhow::anyhow!("session stopped during startup"))?;
         *c.video.lock().unwrap() = Some(out);
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
-        let v = json_of(unsafe { ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio) });
+        let v = json_of(unsafe { ls_hs_video_start(self.id, spec.hevc, spec.hevc && spec.chroma_444, spec.cursor_in_video, spec.audio) });
         if let Some(e) = swift_error(&v) {
             return Err(e);
         }

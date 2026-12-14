@@ -125,6 +125,10 @@ struct DecodeContext {
     offsets_staging: GpuBuffer,
     /// 设备本地每块偏移表 SSBO（供 `dequant.comp` binding 1 读取）。
     offsets_device: GpuBuffer,
+    /// 宿主可见单帧控制参数 staging（`[is_tdc_frame, 0, 0, 0]`）。
+    frame_params_staging: GpuBuffer,
+    /// 设备本地单帧控制参数 SSBO（供 `dequant.comp` binding 3 读取）。
+    frame_params_device: GpuBuffer,
     /// 3 路设备本地 `R8_UNORM` 解码输出图像（`CONCURRENT` 跨 Compute 与 AsyncTransfer 队列）。
     out_images: [GpuImage; 3],
     /// `out_images` 对应的 2D `STORAGE` 视图（供末级 `IdwtFinal` 写入）。
@@ -212,6 +216,8 @@ pub struct GpuDecoder {
     last_timestamps: [u64; 8],
     /// 外部 GPU 零拷贝解码路径的双帧上下文轮转索引（0 / 1）。
     ext_ctx_next: usize,
+    /// 下一帧提交是否为 TDC 帧（`false` = 全量关键帧清零缺块，`true` = TDC 帧原地保留缺块并累加残差）。
+    next_is_tdc: bool,
     /// 分阶段提交中途出错时置位，指示 `Drop` 兜底调用带锁 `wait_idle()`。
     needs_device_wait: bool,
 }
@@ -308,7 +314,11 @@ impl GpuDecoder {
 
         let perf_stage = match std::env::var("UULAN_PERF_STAGE").as_deref() {
             Ok("idwt") => Some(PipelineKind::IdwtFinal(precision)),
-            Ok("dequant") => Some(PipelineKind::Dequant),
+            Ok("dequant") => Some(if pyramid.level_is_f16(0) {
+                PipelineKind::DequantR16f
+            } else {
+                PipelineKind::DequantR32f
+            }),
             _ => None,
         };
         let mut perf_tagged = false;
@@ -338,8 +348,13 @@ impl GpuDecoder {
             pc[2] = band.block32_start;
             pc[3] = blocks_x_32;
             pc[4] = block_count as u32;
+            let kind = if pyramid.level_is_f16(band.level) {
+                PipelineKind::DequantR16f
+            } else {
+                PipelineKind::DequantR32f
+            };
             static_ops.push(StaticDecodeOp {
-                kind: PipelineKind::Dequant,
+                kind,
                 layout: ctx.dequant_pipeline_layout(),
                 shared_set: vk::DescriptorSet::null(),
                 slot: DecodeOpSlot::Dequant(band_idx),
@@ -348,7 +363,7 @@ impl GpuDecoder {
                 push_bytes: 20,
                 barrier_before: false,
                 timestamp: 0,
-                perf: tag_perf(PipelineKind::Dequant),
+                perf: tag_perf(kind),
             });
         }
 
@@ -415,7 +430,7 @@ impl GpuDecoder {
         if let Some(op) = static_ops
             .iter_mut()
             .rev()
-            .find(|op| op.kind == PipelineKind::Dequant)
+            .find(|op| matches!(op.kind, PipelineKind::DequantR16f | PipelineKind::DequantR32f))
         {
             op.timestamp = 1;
         }
@@ -457,6 +472,19 @@ impl GpuDecoder {
             let offsets_device = GpuBuffer::new(
                 ctx.clone(),
                 offsets_bytes,
+                usage | vk::BufferUsageFlags::TRANSFER_DST,
+                false,
+            )?;
+            let frame_params_staging = GpuBuffer::new(
+                ctx.clone(),
+                16,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                true,
+            )?;
+            frame_params_staging.write_u32s(0, &[0, 0, 0, 0]);
+            let frame_params_device = GpuBuffer::new(
+                ctx.clone(),
+                16,
                 usage | vk::BufferUsageFlags::TRANSFER_DST,
                 false,
             )?;
@@ -521,6 +549,7 @@ impl GpuDecoder {
                     payload_device.buffer,
                     offsets_device.buffer,
                     pyramid.band_views[band.component][band.level][band.band].view,
+                    frame_params_device.buffer,
                 );
             }
             let final_alloc = ws.allocate_sets_layout(ctx.dwt_set_layout(), 3)?;
@@ -616,6 +645,8 @@ impl GpuDecoder {
                 payload_device,
                 offsets_staging,
                 offsets_device,
+                frame_params_staging,
+                frame_params_device,
                 out_images,
                 out_views,
                 uv_image,
@@ -654,6 +685,7 @@ impl GpuDecoder {
             last_gpu_time_us: 0.0,
             last_timestamps: [0; 8],
             ext_ctx_next: 0,
+            next_is_tdc: false,
             needs_device_wait: false,
         };
         for idx in 0..FRAME_CONTEXTS {
@@ -665,6 +697,11 @@ impl GpuDecoder {
     /// 返回关联的 [`GpuContext`]。
     pub fn context(&self) -> &Arc<GpuContext> {
         &self.ws.ctx
+    }
+
+    /// 设置下一帧解码是否为 TDC 帧（默认 `false` 保持向后兼容）。
+    pub fn set_next_frame_tdc(&mut self, is_tdc: bool) {
+        self.next_is_tdc = is_tdc;
     }
 
     /// 异步提交已连续打包的 payload + offsets（零逐块遍历，直接批量拷贝上传）。
@@ -1088,6 +1125,7 @@ impl GpuDecoder {
         if offsets.len() < block_count {
             return Err(Error::InvalidBitstream("offsets table shorter than block_count"));
         }
+        let is_tdc = u32::from(self.next_is_tdc);
         let fctx = &mut self.contexts[ctx_idx];
         let payload_dst = fctx.payload_staging.as_mut_bytes();
         payload_dst[..payload.len()].copy_from_slice(payload);
@@ -1097,8 +1135,10 @@ impl GpuDecoder {
             bytemuck::cast_slice_mut(&mut fctx.offsets_staging.as_mut_bytes()[..(block_count + 1) * 4]);
         offsets_dst[..block_count].copy_from_slice(&offsets[..block_count]);
         offsets_dst[block_count] = payload.len() as u32;
+        fctx.frame_params_staging.write_u32s(0, &[is_tdc, 0, 0, 0]);
         fctx.payload_staging.flush_all();
         fctx.offsets_staging.flush_all();
+        fctx.frame_params_staging.flush_all();
 
         let upload_bytes = ((payload.len() + 15) & !3).min(fctx.payload_device.size as usize) as u64;
         let offsets_bytes = (block_count + 1) as u64 * 4;
@@ -1126,6 +1166,12 @@ impl GpuDecoder {
                 fctx.offsets_staging.buffer,
                 fctx.offsets_device.buffer,
                 &[vk::BufferCopy::default().size(offsets_bytes)],
+            );
+            device.cmd_copy_buffer(
+                cmd,
+                fctx.frame_params_staging.buffer,
+                fctx.frame_params_device.buffer,
+                &[vk::BufferCopy::default().size(16)],
             );
             // 上传完成屏障（`TRANSFER(TRANSFER_WRITE) -> COMPUTE_SHADER(SHADER_READ | SHADER_WRITE)`）：
             // 确保随后 `compute_cmd` 中的 `dequant.comp` 读取 `payload_device` 和 `offsets_device` 时数据已就绪。
@@ -1175,6 +1221,7 @@ impl GpuDecoder {
     ) -> Result<u64> {
         let payload_cap = self.payload_capacity;
         let block_count = self.block_count;
+        let is_tdc = u32::from(self.next_is_tdc);
         let fctx = &mut self.contexts[ctx_idx];
         let payload_dst = fctx.payload_staging.as_mut_bytes();
         let offsets_dst: &mut [u32] =
@@ -1203,9 +1250,11 @@ impl GpuDecoder {
         let pad_end = (cursor + 16).min(payload_dst.len());
         payload_dst[cursor..pad_end].fill(0);
         offsets_dst[block_count] = cursor as u32;
+        fctx.frame_params_staging.write_u32s(0, &[is_tdc, 0, 0, 0]);
 
         fctx.payload_staging.flush_all();
         fctx.offsets_staging.flush_all();
+        fctx.frame_params_staging.flush_all();
 
         let upload_bytes = ((cursor + 15) & !3).min(fctx.payload_device.size as usize) as u64;
         let offsets_bytes = (block_count + 1) as u64 * 4;
@@ -1232,6 +1281,12 @@ impl GpuDecoder {
                 fctx.offsets_staging.buffer,
                 fctx.offsets_device.buffer,
                 &[vk::BufferCopy::default().size(offsets_bytes)],
+            );
+            device.cmd_copy_buffer(
+                cmd,
+                fctx.frame_params_staging.buffer,
+                fctx.frame_params_device.buffer,
+                &[vk::BufferCopy::default().size(16)],
             );
             // 上传完成屏障（`TRANSFER(TRANSFER_WRITE) -> COMPUTE_SHADER(SHADER_READ | SHADER_WRITE)`）：
             // 保证设备本地 `payload_device`/`offsets_device` 拷贝对紧随其后的 Dequant 计算可见。
@@ -1304,11 +1359,10 @@ impl GpuDecoder {
                 device.cmd_reset_query_pool(cmd, qp, 0, 8);
             }
 
-            // 帧首共享金字塔保护屏障（`COMPUTE_SHADER(SHADER_READ | SHADER_WRITE)` →
-            // `COMPUTE_SHADER(SHADER_WRITE)`，`UNDEFINED → GENERAL`）：
-            // 防止本帧 Dequant 覆写共享金字塔与上一帧上下文仍在读取的 iDWT 产生 WAR 冒险，
-            // 同时允许驱动丢弃上一帧金字塔的压缩 AUX 元数据（对齐原版）。
-            let (pyramid_barrier_count, pyramid_barriers) = self.pyramid.discard_barriers();
+            // 帧首共享金字塔保留屏障（`GENERAL → GENERAL`，`SHADER_READ | SHADER_WRITE → SHADER_READ | SHADER_WRITE`）：
+            // 1) 隔离上一帧 iDWT 读取与本帧 Dequant 读写的 WAR/WAW 冒险；
+            // 2) 保留 31 个编码子带的上一帧系数，使 `pyramid` 直接兼任 TDC 解码参考缓存（零额外显存）。
+            let (pyramid_barrier_count, pyramid_barriers) = self.pyramid.preserve_barriers();
             device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,

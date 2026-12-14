@@ -154,6 +154,14 @@ impl SessionLink {
         }
     }
 
+    /// Propagate viewer-advertised PyroWave TDC support (`U_HELLO_F_PYROWAVE_TDC`) to the encoder.
+    pub fn set_pyrowave_tdc(&self, enabled: bool) {
+        let v = self.video.lock().unwrap().clone();
+        if let Some(v) = v {
+            v.set_pyrowave_tdc(enabled);
+        }
+    }
+
     /// The lock screen or an elevation prompt is up (or gone): the viewer says it can't be seen.
     pub fn secure_desktop(&self, on: bool) {
         if !self.hello_sent.load(Relaxed) || self.secure_desktop.swap(on, Relaxed) == on {
@@ -688,7 +696,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
-        let (l, s) = (Arc::downgrade(&link), Arc::downgrade(&session));
+        let (l, l_caps, s) = (Arc::downgrade(&link), Arc::downgrade(&link), Arc::downgrade(&session));
         server.udp.begin_session(
             token,
             ip,
@@ -710,6 +718,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
                         l.request_keyframe()
                     }
                 }),
+                on_caps: Box::new(move |flags| {
+                    if let Some(l) = l_caps.upgrade() {
+                        l.set_pyrowave_tdc((flags & U_HELLO_F_PYROWAVE_TDC) != 0);
+                    }
+                }),
                 telemetry: Box::new(move |t| {
                     if let Some(s) = s.upgrade() {
                         s.inbox.lock().unwrap().push(t, now_us());
@@ -727,7 +740,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         hevc: hello.hevc,
         pyrowave: hello.pyrowave,
         pyrowave_gpu: hello.pyrowave_gpu,
-        chroma_444: !hello.pyrowave && hello.hevc && hello.flags & F_CHROMA_444 != 0,
+        chroma_444: (hello.hevc || hello.pyrowave) && hello.flags & F_CHROMA_444 != 0,
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
@@ -865,13 +878,27 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let (tx, rx) = channel();
     *link.ctl.lock().unwrap() = Some(tx);
     {
-        let init_eff_kbps = effective_kbps_for(ctrl.kbps(), geometry.base, geometry.cur, info.pyrowave);
+        let env_pace_mbps = std::env::var("UULAN_PACE_MBPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let pace = if let Some(p) = env_pace_mbps.filter(|&p| p > 0) {
+            PaceController::new_with_start(p, p)
+        } else if info.pyrowave && server.opts.pace_max_mbps >= crate::adapt::pace::MAX_MBPS {
+            PaceController::new_with_start(
+                crate::adapt::pace::PYROWAVE_START_MBPS,
+                crate::adapt::pace::PYROWAVE_MAX_MBPS,
+            )
+        } else {
+            PaceController::new(server.opts.pace_max_mbps)
+        };
+        let unpaced = env_pace_mbps == Some(0);
         let control = Control {
             session: session.clone(),
             video,
-            adapt: Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry),
+            adapt: Adaptation::new(ctrl, pace, telemetry),
             geometry,
             pyrowave: info.pyrowave,
+            unpaced,
             hidden: false,
             resize_due: false,
             telemetry,
@@ -880,8 +907,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             five: FiveSec::default(),
             tlog: server.tlog.clone(),
         };
-        if info.pyrowave {
-            server.udp.set_pace_mbps(pyrowave_pace_mbps(init_eff_kbps));
+        if unpaced {
+            server.udp.set_pace_mbps(0);
         } else {
             server.udp.set_pace_mbps(control.adapt.pace.mbps() as u64);
         }
@@ -921,11 +948,6 @@ struct FiveSec {
     client: bool,
 }
 
-/// Smooth UDP pacing for PyroWave intra frames (~3.5× target bitrate, min 120 Mbit/s, no upper cap).
-fn pyrowave_pace_mbps(effective_kbps: u32) -> u64 {
-    ((effective_kbps as u64).saturating_mul(35) / 10_000).max(120)
-}
-
 /// The session's control loop: owns the adaptation and the stream geometry.
 struct Control {
     session: Arc<Session>,
@@ -933,6 +955,7 @@ struct Control {
     adapt: Adaptation,
     geometry: Geometry,
     pyrowave: bool,
+    unpaced: bool,
     hidden: bool,
     resize_due: bool,
     telemetry: bool,
@@ -997,12 +1020,6 @@ impl Control {
         }
     }
 
-    fn sync_pyrowave_pace(&self, kbps: u32) {
-        if self.pyrowave {
-            self.session.udp.set_pace_mbps(pyrowave_pace_mbps(kbps));
-        }
-    }
-
     /// Minimized viewer: nobody is looking, so a low frame rate.
     fn set_hidden(&mut self, h: bool) {
         if h == self.hidden {
@@ -1011,7 +1028,6 @@ impl Control {
         self.hidden = h;
         let (fps, kbps) = self.rate_now();
         self.video.set_rate(fps, kbps);
-        self.sync_pyrowave_pace(kbps);
         log(format!("viewer {}: {fps} fps / {kbps} kbps", if h { "minimized" } else { "restored" }));
     }
 
@@ -1054,7 +1070,6 @@ impl Control {
         });
         match self.video.resize(size, fps, kbps, announce) {
             Ok(()) => {
-                self.sync_pyrowave_pace(kbps);
                 self.geometry.resized(size, now_us());
                 self.cursor_scale();
                 log(format!(
@@ -1114,7 +1129,7 @@ impl Control {
                 "send_kbps": u.bytes as f64 * 8.0 * 2.0 / 1000.0,
                 "retransmits": u.retransmits,
                 "send_errors": u.send_errors,
-                "pace_mbps": self.adapt.pace.mbps(),
+                "pace_mbps": self.session.udp.pace_mbps(),
             },
         });
         if let Some(last) = deltas.last() {
@@ -1198,7 +1213,7 @@ impl Control {
         for act in self.adapt.tick(&host, &deltas, last_rx, self.hidden, now) {
             match act {
                 Action::Pace { old, new } => {
-                    if !self.pyrowave {
+                    if !self.unpaced {
                         s.udp.set_pace_mbps(new as u64);
                     }
                     log(format!("pace {old} -> {new} Mbit/s (large-frame loss)"));
@@ -1219,7 +1234,6 @@ impl Control {
                     if !self.hidden {
                         let kbps = effective_kbps_for(c.new_kbps, self.geometry.base, self.geometry.cur, self.pyrowave);
                         self.video.set_rate(c.new_fps, kbps);
-                        self.sync_pyrowave_pace(kbps);
                     }
                     if self.telemetry {
                         s.link.send(T_STREAM_TARGETS, &hello::stream_targets(c.reason, c.new_fps, c.new_kbps, c.revision));
@@ -1295,7 +1309,7 @@ impl Control {
                 f.bytes as f64 * 8.0 / 5.0 / 1e6,
                 f.retx,
                 f.errors,
-                self.adapt.pace.mbps(),
+                self.session.udp.pace_mbps(),
             );
             if f.client {
                 line += &format!(

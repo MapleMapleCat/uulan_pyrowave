@@ -193,6 +193,8 @@ pub trait Video: Send + Sync {
     /// size is sent, calls `announce(first frame id, 4:4:4)`: the viewer must hear first.
     fn resize(&self, size: (u32, u32), fps: u32, kbps: u32, announce: Box<dyn FnOnce(u32, bool) + Send>) -> anyhow::Result<()>;
     fn request_keyframe(&self);
+    /// Enable or disable PyroWave Temporal Differential Coding (TDC) when negotiated with the viewer.
+    fn set_pyrowave_tdc(&self, _enabled: bool) {}
     fn take_stats(&self) -> VideoStats;
     fn stop(&self);
 }

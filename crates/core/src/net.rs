@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,9 @@ pub struct Frame {
     pub id: u32,
     pub key: bool,
     pub data: Vec<u8>,
+    /// True when this frame's `U_PYRO_BLK` packets were already pushed incrementally via
+    /// `PyroStreamMsg::Chunk` (zero whole-frame reassembly; `data` is empty).
+    pub streamed: bool,
     /// Capture time translated to the client clock (None until clock sync converges).
     pub capture_us: Option<u64>,
     /// Client monotonic time when the first packet of this frame arrived.
@@ -106,6 +109,28 @@ pub struct Frame {
     /// True if any NACK was sent for this frame before completion.
     #[allow(dead_code)]
     pub had_nack: bool,
+}
+
+/// Ordered FIFO stream for zero-reassembly PyroWave decoding: individual `U_PYRO_BLK` packets
+/// arrive as `Chunk` while the frame is still in flight on the wire, followed by `Frame` once
+/// complete or `allow_partial` ready.
+pub enum PyroStreamMsg {
+    Chunk { frame_id: u32, data: Arc<[u8]> },
+    Frame(Frame),
+}
+
+pub type PyroStreamSink = Sender<PyroStreamMsg>;
+
+#[derive(Clone, Default)]
+pub struct PyroStreamSlot(Arc<Mutex<Option<PyroStreamSink>>>);
+
+impl PyroStreamSlot {
+    pub fn set(&self, sink: PyroStreamSink) {
+        *self.0.lock().unwrap() = Some(sink);
+    }
+    fn take(&self) -> Option<PyroStreamSink> {
+        self.0.lock().unwrap().take()
+    }
 }
 
 pub enum Event {
@@ -1044,6 +1069,7 @@ pub struct Client {
     pub audio: Arc<AudioQueue>,
     pub frames: Receiver<Frame>,
     pub frame_sink: FrameSinkSlot,
+    pub pyro_stream: PyroStreamSlot,
     pub events: Receiver<Event>,
     pub closer: Closer,
 }
@@ -1364,6 +1390,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         rx.ask_small_packets(now_us());
     }
     let frame_sink = rx.sink_slot.clone();
+    let pyro_stream = rx.pyro_stream_slot.clone();
     std::thread::Builder::new()
         .name("udp-rx".into())
         .spawn(move || rx.run())?;
@@ -1375,6 +1402,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         audio,
         frames: frame_rx,
         frame_sink,
+        pyro_stream,
         events: ev_rx,
         closer,
     })
@@ -1495,19 +1523,271 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
 const K_PACKET_THRESHOLD: u16 = 3;
 /// Tighter reordering threshold for UEP-protected critical PyroWave packets.
 const K_CRIT_THRESHOLD: u16 = 2;
+/// Short grace window after `all_out` on FEC-protected frames so slightly reordered trailing
+/// `U_FEC` parity shards (or `dup_crit` packets) still recover in 0 RTT before NACK fires.
+/// Must stay strictly below `ALIVE_GAP_US` (2000 us) so static desktops never stall.
+const FEC_ALL_OUT_GRACE_US: u64 = 1_000;
+
+/// Maximum bytes allowed for a single reassembled frame buffer (or ALF payload accumulation).
+const MAX_REASSEMBLY_BYTES: usize = 16 << 20;
+/// Maximum fragment count per frame (bounds both `Asm` and `AlfAsm` per-fragment metadata).
+const MAX_REASSEMBLY_FRAGS: u16 = 8_192;
+/// Maximum total bytes accounted across all incomplete frames in a single `UdpRx` session.
+const MAX_SESSION_REASSEMBLY_BYTES: usize = 64 << 20;
+/// Hard cap on simultaneously tracked incomplete frames in `UdpRx::frames`.
+const MAX_PENDING_FRAMES: usize = 256;
+/// Threshold for synchronous vs asynchronous RS FEC recovery on the UDP receive thread.
+/// Single small missing shard (`missing == 1 && shard_len <= FEC_SYNC_MAX_SHARD_LEN`) runs
+/// synchronously; multi-shard or large-shard erasures offload to the dedicated FEC worker.
+const FEC_SYNC_MAX_SHARD_LEN: usize = 2_048;
+/// Bounded in-flight queue depth for the dedicated FEC worker thread.
+const FEC_WORKER_QUEUE_CAP: usize = 16;
+
+#[inline]
+fn should_offload_fec(missing_count: usize, shard_len: usize) -> bool {
+    missing_count > 1 || shard_len > FEC_SYNC_MAX_SHARD_LEN
+}
+
+/// Packs variable-length PyroWave ALF shards into a single reusable contiguous buffer using the
+/// `[u16 LE valid_len | payload | zero_pad]` wire format matching `send_pyro_crit_fec`.
+fn pack_alf_present_shards<'a>(
+    present: &[(usize, &[u8])],
+    shard_len: usize,
+    scratch: &'a mut Vec<u8>,
+) -> Option<Vec<(usize, &'a [u8])>> {
+    let total = present.len().checked_mul(shard_len)?;
+    scratch.clear();
+    scratch.resize(total, 0);
+    for (slot, &(_, raw)) in present.iter().enumerate() {
+        if 2 + raw.len() > shard_len {
+            return None;
+        }
+        let dst = &mut scratch[slot * shard_len..(slot + 1) * shard_len];
+        dst[0..2].copy_from_slice(&(raw.len() as u16).to_le_bytes());
+        dst[2..2 + raw.len()].copy_from_slice(raw);
+    }
+    let mut out = Vec::with_capacity(present.len());
+    for (slot, &(local, _)) in present.iter().enumerate() {
+        out.push((local, &scratch[slot * shard_len..(slot + 1) * shard_len]));
+    }
+    Some(out)
+}
+
+enum FecJob {
+    Video {
+        fid: u32,
+        group_idx: usize,
+        k: usize,
+        shard_len: usize,
+        present_data: Vec<(usize, Vec<u8>)>,
+        missing_local: Vec<usize>,
+        present_parity: Vec<(u8, Vec<u8>)>,
+    },
+    Alf {
+        fid: u32,
+        group_idx: usize,
+        k: usize,
+        shard_len: usize,
+        present_data: Vec<(usize, Arc<[u8]>)>,
+        missing_local: Vec<usize>,
+        present_parity: Vec<(u8, Vec<u8>)>,
+    },
+}
+
+struct FecResult {
+    fid: u32,
+    group_idx: usize,
+    pyro_alf: bool,
+    missing_local: Vec<usize>,
+    recovered: Option<Vec<Vec<u8>>>,
+}
+
+/// Dedicated background worker for heavy GF(256) RS erasure recovery so multi-shard or
+/// jumbo-MTU FEC decodes do not block UDP packet reception.
+struct FecWorker {
+    tx: Option<SyncSender<FecJob>>,
+    rx: Receiver<FecResult>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FecWorker {
+    fn spawn() -> Option<Self> {
+        let (job_tx, job_rx) = sync_channel::<FecJob>(FEC_WORKER_QUEUE_CAP);
+        let (res_tx, res_rx) = channel::<FecResult>();
+        let join = std::thread::Builder::new()
+            .name("uulan-fec".into())
+            .spawn(move || {
+                let mut alf_pad_buf: Vec<u8> = Vec::new();
+                while let Ok(job) = job_rx.recv() {
+                    let res = match job {
+                        FecJob::Video {
+                            fid,
+                            group_idx,
+                            k,
+                            shard_len,
+                            present_data,
+                            missing_local,
+                            present_parity,
+                        } => {
+                            let p_data: Vec<(usize, &[u8])> = present_data
+                                .iter()
+                                .map(|(l, b)| (*l, b.as_slice()))
+                                .collect();
+                            let p_par: Vec<(u8, &[u8])> = present_parity
+                                .iter()
+                                .map(|(r, b)| (*r, b.as_slice()))
+                                .collect();
+                            let recovered = crate::fec::decode_missing(
+                                k,
+                                shard_len,
+                                &p_data,
+                                &missing_local,
+                                &p_par,
+                            );
+                            FecResult {
+                                fid,
+                                group_idx,
+                                pyro_alf: false,
+                                missing_local,
+                                recovered,
+                            }
+                        }
+                        FecJob::Alf {
+                            fid,
+                            group_idx,
+                            k,
+                            shard_len,
+                            present_data,
+                            missing_local,
+                            present_parity,
+                        } => {
+                            let raw_refs: Vec<(usize, &[u8])> = present_data
+                                .iter()
+                                .map(|(l, b)| (*l, b.as_ref()))
+                                .collect();
+                            let recovered =
+                                pack_alf_present_shards(&raw_refs, shard_len, &mut alf_pad_buf)
+                                    .and_then(|padded| {
+                                        let p_par: Vec<(u8, &[u8])> = present_parity
+                                            .iter()
+                                            .map(|(r, b)| (*r, b.as_slice()))
+                                            .collect();
+                                        crate::fec::decode_missing(
+                                            k,
+                                            shard_len,
+                                            &padded,
+                                            &missing_local,
+                                            &p_par,
+                                        )
+                                    });
+                            FecResult {
+                                fid,
+                                group_idx,
+                                pyro_alf: true,
+                                missing_local,
+                                recovered,
+                            }
+                        }
+                    };
+                    if res_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(job_tx),
+            rx: res_rx,
+            join: Some(join),
+        })
+    }
+
+    fn try_submit(&self, job: FecJob) -> Result<(), FecJob> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(job);
+        };
+        tx.try_send(job).map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(j)
+            | std::sync::mpsc::TrySendError::Disconnected(j) => j,
+        })
+    }
+}
+
+impl Drop for FecWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+#[inline]
+fn checked_frame_bytes(count: u16, chunk: usize) -> Option<usize> {
+    if count == 0 || count > MAX_REASSEMBLY_FRAGS {
+        return None;
+    }
+    let bytes = (count as usize).checked_mul(chunk)?;
+    (bytes <= MAX_REASSEMBLY_BYTES).then_some(bytes)
+}
+
+#[inline]
+fn asm_meta_bytes(count: u16, is_alf: bool) -> usize {
+    let n = count as usize;
+    // have(1) + counted_missing(1) + nacked_at(8) + nack_tries(1) + fec_owner(2)
+    let base = n * (1 + 1 + std::mem::size_of::<u64>() + 1 + std::mem::size_of::<u16>());
+    if is_alf {
+        // pkts(Option<Arc<[u8]>>) + streamed_pkts(1)
+        base + n * (std::mem::size_of::<Option<Arc<[u8]>>>() + 1)
+    } else {
+        base
+    }
+}
 
 /// One RS FEC group inside an `Asm` frame (allocated only when `U_FEC` packets arrive).
 struct FecGroup {
     start: u16,
+    stride: u8,
+    pyro_alf: bool,
+    shard_len: u16,
     data_count: u16,
     parity_count: u8,
     parities: Vec<(u8, Vec<u8>)>,
     recovered: bool,
+    pending_async: bool,
+}
+
+impl FecGroup {
+    #[inline]
+    fn stride_usize(&self) -> usize {
+        (self.stride as usize).max(1)
+    }
+
+    #[inline]
+    fn global_idx(&self, local: usize) -> usize {
+        self.start as usize + local * self.stride_usize()
+    }
+
+    #[inline]
+    fn last_global_idx(&self) -> usize {
+        self.start as usize + self.data_count.saturating_sub(1) as usize * self.stride_usize()
+    }
+
+    #[inline]
+    fn clear_parities(&mut self) -> usize {
+        let freed: usize = self.parities.iter().map(|(_, b)| b.len()).sum();
+        self.parities.clear();
+        freed
+    }
 }
 
 /// Variable-length PyroWave block-aligned ALF assembly state (allocated only for `U_PYRO_BLK` frames).
 struct AlfAsm {
-    pkts: Vec<Option<Vec<u8>>>,
+    pkts: Vec<Option<Arc<[u8]>>>,
+    /// True for indices already streamed directly to `PyroStreamSink` (prevents duplicates).
+    streamed_pkts: Vec<bool>,
+    /// True once this frame has entered zero-reassembly direct-feed streaming mode.
+    streamed: bool,
     crit_pkts: u16,
     got_crit: u16,
     seq_hdr_pkt: Option<u16>,
@@ -1537,6 +1817,8 @@ struct Asm {
     fec_last_len: Option<usize>,
     /// Active RS FEC groups for this frame (empty when FEC is not used).
     fec_groups: Vec<FecGroup>,
+    /// Direct fragment-to-FEC-group index (`u16::MAX` = not assigned to any known FEC group).
+    fec_owner: Vec<u16>,
     /// Present for PyroWave ALF block-aligned frames (`U_PYRO_BLK`), `None` for standard `U_VIDEO`.
     alf: Option<AlfAsm>,
     have: Vec<bool>,
@@ -1553,6 +1835,14 @@ struct Asm {
     hi: u16,
     /// `hi` as of the previous tick: a hole below it is a loss, not a packet still on the wire.
     prev_hi: u16,
+    /// Contiguous received prefix length (`have[0..contig]` are all true).
+    contig: u16,
+    /// Monotonic instant-NACK scan cursor for `U_VIDEO` / non-critical `U_PYRO_BLK` packets.
+    nack_scan: u16,
+    /// Monotonic instant-NACK scan cursor for PyroWave critical packets (`0..crit_pkts`).
+    crit_scan: u16,
+    /// Link-alive time when this frame first became `all_out` (0 = not yet `all_out`).
+    all_out_since_alive: u64,
     /// Link-alive time (UdpRx::alive_now) when the frame was first known / a fragment last arrived.
     first_alive: u64,
     last_rx_alive: u64,
@@ -1560,6 +1850,8 @@ struct Asm {
     nacked_at: Vec<u64>,
     /// NACKs sent per fragment: the retry interval doubles each time, at most NACK_TRIES.
     nack_tries: Vec<u8>,
+    /// Approximate bytes accounted against `UdpRx::reasm_bytes` for this in-flight frame.
+    accounted_bytes: usize,
 }
 
 impl Asm {
@@ -1573,6 +1865,7 @@ impl Asm {
             has_fec: false,
             fec_last_len: None,
             fec_groups: Vec::new(),
+            fec_owner: Vec::new(),
             alf: None,
             have: Vec::new(),
             counted_missing: Vec::new(),
@@ -1586,13 +1879,26 @@ impl Asm {
             nacks: 0,
             hi: 0,
             prev_hi: 0,
+            contig: 0,
+            nack_scan: 0,
+            crit_scan: 0,
+            all_out_since_alive: 0,
             first_alive: alive,
             last_rx_alive: 0,
             nacked_at: Vec::new(),
             nack_tries: Vec::new(),
+            accounted_bytes: 0,
         }
     }
-    fn init(&mut self, count: u16, chunk_hint: usize, est_chunk: usize, stats: &Stats) {
+    fn init(&mut self, count: u16, chunk_hint: usize, est_chunk: usize, stats: &Stats) -> Option<usize> {
+        let data_bytes = if chunk_hint > 0 || count == 1 {
+            checked_frame_bytes(count, chunk_hint)?
+        } else {
+            if count == 0 || count > MAX_REASSEMBLY_FRAGS {
+                return None;
+            }
+            0
+        };
         self.count = count;
         self.chunk_size = chunk_hint;
         let est_bytes = (count as usize).saturating_mul(if chunk_hint > 0 {
@@ -1605,13 +1911,15 @@ impl Asm {
         self.counted_missing = vec![self.whole_frame_missed; count as usize];
         self.nacked_at = vec![0; count as usize];
         self.nack_tries = vec![0; count as usize];
+        self.fec_owner = vec![u16::MAX; count as usize];
         if chunk_hint > 0 || count == 1 {
-            self.data = stats.take_frame_buf(count as usize * chunk_hint);
+            self.data = stats.take_frame_buf(data_bytes);
         }
         stats.add_pkts_expected(count as u32, self.big_frame);
         if self.whole_frame_missed {
             stats.add_pkts_missing_orig(count as u32, self.big_frame);
         }
+        Some(asm_meta_bytes(count, false).saturating_add(data_bytes))
     }
     fn init_alf(
         &mut self,
@@ -1620,7 +1928,10 @@ impl Asm {
         total_blocks: u32,
         est_chunk: usize,
         stats: &Stats,
-    ) {
+    ) -> Option<usize> {
+        if count == 0 || count > MAX_REASSEMBLY_FRAGS {
+            return None;
+        }
         self.count = count;
         self.chunk_size = est_chunk.max(MAX_PAYLOAD);
         let est_bytes = (count as usize).saturating_mul(self.chunk_size);
@@ -1629,8 +1940,11 @@ impl Asm {
         self.counted_missing = vec![self.whole_frame_missed; count as usize];
         self.nacked_at = vec![0; count as usize];
         self.nack_tries = vec![0; count as usize];
+        self.fec_owner = vec![u16::MAX; count as usize];
         self.alf = Some(AlfAsm {
             pkts: vec![None; count as usize],
+            streamed_pkts: vec![false; count as usize],
+            streamed: false,
             crit_pkts,
             got_crit: 0,
             seq_hdr_pkt: None,
@@ -1643,9 +1957,175 @@ impl Asm {
         if self.whole_frame_missed {
             stats.add_pkts_missing_orig(count as u32, self.big_frame);
         }
+        Some(asm_meta_bytes(count, true))
     }
     fn complete(&self) -> bool {
         self.count > 0 && self.got == self.count
+    }
+    #[inline]
+    fn mark_have(&mut self, i: usize) {
+        debug_assert!(!self.have[i]);
+        self.have[i] = true;
+        self.got += 1;
+        self.hi = self.hi.max(i as u16 + 1);
+        if i == self.contig as usize {
+            let mut c = i + 1;
+            while c < self.have.len() && self.have[c] {
+                c += 1;
+            }
+            self.contig = c as u16;
+        }
+    }
+    #[inline]
+    fn fec_superblock_size(&self) -> usize {
+        if self.count as usize >= 12 {
+            96
+        } else {
+            FEC_MAX_DATA_SHARDS
+        }
+    }
+    /// Looks up an existing FEC group in O(1) via `fec_owner[group_start]`, or creates and
+    /// registers a new disjoint FEC group, populating `fec_owner` once for all member fragments.
+    /// Returns `None` if the incoming group metadata conflicts/overlaps with an existing group.
+    fn register_or_find_fec_group(
+        &mut self,
+        pyro_alf: bool,
+        group_start: u16,
+        stride: u8,
+        shard_len: u16,
+        data_count: u16,
+        parity_count: u8,
+    ) -> Option<usize> {
+        let start_idx = group_start as usize;
+        if start_idx >= self.fec_owner.len() {
+            return None;
+        }
+        let existing = self.fec_owner[start_idx];
+        if existing != u16::MAX {
+            let g = self.fec_groups.get(existing as usize)?;
+            if g.pyro_alf == pyro_alf
+                && g.start == group_start
+                && g.stride == stride
+                && g.data_count == data_count
+            {
+                return Some(existing as usize);
+            }
+            return None;
+        }
+        if self.fec_groups.len() >= u16::MAX as usize {
+            return None;
+        }
+        let stride_u = (stride as usize).max(1);
+        for local in 0..data_count as usize {
+            let gi = start_idx + local * stride_u;
+            if gi >= self.fec_owner.len() || self.fec_owner[gi] != u16::MAX {
+                return None;
+            }
+        }
+        let gidx = self.fec_groups.len();
+        self.fec_groups.push(FecGroup {
+            start: group_start,
+            stride,
+            pyro_alf,
+            shard_len,
+            data_count,
+            parity_count,
+            parities: Vec::with_capacity(parity_count as usize),
+            recovered: false,
+            pending_async: false,
+        });
+        for local in 0..data_count as usize {
+            let gi = start_idx + local * stride_u;
+            self.fec_owner[gi] = gidx as u16;
+        }
+        Some(gidx)
+    }
+
+    /// Collects only the minimal missing shards from FEC group `gidx` that FEC cannot recover on
+    /// its own, preventing duplicate work between RS parity and NACK retransmissions.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_fec_group_nacks(
+        &mut self,
+        gidx: usize,
+        limit: usize,
+        parities_final: bool,
+        alive: u64,
+        retry: Option<u64>,
+        missing_in_group: &mut Vec<usize>,
+        out: &mut Vec<u16>,
+        newly_missing: &mut u32,
+    ) {
+        let g = &self.fec_groups[gidx];
+        if g.recovered || g.pending_async {
+            return;
+        }
+        let k = g.data_count as usize;
+        let start = g.start as usize;
+        let stride = g.stride_usize();
+        missing_in_group.clear();
+        for local in 0..k {
+            let gi = start + local * stride;
+            if gi < limit && !self.have[gi] {
+                missing_in_group.push(gi);
+            }
+        }
+        let miss = missing_in_group.len();
+        if miss == 0 {
+            return;
+        }
+        let usable_parity = if parities_final {
+            let p = g.parities.len();
+            // If we already hold >= miss parity shards yet `!g.recovered`, RS decode could not run
+            // (e.g. missing ALF buffer); fall back to NACKing all missing shards.
+            if p < miss {
+                p
+            } else {
+                0
+            }
+        } else {
+            g.parity_count as usize
+        };
+        let deficit = miss.saturating_sub(usable_parity);
+        if deficit == 0 {
+            return;
+        }
+        let mut in_flight = 0usize;
+        for &gi in missing_in_group.iter() {
+            let t = self.nacked_at[gi];
+            let still_waiting = match retry {
+                None => t != 0,
+                Some(r) => t != 0 && alive.saturating_sub(t) < r,
+            };
+            if still_waiting {
+                in_flight += 1;
+            }
+        }
+        let mut need = deficit.saturating_sub(in_flight);
+        if need == 0 {
+            return;
+        }
+        for &gi in missing_in_group.iter() {
+            if need == 0 || out.len() >= 600 {
+                break;
+            }
+            let t = self.nacked_at[gi];
+            let tries = self.nack_tries[gi];
+            let eligible = match retry {
+                None => t == 0,
+                Some(r) => tries < NACK_TRIES && (t == 0 || alive.saturating_sub(t) >= r),
+            };
+            if !eligible {
+                continue;
+            }
+            self.nacked_at[gi] = alive;
+            self.nack_tries[gi] = tries.saturating_add(1);
+            if !self.counted_missing[gi] {
+                self.counted_missing[gi] = true;
+                *newly_missing += 1;
+            }
+            out.push(gi as u16);
+            need -= 1;
+        }
     }
     /// True if this PyroWave ALF full keyframe satisfies `pyrowave-codec`'s `allow_partial`
     /// criteria: `SequenceHeader` + all Level 4 critical packets present and > 90% of blocks received.
@@ -1662,40 +2142,139 @@ impl Asm {
             && alf.total_blocks > 0
             && (alf.got_blocks as u64) * 100 > (alf.total_blocks as u64) * 90
     }
-    /// Attempts GF(256) RS erasure recovery on `fec_groups[group_idx]`.
-    /// Returns the number of missing data fragments recovered.
-    fn try_fec_recover(&mut self, group_idx: usize) -> usize {
+    /// Applies already-decoded `U_VIDEO` RS shards into `self.data`, skipping any shard that
+    /// arrived from the network while async decoding was in flight.
+    fn apply_fec_video_recovered(
+        &mut self,
+        group_idx: usize,
+        missing_local: &[usize],
+        recovered: &[Vec<u8>],
+        stats: &Stats,
+    ) -> usize {
         if self.alf.is_some() || self.chunk_size == 0 || group_idx >= self.fec_groups.len() {
             return 0;
         }
-        if self.fec_groups[group_idx].recovered {
+        if self.fec_groups[group_idx].recovered || self.fec_groups[group_idx].pyro_alf {
             return 0;
         }
+        let chunk = self.chunk_size;
+        let last_idx = self.count as usize - 1;
+        let fec_last_len = self.fec_last_len.unwrap_or(chunk).min(chunk);
+        let stride = self.fec_groups[group_idx].stride_usize();
         let start = self.fec_groups[group_idx].start as usize;
-        let k = self.fec_groups[group_idx].data_count as usize;
-        let end = start + k;
-        if end > self.count as usize {
+        let mut newly_missing = 0u32;
+        let mut applied = 0usize;
+        for (&local, shard) in missing_local.iter().zip(recovered) {
+            let gidx = start + local * stride;
+            if gidx >= self.count as usize || self.have[gidx] {
+                continue;
+            }
+            let off = gidx * chunk;
+            let copy_len = if gidx == last_idx {
+                self.last_len = fec_last_len;
+                fec_last_len
+            } else {
+                chunk
+            };
+            if off + copy_len > self.data.len() || copy_len > shard.len() {
+                continue;
+            }
+            self.data[off..off + copy_len].copy_from_slice(&shard[..copy_len]);
+            if !self.counted_missing[gidx] {
+                self.counted_missing[gidx] = true;
+                newly_missing += 1;
+            }
+            self.mark_have(gidx);
+            applied += 1;
+        }
+        if newly_missing > 0 {
+            stats.add_pkts_missing_orig(newly_missing, self.big());
+        }
+        self.fec_groups[group_idx].recovered = true;
+        self.fec_groups[group_idx].pending_async = false;
+        let freed = self.fec_groups[group_idx].clear_parities();
+        self.accounted_bytes = self.accounted_bytes.saturating_sub(freed);
+        applied
+    }
+
+    /// Attempts GF(256) RS erasure recovery on a `U_VIDEO` FEC group (supports both contiguous
+    /// `stride = 1` and interleaved `stride > 1` groups).
+    /// Uses a two-tier strategy: single small missing shards recover synchronously; multi-shard
+    /// or jumbo-shard erasures offload to `worker` when present.
+    fn try_fec_recover(
+        &mut self,
+        fid: u32,
+        group_idx: usize,
+        stats: &Stats,
+        worker: Option<&FecWorker>,
+    ) -> usize {
+        if self.alf.is_some() || self.chunk_size == 0 || group_idx >= self.fec_groups.len() {
+            return 0;
+        }
+        let g = &self.fec_groups[group_idx];
+        if g.recovered || g.pending_async || g.pyro_alf {
+            return 0;
+        }
+        let k = g.data_count as usize;
+        if k == 0 || g.last_global_idx() >= self.count as usize {
             return 0;
         }
         let mut missing_local = Vec::new();
         for local in 0..k {
-            if !self.have[start + local] {
+            if !self.have[g.global_idx(local)] {
                 missing_local.push(local);
             }
         }
         if missing_local.is_empty() {
             self.fec_groups[group_idx].recovered = true;
-            self.fec_groups[group_idx].parities.clear();
+            let freed = self.fec_groups[group_idx].clear_parities();
+            self.accounted_bytes = self.accounted_bytes.saturating_sub(freed);
             return 0;
         }
-        if missing_local.len() > self.fec_groups[group_idx].parities.len() {
+        if missing_local.len() > g.parities.len() {
             return 0;
         }
         let chunk = self.chunk_size;
         let last_idx = self.count as usize - 1;
+        if let Some(w) = worker.filter(|_| should_offload_fec(missing_local.len(), chunk)) {
+            let mut present_owned: Vec<(usize, Vec<u8>)> =
+                Vec::with_capacity(k - missing_local.len());
+            for local in 0..k {
+                let gidx = g.global_idx(local);
+                if self.have[gidx] {
+                    let off = gidx * chunk;
+                    let len = if gidx == last_idx {
+                        self.last_len
+                    } else {
+                        chunk
+                    };
+                    present_owned.push((local, self.data[off..off + len].to_vec()));
+                }
+            }
+            let parity_owned: Vec<(u8, Vec<u8>)> = g
+                .parities
+                .iter()
+                .take(missing_local.len())
+                .map(|(r, buf)| (*r, buf.clone()))
+                .collect();
+            let job = FecJob::Video {
+                fid,
+                group_idx,
+                k,
+                shard_len: chunk,
+                present_data: present_owned,
+                missing_local: missing_local.clone(),
+                present_parity: parity_owned,
+            };
+            if w.try_submit(job).is_ok() {
+                self.fec_groups[group_idx].pending_async = true;
+                return 0;
+            }
+        }
+        let g = &self.fec_groups[group_idx];
         let mut present_data: Vec<(usize, &[u8])> = Vec::with_capacity(k - missing_local.len());
         for local in 0..k {
-            let gidx = start + local;
+            let gidx = g.global_idx(local);
             if self.have[gidx] {
                 let off = gidx * chunk;
                 let len = if gidx == last_idx {
@@ -1706,7 +2285,7 @@ impl Asm {
                 present_data.push((local, &self.data[off..off + len]));
             }
         }
-        let present_parity: Vec<(u8, &[u8])> = self.fec_groups[group_idx]
+        let present_parity: Vec<(u8, &[u8])> = g
             .parities
             .iter()
             .map(|(r, buf)| (*r, buf.as_slice()))
@@ -1720,48 +2299,219 @@ impl Asm {
         ) else {
             return 0;
         };
-        let fec_last_len = self.fec_last_len.unwrap_or(chunk).min(chunk);
-        for (&local, shard) in missing_local.iter().zip(&recovered) {
-            let gidx = start + local;
-            let off = gidx * chunk;
-            let copy_len = if gidx == last_idx {
-                self.last_len = fec_last_len;
-                fec_last_len
-            } else {
-                chunk
+        self.apply_fec_video_recovered(group_idx, &missing_local, &recovered, stats)
+    }
+
+    /// Applies already-decoded PyroWave ALF critical shards into `self.alf`, returning newly
+    /// recovered `(packet_idx, Arc<[u8]>)` pairs so callers can stream them out without copies.
+    fn apply_fec_alf_recovered(
+        &mut self,
+        group_idx: usize,
+        missing_local: &[usize],
+        recovered: &[Vec<u8>],
+        stats: &Stats,
+    ) -> Vec<(usize, Arc<[u8]>)> {
+        if group_idx >= self.fec_groups.len() || self.alf.is_none() {
+            return Vec::new();
+        }
+        if self.fec_groups[group_idx].recovered || !self.fec_groups[group_idx].pyro_alf {
+            return Vec::new();
+        }
+        let stride = self.fec_groups[group_idx].stride_usize();
+        let start = self.fec_groups[group_idx].start as usize;
+        let mut out = Vec::with_capacity(recovered.len());
+        let mut newly_missing = 0u32;
+        for (&local, shard) in missing_local.iter().zip(recovered) {
+            let gidx = start + local * stride;
+            if gidx >= self.count as usize || self.have[gidx] {
+                continue;
+            }
+            let Some(raw) = crate::alf::unwrap_padded_alf(shard) else {
+                continue;
             };
-            self.data[off..off + copy_len].copy_from_slice(&shard[..copy_len]);
-            self.have[gidx] = true;
-            self.got += 1;
-            self.hi = self.hi.max(gidx as u16 + 1);
+            let Some((has_seq, blocks, seq_total)) = crate::alf::inspect_pyrowave_packet(raw) else {
+                continue;
+            };
+            let raw_arc: Arc<[u8]> = Arc::from(raw);
+            {
+                let alf = self.alf.as_mut().unwrap();
+                alf.pkts[gidx] = Some(Arc::clone(&raw_arc));
+                alf.got_bytes = alf.got_bytes.saturating_add(raw_arc.len());
+                alf.got_blocks = alf.got_blocks.saturating_add(blocks as u32);
+                if gidx < alf.crit_pkts as usize {
+                    alf.got_crit = alf.got_crit.saturating_add(1);
+                }
+                if has_seq {
+                    alf.seq_hdr_pkt = Some(gidx as u16);
+                    if let Some(tb) = seq_total {
+                        if alf.total_blocks == 0 {
+                            alf.total_blocks = tb;
+                        }
+                    }
+                }
+            }
+            if !self.counted_missing[gidx] {
+                self.counted_missing[gidx] = true;
+                newly_missing += 1;
+            }
+            self.mark_have(gidx);
+            out.push((gidx, raw_arc));
+        }
+        if newly_missing > 0 {
+            stats.add_pkts_missing_orig(newly_missing, self.big());
         }
         self.fec_groups[group_idx].recovered = true;
-        self.fec_groups[group_idx].parities.clear();
-        missing_local.len()
+        self.fec_groups[group_idx].pending_async = false;
+        let freed = self.fec_groups[group_idx].clear_parities();
+        self.accounted_bytes = self.accounted_bytes.saturating_sub(freed);
+        out
     }
+
+    /// Attempts GF(256) RS erasure recovery on a PyroWave critical-packet `FEC_F_PYRO_ALF` group.
+    /// Returns recovered `(packet_idx, raw_pyrowave_bytes)` pairs when recovered synchronously;
+    /// offloads heavy multi-shard / jumbo-shard recovery to `worker` when present.
+    fn try_fec_recover_alf(
+        &mut self,
+        fid: u32,
+        group_idx: usize,
+        stats: &Stats,
+        worker: Option<&FecWorker>,
+        alf_pad_scratch: &mut Vec<u8>,
+    ) -> Vec<(usize, Arc<[u8]>)> {
+        if group_idx >= self.fec_groups.len() {
+            return Vec::new();
+        }
+        let Some(alf) = self.alf.as_ref() else {
+            return Vec::new();
+        };
+        let g = &self.fec_groups[group_idx];
+        if g.recovered || g.pending_async || !g.pyro_alf {
+            return Vec::new();
+        }
+        let k = g.data_count as usize;
+        let shard_len = g.shard_len as usize;
+        if k < 2 || shard_len < 3 || g.last_global_idx() >= self.count as usize {
+            return Vec::new();
+        }
+        let mut missing_local = Vec::new();
+        for local in 0..k {
+            let gidx = g.global_idx(local);
+            if !self.have[gidx] {
+                missing_local.push(local);
+            } else if alf.pkts[gidx].is_none() {
+                // Present packet wasn't retained for FEC reconstruction.
+                return Vec::new();
+            }
+        }
+        if missing_local.is_empty() {
+            self.fec_groups[group_idx].recovered = true;
+            let freed = self.fec_groups[group_idx].clear_parities();
+            self.accounted_bytes = self.accounted_bytes.saturating_sub(freed);
+            return Vec::new();
+        }
+        if missing_local.len() > g.parities.len() {
+            return Vec::new();
+        }
+        if let Some(w) = worker.filter(|_| should_offload_fec(missing_local.len(), shard_len)) {
+            let mut present_arcs: Vec<(usize, Arc<[u8]>)> =
+                Vec::with_capacity(k - missing_local.len());
+            for local in 0..k {
+                let gidx = g.global_idx(local);
+                if self.have[gidx] {
+                    let raw = alf.pkts[gidx].as_ref().unwrap();
+                    if 2 + raw.len() > shard_len {
+                        return Vec::new();
+                    }
+                    present_arcs.push((local, Arc::clone(raw)));
+                }
+            }
+            let parity_owned: Vec<(u8, Vec<u8>)> = g
+                .parities
+                .iter()
+                .take(missing_local.len())
+                .map(|(r, buf)| (*r, buf.clone()))
+                .collect();
+            let job = FecJob::Alf {
+                fid,
+                group_idx,
+                k,
+                shard_len,
+                present_data: present_arcs,
+                missing_local: missing_local.clone(),
+                present_parity: parity_owned,
+            };
+            if w.try_submit(job).is_ok() {
+                self.fec_groups[group_idx].pending_async = true;
+                return Vec::new();
+            }
+        }
+        let alf = self.alf.as_ref().unwrap();
+        let g = &self.fec_groups[group_idx];
+        let mut raw_refs: Vec<(usize, &[u8])> = Vec::with_capacity(k - missing_local.len());
+        for local in 0..k {
+            let gidx = g.global_idx(local);
+            if self.have[gidx] {
+                raw_refs.push((local, alf.pkts[gidx].as_ref().unwrap().as_ref()));
+            }
+        }
+        let Some(present_data) = pack_alf_present_shards(&raw_refs, shard_len, alf_pad_scratch)
+        else {
+            return Vec::new();
+        };
+        let present_parity: Vec<(u8, &[u8])> = g
+            .parities
+            .iter()
+            .map(|(r, buf)| (*r, buf.as_slice()))
+            .collect();
+        let Some(recovered) = crate::fec::decode_missing(
+            k,
+            shard_len,
+            &present_data,
+            &missing_local,
+            &present_parity,
+        ) else {
+            return Vec::new();
+        };
+        self.apply_fec_alf_recovered(group_idx, &missing_local, &recovered, stats)
+    }
+
     /// True if fragment `idx` sits inside an unrecovered FEC group whose current loss is still
     /// within the group's parity budget (so we let FEC recover it in 0 RTT instead of NACKing early).
     fn protected_by_pending_fec(&self, idx: usize) -> bool {
         if !self.has_fec {
             return false;
         }
-        // Check if we already know the group covering `idx`.
-        for g in &self.fec_groups {
-            let s = g.start as usize;
-            let e = s + g.data_count as usize;
-            if idx >= s && idx < e {
-                if g.recovered {
-                    return false;
-                }
-                let miss = (s..e).filter(|&j| !self.have[j]).count();
-                // If missing already exceeds parity_count, FEC cannot save this group: NACK immediately.
-                return miss <= g.parity_count as usize;
+        // O(1) check if we already know the group covering `idx`.
+        let owner = *self.fec_owner.get(idx).unwrap_or(&u16::MAX);
+        if owner != u16::MAX {
+            let g = &self.fec_groups[owner as usize];
+            if g.recovered {
+                return false;
             }
+            if g.pending_async {
+                return true;
+            }
+            let k = g.data_count as usize;
+            let miss = (0..k).filter(|&l| !self.have[g.global_idx(l)]).count();
+            // If missing already exceeds parity_count, FEC cannot save this group: NACK immediately.
+            return miss <= g.parity_count as usize;
         }
-        // Group parity hasn't arrived yet: allow a brief window before the end of a 48-pkt group.
-        let group_start = (idx / FEC_MAX_DATA_SHARDS) * FEC_MAX_DATA_SHARDS;
-        let group_end = (group_start + FEC_MAX_DATA_SHARDS).min(self.count as usize);
-        (self.hi as usize) < group_end
+        if let Some(alf) = &self.alf {
+            // For PyroWave UEP-FEC / dup_crit, protection packets arrive right after the final
+            // body packet `count - 1` (before `U_HEARTBEAT`), so defer until `all_out` grace expires.
+            return idx < alf.crit_pkts as usize;
+        }
+        // Group parity hasn't arrived yet: parity shards follow the superblock's final data packet
+        // (`group_end - 1`). For the final superblock they arrive before `U_HEARTBEAT`; for earlier
+        // superblocks they arrive before the next superblock's data packets (`group_end..`).
+        let sb_size = self.fec_superblock_size();
+        let group_start = (idx / sb_size) * sb_size;
+        let group_end = (group_start + sb_size).min(self.count as usize);
+        if group_end >= self.count as usize {
+            true
+        } else {
+            (self.hi as usize) < group_end + K_PACKET_THRESHOLD as usize
+        }
     }
     fn big(&self) -> bool {
         self.big_frame
@@ -1788,6 +2538,8 @@ struct UdpRx {
     telemetry_enabled: bool,
     pyrowave: bool,
     telem_seq: u32,
+    /// Total bytes accounted across all incomplete frames in `self.frames`.
+    reasm_bytes: usize,
     frames: BTreeMap<u32, Asm>,
     next: Option<u32>,
     max_seen: u32,
@@ -1832,6 +2584,11 @@ struct UdpRx {
     sink_slot: FrameSinkSlot,
     /// Taken from `sink_slot`: complete frames go here instead of to `tx`.
     sink: Option<FrameSink>,
+    /// Optional zero-reassembly streaming sink for PyroWave `U_PYRO_BLK` packets.
+    pyro_stream_slot: PyroStreamSlot,
+    pyro_stream: Option<PyroStreamSink>,
+    /// Active head-of-line frame ID currently streaming directly into `pyro_stream`.
+    streaming_fid: Option<u32>,
     input: Arc<InputSender>,
     stats: Arc<Stats>,
     clock: Arc<ClockSync>,
@@ -1851,6 +2608,16 @@ struct UdpRx {
     /// Debug: drop video packets that don't fit this MTU (UULAN_MTU=bytes).
     mtu: usize,
     rng: u64,
+    /// Reusable NACK scratch buffers (avoid per-NACK heap alloc/free on lossy paths).
+    nack_scratch: Vec<u16>,
+    fec_missing_scratch: Vec<usize>,
+    nack_pkt_buf: Vec<u8>,
+    tick_nack_ids: Vec<(u32, usize, usize)>,
+    tick_nack_indices: Vec<u16>,
+    /// Single contiguous scratch buffer for synchronous ALF FEC shard padding.
+    alf_pad_scratch: Vec<u8>,
+    /// Dedicated background worker for heavy multi-shard / jumbo-shard RS FEC decoding.
+    fec_worker: Option<FecWorker>,
 }
 
 const ALIVE_GAP_US: u64 = 2000;
@@ -1877,6 +2644,7 @@ impl UdpRx {
             telemetry_enabled,
             pyrowave,
             telem_seq: 0,
+            reasm_bytes: 0,
             frames: BTreeMap::new(),
             next: None,
             max_seen: 0,
@@ -1903,6 +2671,9 @@ impl UdpRx {
             tx,
             sink_slot: FrameSinkSlot::default(),
             sink: None,
+            pyro_stream_slot: PyroStreamSlot::default(),
+            pyro_stream: None,
+            streaming_fid: None,
             stats: input.stats.clone(),
             input,
             clock: Arc::new(ClockSync::default()),
@@ -1924,8 +2695,127 @@ impl UdpRx {
                 .unwrap_or(0.0)
                 / 100.0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
+            nack_scratch: Vec::new(),
+            fec_missing_scratch: Vec::new(),
+            nack_pkt_buf: Vec::new(),
+            tick_nack_ids: Vec::new(),
+            tick_nack_indices: Vec::new(),
+            alf_pad_scratch: Vec::new(),
+            fec_worker: None,
         };
         (rx, frames)
+    }
+
+    fn enable_fec_worker(&mut self) {
+        if self.fec_worker.is_none() {
+            self.fec_worker = FecWorker::spawn();
+        }
+    }
+
+    fn drain_fec_results(&mut self, now: u64) -> usize {
+        let mut applied_groups = 0usize;
+        let mut any_complete = false;
+        loop {
+            let res = match self.fec_worker.as_ref() {
+                Some(w) => match w.rx.try_recv() {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
+                None => break,
+            };
+            let Some(a) = self.frames.get_mut(&res.fid) else {
+                continue;
+            };
+            if res.group_idx >= a.fec_groups.len() || a.fec_groups[res.group_idx].recovered {
+                continue;
+            }
+            let Some(recovered) = res.recovered else {
+                a.fec_groups[res.group_idx].pending_async = false;
+                continue;
+            };
+            let before = a.accounted_bytes;
+            if !res.pyro_alf {
+                a.apply_fec_video_recovered(
+                    res.group_idx,
+                    &res.missing_local,
+                    &recovered,
+                    &self.stats,
+                );
+            } else {
+                let recovered_chunks = a.apply_fec_alf_recovered(
+                    res.group_idx,
+                    &res.missing_local,
+                    &recovered,
+                    &self.stats,
+                );
+                if !recovered_chunks.is_empty() && a.alf.as_ref().is_some_and(|alf| alf.streamed) {
+                    if let Some(tx) = self.pyro_stream.as_ref() {
+                        let alf = a.alf.as_mut().unwrap();
+                        for (ridx, raw) in recovered_chunks {
+                            if !alf.streamed_pkts[ridx] {
+                                let _ = tx.send(PyroStreamMsg::Chunk {
+                                    frame_id: res.fid,
+                                    data: raw,
+                                });
+                                alf.streamed_pkts[ridx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            self.reasm_bytes = self
+                .reasm_bytes
+                .saturating_sub(before.saturating_sub(a.accounted_bytes));
+            applied_groups += 1;
+            if a.complete() {
+                any_complete = true;
+            }
+        }
+        if any_complete {
+            self.try_deliver(now);
+        }
+        applied_groups
+    }
+
+    #[inline]
+    fn can_reserve_reasm_bytes(&self, extra: usize) -> bool {
+        self.reasm_bytes
+            .checked_add(extra)
+            .is_some_and(|total| total <= MAX_SESSION_REASSEMBLY_BYTES)
+    }
+
+    fn remove_frame(&mut self, id: u32) -> Option<Asm> {
+        let a = self.frames.remove(&id)?;
+        self.reasm_bytes = self.reasm_bytes.saturating_sub(a.accounted_bytes);
+        Some(a)
+    }
+
+    fn evict_oldest_frame(&mut self) -> Option<(u32, Asm)> {
+        let (evicted_id, mut a) = self.frames.pop_first()?;
+        self.reasm_bytes = self.reasm_bytes.saturating_sub(a.accounted_bytes);
+        a.count_remaining_missing(&self.stats);
+        if !a.data.is_empty() {
+            self.stats.recycle_frame_buf(std::mem::take(&mut a.data));
+        }
+        if self.next.is_some_and(|n| evicted_id >= n) {
+            self.next = Some(evicted_id.wrapping_add(1));
+            self.waiting_key = true;
+            self.stats.record_drop_net(1);
+        }
+        Some((evicted_id, a))
+    }
+
+    fn ensure_frame_slot(&mut self, fid: u32) -> bool {
+        if self.frames.contains_key(&fid) || self.frames.len() < MAX_PENDING_FRAMES {
+            return true;
+        }
+        let oldest = self.frames.first_key_value().map(|(&k, _)| k);
+        if oldest.is_some_and(|old| fid > old) {
+            self.evict_oldest_frame();
+            true
+        } else {
+            false
+        }
     }
 
     fn alive_now(&self, now: u64) -> u64 {
@@ -1985,14 +2875,78 @@ impl UdpRx {
 
     fn send_hello(&mut self, now: u64) {
         self.last_hello = now;
-        let mut flags = U_HELLO_F_FEC;
+        let mut flags = U_HELLO_F_FEC | U_HELLO_F_FEC_INTERLEAVED;
         if self.pyrowave {
-            flags |= U_HELLO_F_PYROWAVE_ALF;
+            flags |= U_HELLO_F_PYROWAVE_ALF | U_HELLO_F_PYRO_PADDED | U_HELLO_F_PYROWAVE_TDC;
         }
         let mut w = Writer::with_capacity(12);
         w.udp_header(U_HELLO, flags, self.token)
             .u32(self.last_delivered);
         self.send(&w.0);
+    }
+
+    fn ensure_pyro_stream(&mut self) {
+        if self.pyro_stream.is_none() {
+            self.pyro_stream = self.pyro_stream_slot.take();
+        }
+    }
+
+    /// Promotes the current head-of-line PyroWave ALF frame (`self.next`) into zero-reassembly
+    /// streaming mode, flushing any packets already buffered out-of-order (SequenceHeader first).
+    fn flush_head_to_stream(&mut self) {
+        self.ensure_pyro_stream();
+        let Some(tx) = self.pyro_stream.as_ref() else {
+            return;
+        };
+        let Some(fid) = self.next else {
+            return;
+        };
+        let Some(a) = self.frames.get_mut(&fid) else {
+            return;
+        };
+        let Some(alf) = a.alf.as_mut() else {
+            return;
+        };
+        if self.streaming_fid == Some(fid) && alf.streamed {
+            return;
+        }
+        self.streaming_fid = Some(fid);
+        alf.streamed = true;
+        let seq_idx = alf.seq_hdr_pkt.map(|p| p as usize);
+        let crit = alf.crit_pkts as usize;
+        let keep_crit_for_fec = a.has_fec;
+        if let Some(si) = seq_idx {
+            if !alf.streamed_pkts[si] {
+                if let Some(pkt) = if keep_crit_for_fec && si < crit {
+                    alf.pkts[si].clone()
+                } else {
+                    alf.pkts[si].take()
+                } {
+                    let _ = tx.send(PyroStreamMsg::Chunk {
+                        frame_id: fid,
+                        data: pkt,
+                    });
+                    alf.streamed_pkts[si] = true;
+                }
+            }
+        }
+        for i in 0..alf.pkts.len() {
+            if alf.streamed_pkts[i] {
+                continue;
+            }
+            let keep = keep_crit_for_fec && i < crit;
+            if let Some(pkt) = if keep {
+                alf.pkts[i].clone()
+            } else {
+                alf.pkts[i].take()
+            } {
+                let _ = tx.send(PyroStreamMsg::Chunk {
+                    frame_id: fid,
+                    data: pkt,
+                });
+                alf.streamed_pkts[i] = true;
+            }
+        }
     }
 
     fn send_ping(&mut self, now: u64) {
@@ -2078,6 +3032,7 @@ impl UdpRx {
 
         let sock = self.sock.clone();
         let host_ip = self.host.ip();
+        self.enable_fec_worker();
         let mut uro = crate::udp_offload::UdpUro::new(&sock);
         if uro.is_enabled() {
             crumb(&format!(
@@ -2101,7 +3056,7 @@ impl UdpRx {
                     handled = true;
                 }
                 if from.ip() == host_ip {
-                    self.handle(pkt);
+                    self.handle_at(pkt, t_recv);
                 }
             }) {
                 Ok(_) => {
@@ -2119,6 +3074,7 @@ impl UdpRx {
                 }
             }
             let now = now_us();
+            self.drain_fec_results(now);
             let recv_us = t_recv.saturating_sub(loop_end);
             let mut work_us = now.saturating_sub(t_recv);
             if now.saturating_sub(self.last_tick) >= 1000 || self.tick_now {
@@ -2146,7 +3102,12 @@ impl UdpRx {
         let _ = self.sock.send_to(pkt, self.host);
     }
 
+    #[cfg(test)]
     fn handle(&mut self, p: &[u8]) {
+        self.handle_at(p, now_us());
+    }
+
+    fn handle_at(&mut self, p: &[u8], rx_now: u64) {
         let mut r = Reader::new(p);
         let (Some(magic), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32())
         else {
@@ -2155,7 +3116,6 @@ impl UdpRx {
         if magic != MAGIC || tok != self.token {
             return;
         }
-        let rx_now = now_us();
         self.alive_at_rx = self.alive_now(rx_now);
         self.last_rx_us = rx_now;
         match ty {
@@ -2169,7 +3129,7 @@ impl UdpRx {
                     return;
                 };
                 let payload = r.rest();
-                self.on_video(fid, idx, count, flags, cap, payload);
+                self.on_video(fid, idx, count, flags, cap, payload, rx_now);
             }
             U_FEC => {
                 if self.simulated_loss() || p.len() + 28 > self.mtu {
@@ -2200,9 +3160,12 @@ impl UdpRx {
                     return;
                 };
                 let payload = r.rest();
+                let (key, pyro_alf, stride) = fec_flags_decode(flags);
                 self.on_fec(
                     fid,
-                    flags & VID_F_KEY != 0,
+                    key,
+                    pyro_alf,
+                    stride,
                     group_start,
                     data_count,
                     parity_idx,
@@ -2212,6 +3175,7 @@ impl UdpRx {
                     last_len as usize,
                     cap,
                     payload,
+                    rx_now,
                 );
             }
             U_PYRO_BLK => {
@@ -2249,6 +3213,7 @@ impl UdpRx {
                     flags,
                     cap,
                     payload,
+                    rx_now,
                 );
             }
             U_PONG => {
@@ -2256,7 +3221,7 @@ impl UdpRx {
                     return;
                 };
                 let h3 = r.u64();
-                let c4 = now_us();
+                let c4 = rx_now;
                 let (rtt, offset) = if let Some(h3) = h3 {
                     let host_proc = h3.saturating_sub(h2);
                     let rtt = c4.saturating_sub(c1).saturating_sub(host_proc);
@@ -2292,7 +3257,7 @@ impl UdpRx {
                 self.big_lost_heartbeats = self.big_lost_heartbeats.saturating_add(1);
                 if let Some(last) = r.u32() {
                     if last > 0 && self.first_activity_us == 0 {
-                        self.first_activity_us = now_us();
+                        self.first_activity_us = rx_now;
                     }
                     self.max_seen = self.max_seen.max(last);
                     if last > self.sent_through {
@@ -2334,19 +3299,56 @@ impl UdpRx {
         }
     }
 
-    fn send_nack(&self, fid: u32, missing: &[u16]) {
-        let mut w = Writer::with_capacity(16 + missing.len() * 2);
-        w.udp_header(U_NACK, 0, self.token)
-            .u32(fid)
-            .u16(missing.len() as u16);
-        for i in missing {
-            w.u16(*i);
+    fn send_nack_with_buf(
+        sock: &UdpSocket,
+        host: SocketAddr,
+        token: u32,
+        stats: &Stats,
+        buf: &mut Vec<u8>,
+        fid: u32,
+        missing: &[u16],
+    ) {
+        buf.clear();
+        let need = 16 + missing.len() * 2;
+        if buf.capacity() < need {
+            buf.reserve(need - buf.capacity());
         }
-        self.send(&w.0);
-        self.stats.record_nack_sent();
+        buf.extend_from_slice(&MAGIC.to_le_bytes());
+        buf.push(U_NACK);
+        buf.push(0);
+        buf.extend_from_slice(&token.to_le_bytes());
+        buf.extend_from_slice(&fid.to_le_bytes());
+        buf.extend_from_slice(&(missing.len() as u16).to_le_bytes());
+        for &i in missing {
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        let _ = sock.send_to(buf, host);
+        stats.record_nack_sent();
     }
 
-    fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
+    fn send_nack_scratch(&mut self, fid: u32) {
+        Self::send_nack_with_buf(
+            &self.sock,
+            self.host,
+            self.token,
+            &self.stats,
+            &mut self.nack_pkt_buf,
+            fid,
+            &self.nack_scratch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_video(
+        &mut self,
+        fid: u32,
+        idx: u16,
+        count: u16,
+        flags: u8,
+        cap: u64,
+        payload: &[u8],
+        now: u64,
+    ) {
         let key = flags & VIDEO_F_KEY != 0;
         let small = flags & VIDEO_F_SMALL != 0;
         let has_fec = flags & VID_F_FEC != 0;
@@ -2355,11 +3357,21 @@ impl UdpRx {
         } else {
             PMTUD_MAX_VIDEO_PAYLOAD
         };
-        if count == 0 || idx >= count || payload.len() > max_len {
+        if count == 0 || count > MAX_REASSEMBLY_FRAGS || idx >= count || payload.len() > max_len {
             return;
         }
         let is_last = idx + 1 == count;
         if !is_last && payload.is_empty() {
+            return;
+        }
+        let chunk_hint = if small && count > 1 {
+            SMALL_PAYLOAD
+        } else if !is_last || count == 1 {
+            payload.len()
+        } else {
+            0
+        };
+        if (chunk_hint > 0 || count == 1) && checked_frame_bytes(count, chunk_hint).is_none() {
             return;
         }
         if small {
@@ -2378,7 +3390,6 @@ impl UdpRx {
                 return; // already delivered or given up
             }
         }
-        let now = now_us();
         if self.first_video_us == 0 {
             self.first_video_us = now;
         }
@@ -2390,6 +3401,21 @@ impl UdpRx {
         if fid > prev_max && self.next.is_some_and(|n| fid > n) {
             self.tick_now = true;
         }
+        let needs_init = self.frames.get(&fid).map_or(true, |a| a.count == 0);
+        if needs_init {
+            let init_data = if chunk_hint > 0 || count == 1 {
+                let Some(bytes) = checked_frame_bytes(count, chunk_hint) else {
+                    return;
+                };
+                bytes
+            } else {
+                0
+            };
+            let init_bytes = asm_meta_bytes(count, false).saturating_add(init_data);
+            if !self.can_reserve_reasm_bytes(init_bytes) || !self.ensure_frame_slot(fid) {
+                return;
+            }
+        }
         let alive = self.alive_now(now);
         let est_chunk = self.last_chunk_size;
         let a = self
@@ -2398,14 +3424,11 @@ impl UdpRx {
             .or_insert_with(|| Asm::placeholder(now, alive));
         let mut repair = None;
         if a.count == 0 {
-            let chunk_hint = if small && count > 1 {
-                SMALL_PAYLOAD
-            } else if !is_last || count == 1 {
-                payload.len()
-            } else {
-                0
+            let Some(used) = a.init(count, chunk_hint, est_chunk, &self.stats) else {
+                return;
             };
-            a.init(count, chunk_hint, est_chunk, &self.stats);
+            a.accounted_bytes = a.accounted_bytes.saturating_add(used);
+            self.reasm_bytes = self.reasm_bytes.saturating_add(used);
             // First fragment of a frame we NACKed whole: a repair-delay sample.
             if a.last_nack != 0 {
                 repair = Some(alive.saturating_sub(a.last_nack));
@@ -2429,13 +3452,25 @@ impl UdpRx {
                 {
                     return;
                 }
+                let Some(frame_bytes) = checked_frame_bytes(count, payload.len()) else {
+                    return;
+                };
+                if self
+                    .reasm_bytes
+                    .checked_add(frame_bytes)
+                    .is_none_or(|t| t > MAX_SESSION_REASSEMBLY_BYTES)
+                {
+                    return;
+                }
                 a.chunk_size = payload.len();
-                a.data = self
-                    .stats
-                    .take_frame_buf(count as usize * a.chunk_size);
+                a.data = self.stats.take_frame_buf(frame_bytes);
+                a.accounted_bytes = a.accounted_bytes.saturating_add(frame_bytes);
+                self.reasm_bytes = self.reasm_bytes.saturating_add(frame_bytes);
                 if let Some(lf) = a.last_frag.take() {
                     let last_off = (count as usize - 1) * a.chunk_size;
                     a.data[last_off..last_off + lf.len()].copy_from_slice(&lf);
+                    a.accounted_bytes = a.accounted_bytes.saturating_sub(lf.len());
+                    self.reasm_bytes = self.reasm_bytes.saturating_sub(lf.len());
                 }
             } else if payload.len() != a.chunk_size {
                 return;
@@ -2445,8 +3480,17 @@ impl UdpRx {
         } else {
             // Last fragment of a multi-fragment frame.
             if a.chunk_size == 0 {
+                if self
+                    .reasm_bytes
+                    .checked_add(payload.len())
+                    .is_none_or(|t| t > MAX_SESSION_REASSEMBLY_BYTES)
+                {
+                    return;
+                }
                 a.last_frag = Some(payload.to_vec());
                 a.last_len = payload.len();
+                a.accounted_bytes = a.accounted_bytes.saturating_add(payload.len());
+                self.reasm_bytes = self.reasm_bytes.saturating_add(payload.len());
             } else {
                 if payload.len() > a.chunk_size {
                     return;
@@ -2465,55 +3509,119 @@ impl UdpRx {
         if a.nacked_at[i] != 0 {
             repair = Some(alive.saturating_sub(a.nacked_at[i]));
         }
-        a.have[i] = true;
-        a.got += 1;
-        a.hi = a.hi.max(idx + 1);
+        a.mark_have(i);
         a.last_rx_alive = alive;
         a.key = key;
         a.cap = cap;
         self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
         // If parity shards for this fragment's FEC group already arrived, try 0-RTT recovery now.
-        if !a.complete() && !a.fec_groups.is_empty() {
-            for gidx in 0..a.fec_groups.len() {
-                let s = a.fec_groups[gidx].start as usize;
-                let e = s + a.fec_groups[gidx].data_count as usize;
-                if i >= s && i < e {
-                    a.try_fec_recover(gidx);
-                    break;
-                }
+        let owner = a.fec_owner[i];
+        if !a.complete() && owner != u16::MAX {
+            let gidx = owner as usize;
+            if !a.fec_groups[gidx].recovered
+                && !a.fec_groups[gidx].pending_async
+                && !a.fec_groups[gidx].pyro_alf
+            {
+                let before = a.accounted_bytes;
+                a.try_fec_recover(fid, gidx, &self.stats, self.fec_worker.as_ref());
+                self.reasm_bytes = self
+                    .reasm_bytes
+                    .saturating_sub(before.saturating_sub(a.accounted_bytes));
             }
         }
         let complete = a.complete();
-        // P0: Event-driven instant NACK (QUIC RFC 9002 kPacketThreshold = 3).
-        let mut instant_missing: Vec<u16> = Vec::new();
+        // P0: Event-driven instant NACK (QUIC RFC 9002 kPacketThreshold = 3), O(n) amortized per frame.
+        self.nack_scratch.clear();
         if !complete && !a.whole_frame_missed && a.hi > K_PACKET_THRESHOLD {
-            let limit = (a.hi - K_PACKET_THRESHOLD) as usize;
             let mut newly = 0u32;
-            for j in 0..limit {
-                if a.have[j] || a.nacked_at[j] != 0 || a.protected_by_pending_fec(j) {
-                    continue;
+            if !a.has_fec {
+                let limit = (a.hi - K_PACKET_THRESHOLD) as usize;
+                let start = (a.nack_scan.max(a.contig)) as usize;
+                if start < limit {
+                    let mut scanned = limit;
+                    for j in start..limit {
+                        if a.have[j] || a.nacked_at[j] != 0 {
+                            continue;
+                        }
+                        a.nacked_at[j] = alive;
+                        a.nack_tries[j] = 1;
+                        if !a.counted_missing[j] {
+                            a.counted_missing[j] = true;
+                            newly += 1;
+                        }
+                        self.nack_scratch.push(j as u16);
+                        if self.nack_scratch.len() >= 600 {
+                            scanned = j + 1;
+                            break;
+                        }
+                    }
+                    a.nack_scan = a.nack_scan.max(scanned as u16);
                 }
-                a.nacked_at[j] = alive;
-                a.nack_tries[j] = 1;
-                if !a.counted_missing[j] {
-                    a.counted_missing[j] = true;
-                    newly += 1;
-                }
-                instant_missing.push(j as u16);
-                if instant_missing.len() >= 600 {
-                    break;
+            } else {
+                // With FEC active, each superblock's U_FEC parity shards follow its last data
+                // packet on the wire. Only expire a superblock once K_PACKET_THRESHOLD packets of
+                // the next superblock have arrived without FEC recovering it; the final superblock
+                // is resolved by `on_fec` / `U_HEARTBEAT` / `tick`.
+                let sb_size = a.fec_superblock_size();
+                let expired_end = (((a.hi - K_PACKET_THRESHOLD) as usize) / sb_size) * sb_size;
+                let start = (a.nack_scan.max(a.contig)) as usize;
+                if start < expired_end {
+                    for gidx in 0..a.fec_groups.len() {
+                        let g = &a.fec_groups[gidx];
+                        if !g.pyro_alf
+                            && !g.recovered
+                            && (g.start as usize) < expired_end
+                            && g.last_global_idx() < expired_end
+                        {
+                            a.collect_fec_group_nacks(
+                                gidx,
+                                expired_end,
+                                true,
+                                alive,
+                                None,
+                                &mut self.fec_missing_scratch,
+                                &mut self.nack_scratch,
+                                &mut newly,
+                            );
+                        }
+                    }
+                    let mut scanned = expired_end;
+                    for j in start..expired_end {
+                        if self.nack_scratch.len() >= 600 {
+                            scanned = j;
+                            break;
+                        }
+                        if a.have[j] || a.nacked_at[j] != 0 {
+                            continue;
+                        }
+                        let owner = a.fec_owner[j];
+                        if owner != u16::MAX && !a.fec_groups[owner as usize].pyro_alf {
+                            continue;
+                        }
+                        a.nacked_at[j] = alive;
+                        a.nack_tries[j] = 1;
+                        if !a.counted_missing[j] {
+                            a.counted_missing[j] = true;
+                            newly += 1;
+                        }
+                        self.nack_scratch.push(j as u16);
+                    }
+                    a.nack_scan = a.nack_scan.max(scanned as u16);
+                    if self.nack_scratch.len() > 1 {
+                        self.nack_scratch.sort_unstable();
+                    }
                 }
             }
             if newly > 0 {
                 self.stats.add_pkts_missing_orig(newly, a.big());
             }
-            if !instant_missing.is_empty() {
+            if !self.nack_scratch.is_empty() {
                 a.last_nack = alive;
                 a.nacks = a.nacks.saturating_add(1);
             }
         }
-        if !instant_missing.is_empty() {
-            self.send_nack(fid, &instant_missing);
+        if !self.nack_scratch.is_empty() {
+            self.send_nack_scratch(fid);
         }
         if let Some(d) = repair {
             self.note_repair(d);
@@ -2528,6 +3636,8 @@ impl UdpRx {
         &mut self,
         fid: u32,
         key: bool,
+        pyro_alf: bool,
+        stride: usize,
         group_start: u16,
         data_count: u16,
         parity_idx: u8,
@@ -2537,27 +3647,40 @@ impl UdpRx {
         last_len: usize,
         cap: u64,
         payload: &[u8],
+        now: u64,
     ) {
+        let last_member = (group_start as usize)
+            .saturating_add((data_count.saturating_sub(1) as usize).saturating_mul(stride.max(1)));
         if frame_count == 0
+            || frame_count > MAX_REASSEMBLY_FRAGS
             || data_count == 0
             || data_count as usize > FEC_MAX_DATA_SHARDS
             || parity_count == 0
             || parity_count as usize > FEC_MAX_PARITY_SHARDS
             || parity_idx >= parity_count
-            || (group_start as usize) + (data_count as usize) > frame_count as usize
+            || stride == 0
+            || stride > 8
+            || last_member >= frame_count as usize
             || chunk_size == 0
             || chunk_size > PMTUD_MAX_FEC_PAYLOAD
-            || last_len > chunk_size
+            || (!pyro_alf && last_len > chunk_size)
             || payload.len() != chunk_size
         {
             return;
         }
+        let frame_bytes = if !pyro_alf {
+            let Some(bytes) = checked_frame_bytes(frame_count, chunk_size) else {
+                return;
+            };
+            bytes
+        } else {
+            0
+        };
         if let Some(n) = self.next {
             if fid < n {
                 return;
             }
         }
-        let now = now_us();
         if self.first_video_us == 0 {
             self.first_video_us = now;
         }
@@ -2567,12 +3690,149 @@ impl UdpRx {
         self.max_seen = self.max_seen.max(fid);
         let alive = self.alive_now(now);
         let est_chunk = self.last_chunk_size;
+        self.ensure_pyro_stream();
+
+        if pyro_alf {
+            // Layered UEP-FEC for PyroWave critical Level 4 packets (`0..crit_pkts`).
+            let needs_init = self.frames.get(&fid).map_or(true, |a| a.count == 0);
+            if needs_init {
+                let init_bytes = asm_meta_bytes(frame_count, true);
+                if !self.can_reserve_reasm_bytes(init_bytes) || !self.ensure_frame_slot(fid) {
+                    return;
+                }
+            }
+            let crit_pkts = (last_len as u16).max(data_count).min(frame_count);
+            let a = self
+                .frames
+                .entry(fid)
+                .or_insert_with(|| Asm::placeholder(now, alive));
+            if a.count == 0 {
+                let Some(used) = a.init_alf(frame_count, crit_pkts, 0, est_chunk, &self.stats)
+                else {
+                    return;
+                };
+                a.accounted_bytes = a.accounted_bytes.saturating_add(used);
+                self.reasm_bytes = self.reasm_bytes.saturating_add(used);
+            }
+            if a.count != frame_count || a.alf.is_none() || a.complete() {
+                return;
+            }
+            a.has_fec = true;
+            a.last_rx_alive = alive;
+            a.key = key;
+            a.cap = cap;
+            self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+            let Some(gidx) = a.register_or_find_fec_group(
+                true,
+                group_start,
+                stride as u8,
+                chunk_size as u16,
+                data_count,
+                parity_count,
+            ) else {
+                return;
+            };
+            let mut recovered_chunks = Vec::new();
+            if !a.fec_groups[gidx].recovered
+                && !a.fec_groups[gidx]
+                    .parities
+                    .iter()
+                    .any(|(r, _)| *r == parity_idx)
+            {
+                if self
+                    .reasm_bytes
+                    .checked_add(payload.len())
+                    .is_some_and(|t| t <= MAX_SESSION_REASSEMBLY_BYTES)
+                {
+                    a.fec_groups[gidx]
+                        .parities
+                        .push((parity_idx, payload.to_vec()));
+                    a.accounted_bytes = a.accounted_bytes.saturating_add(payload.len());
+                    self.reasm_bytes = self.reasm_bytes.saturating_add(payload.len());
+                    let before = a.accounted_bytes;
+                    recovered_chunks = a.try_fec_recover_alf(
+                        fid,
+                        gidx,
+                        &self.stats,
+                        self.fec_worker.as_ref(),
+                        &mut self.alf_pad_scratch,
+                    );
+                    self.reasm_bytes = self
+                        .reasm_bytes
+                        .saturating_sub(before.saturating_sub(a.accounted_bytes));
+                }
+            }
+            let is_streamed = a.alf.as_ref().is_some_and(|alf| alf.streamed);
+            if is_streamed && !recovered_chunks.is_empty() {
+                if let Some(tx) = self.pyro_stream.as_ref() {
+                    let alf = a.alf.as_mut().unwrap();
+                    for (idx, raw) in recovered_chunks {
+                        if !alf.streamed_pkts[idx] {
+                            let _ = tx.send(PyroStreamMsg::Chunk {
+                                frame_id: fid,
+                                data: raw,
+                            });
+                            alf.streamed_pkts[idx] = true;
+                        }
+                    }
+                }
+            }
+            let complete = a.complete();
+            // If missing critical packets already exceed this group's parity budget, immediately
+            // NACK only the minimal deficit (`miss - parity_count`) without waiting for tick.
+            self.nack_scratch.clear();
+            if !complete && !a.whole_frame_missed && !a.fec_groups[gidx].recovered {
+                let crit_end = a.alf.as_ref().map_or(0, |alf| alf.crit_pkts as usize);
+                let confirmed_limit = if a.hi == a.count {
+                    crit_end
+                } else {
+                    crit_end.min(a.hi.saturating_sub(K_CRIT_THRESHOLD) as usize)
+                };
+                let mut newly = 0u32;
+                a.collect_fec_group_nacks(
+                    gidx,
+                    confirmed_limit,
+                    false,
+                    alive,
+                    None,
+                    &mut self.fec_missing_scratch,
+                    &mut self.nack_scratch,
+                    &mut newly,
+                );
+                if newly > 0 {
+                    self.stats.add_pkts_missing_orig(newly, a.big());
+                }
+                if !self.nack_scratch.is_empty() {
+                    a.last_nack = alive;
+                    a.nacks = a.nacks.saturating_add(1);
+                }
+            }
+            if !self.nack_scratch.is_empty() {
+                self.send_nack_scratch(fid);
+            }
+            if complete {
+                self.try_deliver(now);
+            }
+            return;
+        }
+
+        let needs_init = self.frames.get(&fid).map_or(true, |a| a.count == 0);
+        if needs_init {
+            let init_bytes = asm_meta_bytes(frame_count, false).saturating_add(frame_bytes);
+            if !self.can_reserve_reasm_bytes(init_bytes) || !self.ensure_frame_slot(fid) {
+                return;
+            }
+        }
         let a = self
             .frames
             .entry(fid)
             .or_insert_with(|| Asm::placeholder(now, alive));
         if a.count == 0 {
-            a.init(frame_count, chunk_size, est_chunk, &self.stats);
+            let Some(used) = a.init(frame_count, chunk_size, est_chunk, &self.stats) else {
+                return;
+            };
+            a.accounted_bytes = a.accounted_bytes.saturating_add(used);
+            self.reasm_bytes = self.reasm_bytes.saturating_add(used);
         }
         if a.count != frame_count || a.alf.is_some() || a.complete() {
             return;
@@ -2581,13 +3841,22 @@ impl UdpRx {
             if a.last_frag.as_ref().is_some_and(|lf| lf.len() > chunk_size) {
                 return;
             }
+            if self
+                .reasm_bytes
+                .checked_add(frame_bytes)
+                .is_none_or(|t| t > MAX_SESSION_REASSEMBLY_BYTES)
+            {
+                return;
+            }
             a.chunk_size = chunk_size;
-            a.data = self
-                .stats
-                .take_frame_buf(frame_count as usize * chunk_size);
+            a.data = self.stats.take_frame_buf(frame_bytes);
+            a.accounted_bytes = a.accounted_bytes.saturating_add(frame_bytes);
+            self.reasm_bytes = self.reasm_bytes.saturating_add(frame_bytes);
             if let Some(lf) = a.last_frag.take() {
                 let last_off = (frame_count as usize - 1) * chunk_size;
                 a.data[last_off..last_off + lf.len()].copy_from_slice(&lf);
+                a.accounted_bytes = a.accounted_bytes.saturating_sub(lf.len());
+                self.reasm_bytes = self.reasm_bytes.saturating_sub(lf.len());
             }
         } else if a.chunk_size != chunk_size {
             return;
@@ -2600,22 +3869,15 @@ impl UdpRx {
         self.last_chunk_size = chunk_size;
         self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
 
-        let gidx = match a
-            .fec_groups
-            .iter()
-            .position(|g| g.start == group_start && g.data_count == data_count)
-        {
-            Some(pos) => pos,
-            None => {
-                a.fec_groups.push(FecGroup {
-                    start: group_start,
-                    data_count,
-                    parity_count,
-                    parities: Vec::with_capacity(parity_count as usize),
-                    recovered: false,
-                });
-                a.fec_groups.len() - 1
-            }
+        let Some(gidx) = a.register_or_find_fec_group(
+            false,
+            group_start,
+            stride as u8,
+            chunk_size as u16,
+            data_count,
+            parity_count,
+        ) else {
+            return;
         };
         if !a.fec_groups[gidx].recovered
             && !a.fec_groups[gidx]
@@ -2623,12 +3885,56 @@ impl UdpRx {
                 .iter()
                 .any(|(r, _)| *r == parity_idx)
         {
-            a.fec_groups[gidx]
-                .parities
-                .push((parity_idx, payload.to_vec()));
-            a.try_fec_recover(gidx);
+            if self
+                .reasm_bytes
+                .checked_add(payload.len())
+                .is_some_and(|t| t <= MAX_SESSION_REASSEMBLY_BYTES)
+            {
+                a.fec_groups[gidx]
+                    .parities
+                    .push((parity_idx, payload.to_vec()));
+                a.accounted_bytes = a.accounted_bytes.saturating_add(payload.len());
+                self.reasm_bytes = self.reasm_bytes.saturating_add(payload.len());
+                let before = a.accounted_bytes;
+                a.try_fec_recover(fid, gidx, &self.stats, self.fec_worker.as_ref());
+                self.reasm_bytes = self
+                    .reasm_bytes
+                    .saturating_sub(before.saturating_sub(a.accounted_bytes));
+            }
         }
         let complete = a.complete();
+        // If confirmed losses in this FEC group already exceed `parity_count`, immediately NACK
+        // only the exact deficit (`miss - parity_count`) so FEC recovers the rest in 0 RTT.
+        self.nack_scratch.clear();
+        if !complete && !a.whole_frame_missed && !a.fec_groups[gidx].recovered {
+            let group_end = a.fec_groups[gidx].last_global_idx() + 1;
+            let confirmed_limit = if (a.hi as usize) >= group_end {
+                group_end
+            } else {
+                a.hi.saturating_sub(K_PACKET_THRESHOLD) as usize
+            };
+            let mut newly = 0u32;
+            a.collect_fec_group_nacks(
+                gidx,
+                confirmed_limit,
+                false,
+                alive,
+                None,
+                &mut self.fec_missing_scratch,
+                &mut self.nack_scratch,
+                &mut newly,
+            );
+            if newly > 0 {
+                self.stats.add_pkts_missing_orig(newly, a.big());
+            }
+            if !self.nack_scratch.is_empty() {
+                a.last_nack = alive;
+                a.nacks = a.nacks.saturating_add(1);
+            }
+        }
+        if !self.nack_scratch.is_empty() {
+            self.send_nack_scratch(fid);
+        }
         if complete {
             self.try_deliver(now);
         }
@@ -2645,22 +3951,32 @@ impl UdpRx {
         total_blocks: u32,
         flags: u8,
         cap: u64,
-        payload: &[u8],
+        raw_payload: &[u8],
+        now: u64,
     ) {
         if count == 0
+            || count > MAX_REASSEMBLY_FRAGS
             || idx >= count
             || crit_pkts > count
-            || payload.is_empty()
-            || payload.len() > PMTUD_MAX_PYRO_PAYLOAD
+            || raw_payload.is_empty()
+            || raw_payload.len() > PMTUD_MAX_PYRO_PAYLOAD
         {
             return;
         }
+        // #5 Unwrap PYRO_F_PADDED fixed-stride USO/URO payload in O(1).
+        let payload = if flags & PYRO_F_PADDED != 0 {
+            let Some(unwrapped) = crate::alf::unwrap_padded_alf(raw_payload) else {
+                return;
+            };
+            unwrapped
+        } else {
+            raw_payload
+        };
         if let Some(n) = self.next {
             if fid < n {
                 return;
             }
         }
-        let now = now_us();
         if self.first_video_us == 0 {
             self.first_video_us = now;
         }
@@ -2674,13 +3990,44 @@ impl UdpRx {
         }
         let alive = self.alive_now(now);
         let est_chunk = self.last_chunk_size;
+        let is_key = flags & PYRO_F_KEY != 0;
+        let has_uep_fec = flags & PYRO_F_FEC != 0;
+        self.ensure_pyro_stream();
+        // #1 Decide if this packet belongs to the active head-of-line frame eligible for
+        // zero-reassembly direct-feed streaming to the PyroWave decoder.
+        let can_stream = self.pyro_stream.is_some()
+            && match self.next {
+                Some(n) => fid == n,
+                None => {
+                    if self.streaming_fid == Some(fid) {
+                        true
+                    } else if is_key && self.streaming_fid.is_none() {
+                        self.streaming_fid = Some(fid);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+        let needs_init = self.frames.get(&fid).map_or(true, |a| a.count == 0);
+        if needs_init {
+            let init_bytes = asm_meta_bytes(count, true);
+            if !self.can_reserve_reasm_bytes(init_bytes) || !self.ensure_frame_slot(fid) {
+                return;
+            }
+        }
         let a = self
             .frames
             .entry(fid)
             .or_insert_with(|| Asm::placeholder(now, alive));
         let mut repair = None;
         if a.count == 0 {
-            a.init_alf(count, crit_pkts, total_blocks, est_chunk, &self.stats);
+            let Some(used) = a.init_alf(count, crit_pkts, total_blocks, est_chunk, &self.stats)
+            else {
+                return;
+            };
+            a.accounted_bytes = a.accounted_bytes.saturating_add(used);
+            self.reasm_bytes = self.reasm_bytes.saturating_add(used);
             if a.last_nack != 0 {
                 repair = Some(alive.saturating_sub(a.last_nack));
             }
@@ -2692,7 +4039,48 @@ impl UdpRx {
         let Some(alf) = a.alf.as_mut() else {
             return;
         };
-        alf.pkts[i] = Some(payload.to_vec());
+        if alf.got_bytes.saturating_add(payload.len()) > MAX_REASSEMBLY_BYTES {
+            return;
+        }
+        if alf.total_blocks == 0 && total_blocks > 0 {
+            alf.total_blocks = total_blocks;
+        }
+        if has_uep_fec {
+            a.has_fec = true;
+        }
+        let keep_for_fec =
+            (has_uep_fec || a.has_fec) && idx < alf.crit_pkts && alf.crit_pkts >= 2;
+        let retain_in_asm = !can_stream || keep_for_fec;
+        if retain_in_asm
+            && self
+                .reasm_bytes
+                .checked_add(payload.len())
+                .is_none_or(|t| t > MAX_SESSION_REASSEMBLY_BYTES)
+        {
+            return;
+        }
+        if can_stream {
+            alf.streamed = true;
+            if let Some(tx) = self.pyro_stream.as_ref() {
+                if !alf.streamed_pkts[i] {
+                    let pkt: Arc<[u8]> = Arc::from(payload);
+                    if keep_for_fec {
+                        alf.pkts[i] = Some(Arc::clone(&pkt));
+                        a.accounted_bytes = a.accounted_bytes.saturating_add(payload.len());
+                        self.reasm_bytes = self.reasm_bytes.saturating_add(payload.len());
+                    }
+                    let _ = tx.send(PyroStreamMsg::Chunk {
+                        frame_id: fid,
+                        data: pkt,
+                    });
+                    alf.streamed_pkts[i] = true;
+                }
+            }
+        } else {
+            alf.pkts[i] = Some(Arc::from(payload));
+            a.accounted_bytes = a.accounted_bytes.saturating_add(payload.len());
+            self.reasm_bytes = self.reasm_bytes.saturating_add(payload.len());
+        }
         alf.got_bytes = alf.got_bytes.saturating_add(payload.len());
         alf.got_blocks = alf.got_blocks.saturating_add(blocks_in_pkt as u32);
         if idx < alf.crit_pkts {
@@ -2708,50 +4096,115 @@ impl UdpRx {
         if a.nacked_at[i] != 0 {
             repair = Some(alive.saturating_sub(a.nacked_at[i]));
         }
-        a.have[i] = true;
-        a.got += 1;
-        a.hi = a.hi.max(idx + 1);
+        a.mark_have(i);
         a.last_rx_alive = alive;
-        a.key = flags & PYRO_F_KEY != 0;
+        a.key = is_key;
         a.cap = cap;
         self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+
+        // If UEP-FEC parity for critical Level 4 packets already arrived, try 0-RTT recovery now.
+        let owner = a.fec_owner[i];
+        if !a.complete() && idx < crit_pkts_cur && owner != u16::MAX {
+            let gidx = owner as usize;
+            let mut recovered_chunks = Vec::new();
+            if !a.fec_groups[gidx].recovered
+                && !a.fec_groups[gidx].pending_async
+                && a.fec_groups[gidx].pyro_alf
+            {
+                let before = a.accounted_bytes;
+                recovered_chunks = a.try_fec_recover_alf(
+                    fid,
+                    gidx,
+                    &self.stats,
+                    self.fec_worker.as_ref(),
+                    &mut self.alf_pad_scratch,
+                );
+                self.reasm_bytes = self
+                    .reasm_bytes
+                    .saturating_sub(before.saturating_sub(a.accounted_bytes));
+            }
+            if !recovered_chunks.is_empty() && a.alf.as_ref().is_some_and(|alf| alf.streamed) {
+                if let Some(tx) = self.pyro_stream.as_ref() {
+                    let alf = a.alf.as_mut().unwrap();
+                    for (ridx, raw) in recovered_chunks {
+                        if !alf.streamed_pkts[ridx] {
+                            let _ = tx.send(PyroStreamMsg::Chunk {
+                                frame_id: fid,
+                                data: raw,
+                            });
+                            alf.streamed_pkts[ridx] = true;
+                        }
+                    }
+                }
+            }
+        }
         let complete = a.complete();
 
-        // P0 + UEP: Event-driven instant NACK with tighter threshold for critical Level 4 packets.
-        let mut instant_missing: Vec<u16> = Vec::new();
+        // P0 + UEP: Event-driven instant NACK with tighter threshold for critical Level 4 packets,
+        // O(n) amortized per frame.
+        self.nack_scratch.clear();
         if !complete && !a.whole_frame_missed {
-            let crit_limit = crit_pkts_cur.min(a.hi.saturating_sub(K_CRIT_THRESHOLD)) as usize;
-            let norm_limit = a.hi.saturating_sub(K_PACKET_THRESHOLD) as usize;
-            let scan_limit = crit_limit.max(norm_limit);
             let mut newly = 0u32;
-            for j in 0..scan_limit {
-                if j >= norm_limit && j >= crit_limit {
-                    continue;
+            // Critical prefix `0..crit_pkts`: when `a.has_fec` is set, UEP-FEC parity or temporal
+            // duplicates follow the frame body (before `U_HEARTBEAT`), so defer to `on_fec`/`tick`.
+            if !a.has_fec {
+                let crit_limit =
+                    crit_pkts_cur.min(a.hi.saturating_sub(K_CRIT_THRESHOLD)) as usize;
+                let crit_start = (a.crit_scan.max(a.contig)) as usize;
+                if crit_start < crit_limit {
+                    let mut scanned = crit_limit;
+                    for j in crit_start..crit_limit {
+                        if a.have[j] || a.nacked_at[j] != 0 {
+                            continue;
+                        }
+                        a.nacked_at[j] = alive;
+                        a.nack_tries[j] = 1;
+                        if !a.counted_missing[j] {
+                            a.counted_missing[j] = true;
+                            newly += 1;
+                        }
+                        self.nack_scratch.push(j as u16);
+                        if self.nack_scratch.len() >= 600 {
+                            scanned = j + 1;
+                            break;
+                        }
+                    }
+                    a.crit_scan = a.crit_scan.max(scanned as u16);
                 }
-                if a.have[j] || a.nacked_at[j] != 0 {
-                    continue;
+            }
+            // Non-critical packets `crit_pkts..count` are never FEC-protected.
+            let norm_limit = a.hi.saturating_sub(K_PACKET_THRESHOLD) as usize;
+            let norm_start = (a.nack_scan.max(crit_pkts_cur).max(a.contig)) as usize;
+            if norm_start < norm_limit && self.nack_scratch.len() < 600 {
+                let mut scanned = norm_limit;
+                for j in norm_start..norm_limit {
+                    if a.have[j] || a.nacked_at[j] != 0 {
+                        continue;
+                    }
+                    a.nacked_at[j] = alive;
+                    a.nack_tries[j] = 1;
+                    if !a.counted_missing[j] {
+                        a.counted_missing[j] = true;
+                        newly += 1;
+                    }
+                    self.nack_scratch.push(j as u16);
+                    if self.nack_scratch.len() >= 600 {
+                        scanned = j + 1;
+                        break;
+                    }
                 }
-                a.nacked_at[j] = alive;
-                a.nack_tries[j] = 1;
-                if !a.counted_missing[j] {
-                    a.counted_missing[j] = true;
-                    newly += 1;
-                }
-                instant_missing.push(j as u16);
-                if instant_missing.len() >= 600 {
-                    break;
-                }
+                a.nack_scan = a.nack_scan.max(scanned as u16);
             }
             if newly > 0 {
                 self.stats.add_pkts_missing_orig(newly, a.big());
             }
-            if !instant_missing.is_empty() {
+            if !self.nack_scratch.is_empty() {
                 a.last_nack = alive;
                 a.nacks = a.nacks.saturating_add(1);
             }
         }
-        if !instant_missing.is_empty() {
-            self.send_nack(fid, &instant_missing);
+        if !self.nack_scratch.is_empty() {
+            self.send_nack_scratch(fid);
         }
         if let Some(d) = repair {
             self.note_repair(d);
@@ -2765,6 +4218,7 @@ impl UdpRx {
         let keep = self.frames.split_off(&id);
         let dropped = std::mem::replace(&mut self.frames, keep);
         for (_, mut a) in dropped {
+            self.reasm_bytes = self.reasm_bytes.saturating_sub(a.accounted_bytes);
             if count_missing {
                 a.count_remaining_missing(&self.stats);
             }
@@ -2797,7 +4251,7 @@ impl UdpRx {
                 }
             };
             if self.frames.get(&next).is_some_and(|a| a.complete()) {
-                let a = self.frames.remove(&next).unwrap();
+                let a = self.remove_frame(next).unwrap();
                 self.next = Some(next.wrapping_add(1));
                 if self.waiting_key && !a.key {
                     self.stats.record_drop_net(1);
@@ -2826,6 +4280,7 @@ impl UdpRx {
             }
             break;
         }
+        self.flush_head_to_stream();
     }
 
     fn on_host_timing(
@@ -2882,26 +4337,49 @@ impl UdpRx {
     }
 
     fn deliver(&mut self, id: u32, a: Asm, now: u64) {
-        let data = if let Some(alf) = a.alf {
-            // Concatenate self-contained PyroWave v1 packets, always placing the SequenceHeader
-            // packet first so partial keyframes decode cleanly with `allow_partial = true`.
-            let mut out = self.stats.take_frame_buf(alf.got_bytes);
-            out.clear();
-            let seq_idx = alf.seq_hdr_pkt.map(|p| p as usize);
-            if let Some(si) = seq_idx {
-                if let Some(pkt) = alf.pkts.get(si).and_then(|p| p.as_ref()) {
-                    out.extend_from_slice(pkt);
+        self.ensure_pyro_stream();
+        if self.streaming_fid == Some(id) {
+            self.streaming_fid = None;
+        }
+        let (data, streamed) = if let Some(mut alf) = a.alf {
+            if alf.streamed {
+                // Flush any rare unstreamed packet (e.g. if `streamed` toggled mid-frame) before
+                // emitting the zero-copy `Frame` completion marker.
+                if let Some(tx) = self.pyro_stream.as_ref() {
+                    for i in 0..alf.pkts.len() {
+                        if !alf.streamed_pkts[i] {
+                            if let Some(pkt) = alf.pkts[i].take() {
+                                let _ = tx.send(PyroStreamMsg::Chunk {
+                                    frame_id: id,
+                                    data: pkt,
+                                });
+                                alf.streamed_pkts[i] = true;
+                            }
+                        }
+                    }
                 }
+                (Vec::new(), true)
+            } else {
+                // Concatenate self-contained PyroWave v1 packets, always placing the SequenceHeader
+                // packet first so partial keyframes decode cleanly with `allow_partial = true`.
+                let mut out = self.stats.take_frame_buf(alf.got_bytes);
+                out.clear();
+                let seq_idx = alf.seq_hdr_pkt.map(|p| p as usize);
+                if let Some(si) = seq_idx {
+                    if let Some(pkt) = alf.pkts.get(si).and_then(|p| p.as_ref()) {
+                        out.extend_from_slice(pkt);
+                    }
+                }
+                for (i, pkt) in alf.pkts.iter().enumerate() {
+                    if seq_idx == Some(i) {
+                        continue;
+                    }
+                    if let Some(pkt) = pkt {
+                        out.extend_from_slice(pkt);
+                    }
+                }
+                (out, false)
             }
-            for (i, pkt) in alf.pkts.iter().enumerate() {
-                if seq_idx == Some(i) {
-                    continue;
-                }
-                if let Some(pkt) = pkt {
-                    out.extend_from_slice(pkt);
-                }
-            }
-            out
         } else {
             let len = if a.count == 1 {
                 a.last_len
@@ -2910,7 +4388,7 @@ impl UdpRx {
             };
             let mut data = a.data;
             data.truncate(len);
-            data
+            (data, false)
         };
         let first_pkt_us = a.first_seen;
         let assembled_us = now;
@@ -2961,11 +4439,16 @@ impl UdpRx {
             id,
             key: a.key,
             data,
+            streamed,
             capture_us,
             first_pkt_us,
             assembled_us,
             had_nack,
         };
+        if let Some(tx) = self.pyro_stream.as_ref() {
+            let _ = tx.send(PyroStreamMsg::Frame(f));
+            return;
+        }
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -2978,6 +4461,7 @@ impl UdpRx {
     }
 
     fn tick(&mut self, now: u64) {
+        self.drain_fec_results(now);
         self.flush_pending_xfer(now);
         // With telemetry, ping often: the host judges queueing by the smallest RTT of each
         // report, which a periodic Wi-Fi stall can't raise but a standing queue does.
@@ -3053,7 +4537,8 @@ impl UdpRx {
         let retry = (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(60_000);
         let tail_stall = (2 * rtt).max(3000);
         let max_seen = self.max_seen;
-        let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
+        self.tick_nack_ids.clear();
+        self.tick_nack_indices.clear();
         let latest_key = self
             .frames
             .iter()
@@ -3065,9 +4550,8 @@ impl UdpRx {
             if a.complete() {
                 continue;
             }
-            // For intra-only keyframes (old PyroWave without delta blocks), don't waste bandwidth
-            // NACKing a frame already superseded by 2+ newer keyframes. Delta frames (key == false)
-            // still carry incremental state and must be NACKed normally.
+            // For intra-only PyroWave keyframes, don't waste bandwidth NACKing a frame already
+            // superseded by 2+ newer keyframes.
             if self.pyrowave
                 && a.key
                 && latest_key.is_some_and(|lk| lk.saturating_sub(*id) >= 2)
@@ -3089,24 +4573,70 @@ impl UdpRx {
                     a.whole_frame_missed = true;
                     a.last_nack = alive;
                     a.nacks = a.nacks.saturating_add(1);
-                    nacks.push((*id, Vec::new()));
+                    let start = self.tick_nack_indices.len();
+                    self.tick_nack_ids.push((*id, start, 0));
                 }
                 continue;
             }
+            // Scalable high-frequency drop on receiver: if a full PyroWave ALF frame already meets
+            // `allow_partial` criteria and all its packets were sent, skip NACKing lost high-freq
+            // tail packets and let the partial-decode fast path deliver immediately.
+            if all_out && a.alf_partial_ready() {
+                continue;
+            }
             let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) >= tail_stall;
+            if all_out && a.all_out_since_alive == 0 {
+                a.all_out_since_alive = alive.max(1);
+            }
+            let fec_grace_done = !a.has_fec
+                || stalled
+                || (all_out
+                    && a.all_out_since_alive != 0
+                    && alive.saturating_sub(a.all_out_since_alive) >= FEC_ALL_OUT_GRACE_US);
             let limit = if all_out || stalled {
                 a.count
             } else {
                 a.prev_hi
             };
             a.prev_hi = a.hi;
-            let mut missing = Vec::new();
+            self.nack_scratch.clear();
             let mut newly = 0u32;
-            for i in 0..limit as usize {
+            // 1. Deficit-aware NACK for already-known unrecovered FEC groups.
+            if !a.fec_groups.is_empty() {
+                for gidx in 0..a.fec_groups.len() {
+                    if a.fec_groups[gidx].recovered {
+                        continue;
+                    }
+                    let group_end = a.fec_groups[gidx].last_global_idx() + 1;
+                    let sb_expired = !a.fec_groups[gidx].pyro_alf
+                        && group_end < a.count as usize
+                        && (a.hi as usize) >= group_end + K_PACKET_THRESHOLD as usize;
+                    let parities_final = fec_grace_done || sb_expired;
+                    a.collect_fec_group_nacks(
+                        gidx,
+                        limit as usize,
+                        parities_final,
+                        alive,
+                        Some(retry),
+                        &mut self.fec_missing_scratch,
+                        &mut self.nack_scratch,
+                        &mut newly,
+                    );
+                }
+            }
+            // 2. Remaining missing packets not covered by any known FEC group.
+            let scan_start = (a.contig as usize).min(limit as usize);
+            for i in scan_start..limit as usize {
+                if self.nack_scratch.len() >= 600 {
+                    break;
+                }
                 if a.have[i] {
                     continue;
                 }
-                if !all_out && !stalled && a.protected_by_pending_fec(i) {
+                if a.fec_owner[i] != u16::MAX {
+                    continue;
+                }
+                if !fec_grace_done && a.protected_by_pending_fec(i) {
                     continue;
                 }
                 let t = a.nacked_at[i];
@@ -3122,25 +4652,37 @@ impl UdpRx {
                     a.counted_missing[i] = true;
                     newly += 1;
                 }
-                missing.push(i as u16);
-                if missing.len() >= 600 {
-                    break;
-                }
+                self.nack_scratch.push(i as u16);
+            }
+            if self.nack_scratch.len() > 1 {
+                self.nack_scratch.sort_unstable();
             }
             self.stats.add_pkts_missing_orig(newly, a.big());
-            if !missing.is_empty() {
-                big_lost |= missing[0] + 1 < a.count;
+            if !self.nack_scratch.is_empty() {
+                big_lost |= self.nack_scratch[0] + 1 < a.count;
                 a.last_nack = alive;
                 a.nacks = a.nacks.saturating_add(1);
-                nacks.push((*id, missing));
+                let start = self.tick_nack_indices.len();
+                let len = self.nack_scratch.len();
+                self.tick_nack_indices.extend_from_slice(&self.nack_scratch);
+                self.tick_nack_ids.push((*id, start, len));
             }
         }
-        if !nacks.is_empty() && big_lost {
+        if !self.tick_nack_ids.is_empty() && big_lost {
             self.note_big_lost(now);
         }
         self.check_packet_size(now);
-        for (id, missing) in nacks {
-            self.send_nack(id, &missing);
+        for idx in 0..self.tick_nack_ids.len() {
+            let (id, start, len) = self.tick_nack_ids[idx];
+            Self::send_nack_with_buf(
+                &self.sock,
+                self.host,
+                self.token,
+                &self.stats,
+                &mut self.nack_pkt_buf,
+                id,
+                &self.tick_nack_indices[start..start + len],
+            );
         }
 
         // PyroWave ALF partial-decode fast path (`allow_partial`): if a full keyframe has its
@@ -3165,7 +4707,7 @@ impl UdpRx {
                 alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) >= grace
             });
             if can_partial {
-                if let Some(a) = self.frames.remove(&next) {
+                if let Some(a) = self.remove_frame(next) {
                     self.next = Some(next.wrapping_add(1));
                     self.waiting_key = false;
                     self.deliver(next, a, now);
@@ -3190,7 +4732,7 @@ impl UdpRx {
                 .map(|(id, _)| *id);
             if let Some(kid) = partial_start {
                 self.drop_before(kid, false);
-                if let Some(a) = self.frames.remove(&kid) {
+                if let Some(a) = self.remove_frame(kid) {
                     self.next = Some(kid.wrapping_add(1));
                     self.waiting_key = false;
                     self.deliver(kid, a, now);
@@ -3226,7 +4768,7 @@ impl UdpRx {
                     alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) > stall_timeout;
                 let too_old = now.saturating_sub(a.first_seen) > max_age;
                 if !a.complete() && (stalled || too_old) {
-                    if let Some(mut dropped) = self.frames.remove(&next) {
+                    if let Some(mut dropped) = self.remove_frame(next) {
                         if !self.pyrowave || !has_newer_key {
                             dropped.count_remaining_missing(&self.stats);
                         }
@@ -3247,15 +4789,8 @@ impl UdpRx {
         if self.waiting_key {
             self.input.request_keyframe_throttled();
         }
-        while self.frames.len() > 256 {
-            if let Some((evicted_id, mut a)) = self.frames.pop_first() {
-                a.count_remaining_missing(&self.stats);
-                if self.next.is_some_and(|n| evicted_id >= n) {
-                    self.next = Some(evicted_id.wrapping_add(1));
-                    self.waiting_key = true;
-                    self.stats.record_drop_net(1);
-                }
-            }
+        while self.frames.len() > MAX_PENDING_FRAMES {
+            self.evict_oldest_frame();
         }
     }
 }
@@ -4091,6 +5626,776 @@ mod tests {
         assert!(String::from_utf8_lossy(&got.data).contains("BLK_1"));
         assert!(String::from_utf8_lossy(&got.data).contains("BLK_10"));
         let _ = nacks(&host);
+    }
+
+    #[test]
+    fn interleaved_fec_recovers_consecutive_burst_loss_in_udprx() {
+        let (mut rx, host, frames) = receiver();
+        let chunk = 1200usize;
+        let count = 32usize;
+        let payload: Vec<u8> = (0..(count - 1) * chunk + 413)
+            .map(|i| ((i * 37 + 13) & 0xff) as u8)
+            .collect();
+        let last_len = payload.len() - (count - 1) * chunk;
+
+        // Drop 4 consecutive fragments (8..12) while using stride=4 with only R=1 parity per lane.
+        let dropped = [8usize, 9, 10, 11];
+        for idx in 0..count {
+            if dropped.contains(&idx) {
+                continue;
+            }
+            let s = idx * chunk;
+            let e = (s + chunk).min(payload.len());
+            let mut w = Writer::with_capacity(VIDEO_HEADER + (e - s));
+            w.udp_header(U_VIDEO, VID_F_KEY | VID_F_FEC, TOKEN)
+                .u32(1)
+                .u16(idx as u16)
+                .u16(count as u16)
+                .u64(1000)
+                .bytes(&payload[s..e]);
+            recv(&mut rx, &w.0);
+        }
+        assert!(frames.try_recv().is_err());
+
+        // Emit 1 parity shard per interleaved lane (stride=4, k=8 each).
+        let sbs = crate::fec::plan_fec_superblocks(count, true);
+        assert_eq!(sbs[0].stride, 4);
+        let mut parity_buf = vec![0u8; chunk];
+        for lane in 0..4usize {
+            let (start, k) = sbs[0].lane(lane);
+            let shards: Vec<&[u8]> = (0..k)
+                .map(|l| {
+                    let g = start + l * 4;
+                    let s = g * chunk;
+                    let e = (s + chunk).min(payload.len());
+                    &payload[s..e]
+                })
+                .collect();
+            crate::fec::encode_parity(&shards, chunk, 1, &mut parity_buf);
+            let mut w = Writer::with_capacity(FEC_HEADER + chunk);
+            w.udp_header(U_FEC, fec_flags_encode(true, false, 4), TOKEN)
+                .u32(1)
+                .u16(start as u16)
+                .u16(k as u16)
+                .u8(0)
+                .u8(1)
+                .u16(count as u16)
+                .u16(chunk as u16)
+                .u16(last_len as u16)
+                .u64(1000)
+                .bytes(&parity_buf);
+            recv(&mut rx, &w.0);
+        }
+
+        let got = frames
+            .try_recv()
+            .expect("4-way interleaved FEC should recover 4 consecutive dropped packets in 0 RTT");
+        assert_eq!(got.id, 1);
+        assert_eq!(got.data, payload);
+        assert_eq!(
+            nacks(&host),
+            vec![],
+            "interleaved FEC must recover without premature NACKs even after final data packet arrives"
+        );
+    }
+
+    #[test]
+    fn pyro_alf_padded_uep_fec_and_zero_reassembly_stream_end_to_end() {
+        let (mut rx, host, _frames) = receiver();
+        let (ptx, prx) = channel::<PyroStreamMsg>();
+        rx.pyro_stream_slot.set(ptx);
+
+        // Build a synthetic valid PyroWave v1 bitstream (640x360, level4_end = 12).
+        let make_seq = |total_blocks: u32| -> [u8; 8] {
+            let w0 = ((640u32 - 1) & 0x3fff) | (((360u32 - 1) & 0x3fff) << 14) | (1u32 << 31);
+            let w1 = total_blocks & 0x00ff_ffff;
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&w0.to_le_bytes());
+            b[4..8].copy_from_slice(&w1.to_le_bytes());
+            b
+        };
+        let push_blk = |buf: &mut Vec<u8>, idx: u32, words: u16| {
+            let w0 = 0x0001u32 | (((words & 0x0fff) as u32) << 16);
+            let w1 = 10u32 | ((idx & 0x00ff_ffff) << 8);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&w1.to_le_bytes());
+            for k in 2..words as usize {
+                buf.extend_from_slice(&((idx as usize + k) as u32).to_le_bytes());
+            }
+        };
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&make_seq(24));
+        for idx in 0..12u32 {
+            push_blk(&mut bs, idx, 40); // 160 B critical
+        }
+        for idx in 12..24u32 {
+            push_blk(&mut bs, idx, 60); // 240 B non-critical
+        }
+        let plan = crate::alf::packetize_pyrowave(&bs, 1200).unwrap();
+        assert_eq!(plan.crit_pkts, 2);
+        let count = plan.packets.len() as u16;
+        let crit = plan.crit_pkts as usize;
+
+        // Drop critical packet 0 (contains SequenceHeader!) and send packets 1..count with PYRO_F_PADDED.
+        let seg_payload_len = 1250usize;
+        for i in 1..plan.packets.len() {
+            let p = plan.packets[i];
+            let raw = &bs[p.start..p.end];
+            let mut padded = vec![0u8; seg_payload_len];
+            padded[0..2].copy_from_slice(&(raw.len() as u16).to_le_bytes());
+            padded[2..2 + raw.len()].copy_from_slice(raw);
+            let flags = PYRO_F_KEY
+                | PYRO_F_PARTIAL_OK
+                | PYRO_F_PADDED
+                | if p.critical {
+                    PYRO_F_CRITICAL | PYRO_F_FEC
+                } else {
+                    0
+                };
+            let mut w = Writer::with_capacity(PYRO_BLK_HEADER + seg_payload_len);
+            w.udp_header(U_PYRO_BLK, flags, TOKEN)
+                .u32(1)
+                .u16(i as u16)
+                .u16(count)
+                .u16(plan.crit_pkts)
+                .u16(p.blocks)
+                .u32(plan.total_blocks)
+                .u64(2000)
+                .bytes(&padded);
+            recv(&mut rx, &w.0);
+        }
+
+        // Now send 1 UEP-FEC parity shard (FEC_F_PYRO_ALF) covering critical packets 0..crit.
+        let max_crit = plan.packets[..crit].iter().map(|p| p.len()).max().unwrap();
+        let shard_len = 2 + max_crit;
+        let mut crit_bufs = vec![0u8; crit * shard_len];
+        for i in 0..crit {
+            let p = plan.packets[i];
+            let raw = &bs[p.start..p.end];
+            let dst = &mut crit_bufs[i * shard_len..(i + 1) * shard_len];
+            dst[0..2].copy_from_slice(&(raw.len() as u16).to_le_bytes());
+            dst[2..2 + raw.len()].copy_from_slice(raw);
+        }
+        let shard_refs: Vec<&[u8]> = (0..crit)
+            .map(|i| &crit_bufs[i * shard_len..(i + 1) * shard_len])
+            .collect();
+        let mut parity = vec![0u8; shard_len];
+        crate::fec::encode_parity(&shard_refs, shard_len, 1, &mut parity);
+        let mut fw = Writer::with_capacity(FEC_HEADER + shard_len);
+        fw.udp_header(U_FEC, fec_flags_encode(true, true, 1), TOKEN)
+            .u32(1)
+            .u16(0)
+            .u16(crit as u16)
+            .u8(0)
+            .u8(1)
+            .u16(count)
+            .u16(shard_len as u16)
+            .u16(plan.crit_pkts)
+            .u64(2000)
+            .bytes(&parity);
+        recv(&mut rx, &fw.0);
+
+        // Collect streamed chunks + final zero-copy Frame marker from `prx`.
+        let mut chunks = Vec::new();
+        let mut done_frame = None;
+        while let Ok(msg) = prx.try_recv() {
+            match msg {
+                PyroStreamMsg::Chunk { frame_id, data } => {
+                    assert_eq!(frame_id, 1);
+                    chunks.push(data);
+                }
+                PyroStreamMsg::Frame(f) => {
+                    done_frame = Some(f);
+                }
+            }
+        }
+        let f = done_frame.expect("UEP-FEC should recover dropped pkt 0 and complete streamed frame");
+        assert!(f.streamed, "frame must be delivered via zero-reassembly streaming path");
+        assert!(f.data.is_empty(), "streamed frame must not allocate/copy a reassembled buffer");
+        assert_eq!(chunks.len(), plan.packets.len());
+        // Recovered packet 0 (with SequenceHeader) must be among the streamed chunks intact.
+        let p0 = &bs[plan.packets[0].start..plan.packets[0].end];
+        assert!(chunks.iter().any(|c| c.as_ref() == p0));
+        assert_eq!(
+            nacks(&host),
+            vec![],
+            "UEP-FEC must recover critical packet 0 without premature NACKs after final body packet"
+        );
+    }
+
+    #[test]
+    fn fec_excess_loss_nacks_only_minimal_deficit_not_all_missing() {
+        let (mut rx, host, frames) = streaming();
+        let chunk = 512usize;
+        let last_len = 211usize;
+        let k = 10usize;
+        let r = 2usize;
+        let shards: Vec<Vec<u8>> = (0..k)
+            .map(|i| {
+                let len = if i + 1 == k { last_len } else { chunk };
+                (0..len).map(|j| ((i * 41 + j * 17 + 3) & 0xff) as u8).collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = shards.iter().map(|s| s.as_slice()).collect();
+        let mut parity = vec![0u8; r * chunk];
+        crate::fec::encode_parity(&refs, chunk, r, &mut parity);
+
+        let video_fec = |idx: usize| {
+            let mut w = Writer::with_capacity(VIDEO_HEADER + shards[idx].len());
+            w.udp_header(U_VIDEO, VID_F_FEC, TOKEN)
+                .u32(2)
+                .u16(idx as u16)
+                .u16(k as u16)
+                .u64(5000);
+            w.bytes(&shards[idx]);
+            w.0
+        };
+        let fec_pkt = |pidx: u8| {
+            let mut w = Writer::with_capacity(FEC_HEADER + chunk);
+            w.udp_header(U_FEC, fec_flags_encode(false, false, 1), TOKEN)
+                .u32(2)
+                .u16(0)
+                .u16(k as u16)
+                .u8(pidx)
+                .u8(r as u8)
+                .u16(k as u16)
+                .u16(chunk as u16)
+                .u16(last_len as u16)
+                .u64(5000);
+            w.bytes(&parity[pidx as usize * chunk..(pidx as usize + 1) * chunk]);
+            w.0
+        };
+
+        // Drop 3 shards (1, 3, 5) while parity_count = 2 (final shard 9 DOES arrive!).
+        for idx in [0, 2, 4, 6, 7, 8, 9] {
+            recv(&mut rx, &video_fec(idx));
+        }
+        // Before U_FEC arrives, no premature NACK should fire even though final packet 9 arrived.
+        assert_eq!(nacks(&host), vec![]);
+
+        // Parity 0 arrives: miss (3) > parity_count (2) -> immediately NACK only deficit = 1 shard ([1])!
+        recv(&mut rx, &fec_pkt(0));
+        assert_eq!(nacks(&host), vec![(2, vec![1])]);
+
+        // Parity 1 arrives: shard 1 is already in-flight -> no redundant NACKs.
+        recv(&mut rx, &fec_pkt(1));
+        assert_eq!(nacks(&host), vec![]);
+        assert!(frames.try_recv().is_err());
+
+        // Only the 1 retransmitted shard arrives -> RS parity recovers shards 3 and 5 in 0 RTT!
+        recv(&mut rx, &video_fec(1));
+        let got = frames
+            .try_recv()
+            .expect("1 retransmitted shard + 2 parities should recover all 3 missing shards");
+        assert_eq!(got.id, 2);
+        let expected: Vec<u8> = shards.iter().flatten().copied().collect();
+        assert_eq!(got.data, expected);
+        assert_eq!(nacks(&host), vec![]);
+        assert_eq!(rx.stats.telem_pkts_missing_orig.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn fec_reordered_heartbeat_respects_grace_and_avoids_duplicate_nack() {
+        let (mut rx, host, frames) = streaming();
+        let chunk = 512usize;
+        let k = 8usize;
+        let shards: Vec<Vec<u8>> = (0..k)
+            .map(|i| (0..chunk).map(|j| ((i * 29 + j * 11) & 0xff) as u8).collect())
+            .collect();
+        let refs: Vec<&[u8]> = shards.iter().map(|s| s.as_slice()).collect();
+        let mut parity = vec![0u8; chunk];
+        crate::fec::encode_parity(&refs, chunk, 1, &mut parity);
+
+        let video_fec = |fid: u32, idx: usize| {
+            let mut w = Writer::with_capacity(VIDEO_HEADER + chunk);
+            w.udp_header(U_VIDEO, VID_F_FEC, TOKEN)
+                .u32(fid)
+                .u16(idx as u16)
+                .u16(k as u16)
+                .u64(6000);
+            w.bytes(&shards[idx]);
+            w.0
+        };
+        let fec_pkt = |fid: u32| {
+            let mut w = Writer::with_capacity(FEC_HEADER + chunk);
+            w.udp_header(U_FEC, fec_flags_encode(false, false, 1), TOKEN)
+                .u32(fid)
+                .u16(0)
+                .u16(k as u16)
+                .u8(0)
+                .u8(1)
+                .u16(k as u16)
+                .u16(chunk as u16)
+                .u16(chunk as u16)
+                .u64(6000);
+            w.bytes(&parity);
+            w.0
+        };
+
+        // Frame 2: shard 2 dropped; U_HEARTBEAT(2) arrives slightly ahead of U_FEC (reordered).
+        for idx in [0, 1, 3, 4, 5, 6, 7] {
+            recv(&mut rx, &video_fec(2, idx));
+        }
+        recv(&mut rx, &heartbeat(2));
+        assert_eq!(
+            nacks(&host),
+            vec![],
+            "reordered heartbeat must grant short FEC grace before NACKing"
+        );
+        // Trailing U_FEC arrives within grace -> 0-RTT recovery, zero NACKs.
+        recv(&mut rx, &fec_pkt(2));
+        let got = frames.try_recv().expect("frame 2 recovered via FEC");
+        assert_eq!(got.id, 2);
+        assert_eq!(nacks(&host), vec![]);
+
+        // Frame 3: shard 2 dropped AND U_FEC is genuinely lost -> NACK fires once grace elapses.
+        for idx in [0, 1, 3, 4, 5, 6, 7] {
+            recv(&mut rx, &video_fec(3, idx));
+        }
+        recv(&mut rx, &heartbeat(3));
+        assert_eq!(nacks(&host), vec![]);
+        rx.tick(now_us() + FEC_ALL_OUT_GRACE_US + 200);
+        assert_eq!(nacks(&host), vec![(3, vec![2])]);
+    }
+
+    #[test]
+    fn multi_superblock_fec_expires_only_after_next_superblock_threshold() {
+        let (mut rx, host, _frames) = streaming();
+        let count = 110u16; // superblock 0 = 0..96, superblock 1 = 96..110
+        let send_pkt = |rx: &mut UdpRx, idx: u16| {
+            let mut w = Writer::with_capacity(VIDEO_HEADER + 64);
+            w.udp_header(U_VIDEO, VID_F_FEC, TOKEN)
+                .u32(2)
+                .u16(idx)
+                .u16(count)
+                .u64(7000);
+            w.bytes(&[idx as u8; 64]);
+            rx.handle(&w.0);
+        };
+        // Drop packet 10 in superblock 0; deliver all other packets of superblock 0 + packets 96, 97.
+        for idx in 0..98u16 {
+            if idx != 10 {
+                send_pkt(&mut rx, idx);
+            }
+        }
+        assert_eq!(
+            nacks(&host),
+            vec![],
+            "superblock 0 must stay protected until K_PACKET_THRESHOLD packets of superblock 1 arrive"
+        );
+        // Packet 98 arrives (hi = 99 == 96 + K_PACKET_THRESHOLD) with no U_FEC -> NACK packet 10!
+        send_pkt(&mut rx, 98);
+        assert_eq!(nacks(&host), vec![(2, vec![10])]);
+        // Subsequent packets in superblock 1 must not re-NACK packet 10.
+        for idx in 99..count {
+            send_pkt(&mut rx, idx);
+        }
+        assert_eq!(nacks(&host), vec![]);
+    }
+
+    #[test]
+    fn instant_nack_cursors_advance_monotonically_on_large_frame() {
+        let (mut rx, host, frames) = streaming();
+        let count = 500u16;
+        // Frame 2: clean in-order arrival -> contig tracks hi and nack_scan never needs to run.
+        for idx in 0..count - 1 {
+            rx.handle(&video(2, idx, count, false));
+        }
+        {
+            let a = rx.frames.get(&2).unwrap();
+            assert_eq!(a.contig, count - 1);
+            assert_eq!(a.nack_scan, 0);
+        }
+        rx.handle(&video(2, count - 1, count, false));
+        assert_eq!(frames.try_recv().unwrap().id, 2);
+        assert_eq!(nacks(&host), vec![]);
+
+        // Frame 3: drop packet 5 -> NACK fires once on packet 8, nack_scan advances monotonically to count - 3.
+        for idx in 0..count {
+            if idx == 5 {
+                continue;
+            }
+            rx.handle(&video(3, idx, count, false));
+            if idx == 8 {
+                assert_eq!(nacks(&host), vec![(3, vec![5])]);
+            }
+        }
+        assert_eq!(nacks(&host), vec![]);
+        let a = rx.frames.get(&3).unwrap();
+        assert_eq!(a.contig, 5);
+        assert_eq!(a.nack_scan, count - K_PACKET_THRESHOLD);
+    }
+
+    #[test]
+    fn handle_at_reuses_batch_timestamp_consistently() {
+        let (mut rx, _host, frames) = streaming();
+        let batch_ts = 9_876_543u64;
+        rx.handle_at(&video(2, 0, 3, false), batch_ts);
+        rx.handle_at(&video(2, 1, 3, false), batch_ts);
+        rx.handle_at(&video(2, 2, 3, false), batch_ts);
+        let f = frames.try_recv().expect("frame 2 should deliver");
+        assert_eq!(f.id, 2);
+        assert_eq!(f.first_pkt_us, batch_ts);
+        assert_eq!(f.assembled_us, batch_ts);
+        assert_eq!(rx.last_rx_us, batch_ts);
+    }
+
+    #[test]
+    fn reassembly_memory_and_frag_count_limits_reject_oversized_and_cap_session() {
+        // 1. Unit check on checked_frame_bytes
+        assert_eq!(checked_frame_bytes(0, 1400), None);
+        assert_eq!(checked_frame_bytes(MAX_REASSEMBLY_FRAGS + 1, 100), None);
+        assert_eq!(checked_frame_bytes(2048, 16_000), None); // 32 MB > 16 MB
+        assert_eq!(checked_frame_bytes(1000, 1400), Some(1_400_000));
+
+        // 2. Oversized U_VIDEO count & count*chunk rejected without inserting into frames
+        let (mut rx, _host, _frames) = streaming();
+        let make_vid = |fid: u32, idx: u16, count: u16, payload_len: usize| {
+            let mut w = Writer::with_capacity(VIDEO_HEADER + payload_len);
+            w.udp_header(U_VIDEO, VIDEO_F_KEY, TOKEN)
+                .u32(fid)
+                .u16(idx)
+                .u16(count)
+                .u64(0);
+            w.0.resize(VIDEO_HEADER + payload_len, 0xAB);
+            w.0
+        };
+        rx.handle(&make_vid(10, 0, u16::MAX, 1400));
+        assert!(!rx.frames.contains_key(&10));
+        assert_eq!(rx.reasm_bytes, 0);
+
+        rx.handle(&make_vid(11, 0, 4000, 8000)); // 32 MB > MAX_REASSEMBLY_BYTES
+        assert!(!rx.frames.contains_key(&11));
+        assert_eq!(rx.reasm_bytes, 0);
+
+        // 3. Oversized U_PYRO_BLK count rejected before ALF metadata allocation
+        let mut pw = Writer::with_capacity(PYRO_BLK_HEADER + 64);
+        pw.udp_header(U_PYRO_BLK, PYRO_F_KEY, TOKEN)
+            .u32(12)
+            .u16(0)
+            .u16(MAX_REASSEMBLY_FRAGS + 1)
+            .u16(2)
+            .u16(1)
+            .u32(10)
+            .u64(0);
+        pw.0.resize(PYRO_BLK_HEADER + 64, 0xCD);
+        rx.handle(&pw.0);
+        assert!(!rx.frames.contains_key(&12));
+        assert_eq!(rx.reasm_bytes, 0);
+
+        // 4. Session total memory cap: 6 x 10 MB fits (~60 MB < 64 MB), 7th (~70 MB) is rejected
+        for fid in 20..26u32 {
+            rx.handle(&make_vid(fid, 0, 1000, 10_000)); // ~10 MB each
+            assert!(rx.frames.contains_key(&fid));
+        }
+        rx.handle(&make_vid(26, 0, 1000, 10_000)); // would exceed 64 MB session cap
+        assert!(!rx.frames.contains_key(&26));
+        assert!(rx.reasm_bytes <= MAX_SESSION_REASSEMBLY_BYTES);
+
+        // Dropping incomplete frames releases accounted session bytes back to 0.
+        rx.drop_before(100, false);
+        assert_eq!(rx.reasm_bytes, 0);
+        rx.handle(&make_vid(100, 0, 1000, 10_000));
+        assert!(rx.frames.contains_key(&100));
+    }
+
+    #[test]
+    fn fec_owner_maps_interleaved_groups_directly_and_rejects_overlap() {
+        let (mut rx, _host, _frames) = receiver();
+        let chunk = 512usize;
+        let count = 16u16;
+        let fec_pkt = |start: u16, k: u16, stride: usize, pidx: u8| {
+            let mut w = Writer::with_capacity(FEC_HEADER + chunk);
+            w.udp_header(U_FEC, fec_flags_encode(true, false, stride), TOKEN)
+                .u32(1)
+                .u16(start)
+                .u16(k)
+                .u8(pidx)
+                .u8(1)
+                .u16(count)
+                .u16(chunk as u16)
+                .u16(chunk as u16)
+                .u64(100);
+            w.0.resize(FEC_HEADER + chunk, 0x11);
+            w.0
+        };
+        // Register two interleaved lanes (stride=4, k=4) starting at 0 and 1.
+        rx.handle(&fec_pkt(0, 4, 4, 0));
+        rx.handle(&fec_pkt(1, 4, 4, 0));
+        {
+            let a = rx.frames.get(&1).unwrap();
+            assert_eq!(a.fec_groups.len(), 2);
+            for local in 0..4usize {
+                assert_eq!(a.fec_owner[local * 4], 0);
+                assert_eq!(a.fec_owner[1 + local * 4], 1);
+                assert_eq!(a.fec_owner[2 + local * 4], u16::MAX);
+                assert_eq!(a.fec_owner[3 + local * 4], u16::MAX);
+            }
+        }
+        // Conflicting overlapping group (start=0, k=8, stride=1) must be rejected cleanly.
+        rx.handle(&fec_pkt(0, 8, 1, 0));
+        let a = rx.frames.get(&1).unwrap();
+        assert_eq!(a.fec_groups.len(), 2);
+        assert_eq!(a.fec_owner[2], u16::MAX);
+    }
+
+    #[test]
+    fn nack_scratch_buffers_are_reused_without_realloc() {
+        let (mut rx, host, _frames) = streaming();
+        // Trigger instant NACK on frame 2 (drop idx 1..4, send idx 0 and 6).
+        rx.handle(&video(2, 0, 10, false));
+        rx.handle(&video(2, 6, 10, false));
+        assert_eq!(nacks(&host), vec![(2, vec![1, 2, 3])]);
+        // Trigger tick NACK on frame 2 after heartbeat (8 missing -> warms capacity).
+        rx.handle(&heartbeat(2));
+        rx.tick(now_us() + 100_000);
+        let got = nacks(&host);
+        assert!(!got.is_empty());
+        let scratch_ptr = rx.nack_scratch.as_ptr();
+        let pkt_ptr = rx.nack_pkt_buf.as_ptr();
+        let tick_idx_ptr = rx.tick_nack_indices.as_ptr();
+
+        // Subsequent instant & tick NACKs on frame 3 within warmed capacity reuse exact allocations.
+        rx.handle(&video(3, 0, 10, false));
+        rx.handle(&video(3, 4, 10, false));
+        assert_eq!(rx.nack_scratch.as_ptr(), scratch_ptr);
+        assert_eq!(rx.nack_pkt_buf.as_ptr(), pkt_ptr);
+        rx.handle(&heartbeat(3));
+        rx.tick(now_us() + 200_000);
+        assert_eq!(rx.nack_scratch.as_ptr(), scratch_ptr);
+        assert_eq!(rx.nack_pkt_buf.as_ptr(), pkt_ptr);
+        assert_eq!(rx.tick_nack_indices.as_ptr(), tick_idx_ptr);
+    }
+
+    #[test]
+    fn two_tier_fec_worker_sync_single_small_and_async_multi_or_jumbo_and_arc_alf() {
+        // Part A: single small missing shard recovers synchronously even with worker enabled.
+        let (mut rx, host, frames) = streaming();
+        rx.enable_fec_worker();
+
+        let small_chunk = 1024usize;
+        let k = 6usize;
+        let small_shards: Vec<Vec<u8>> = (0..k)
+            .map(|i| (0..small_chunk).map(|j| ((i * 29 + j) & 0xff) as u8).collect())
+            .collect();
+        let refs: Vec<&[u8]> = small_shards.iter().map(|s| s.as_slice()).collect();
+        let mut p1 = vec![0u8; small_chunk];
+        crate::fec::encode_parity(&refs, small_chunk, 1, &mut p1);
+
+        let send_vid = |rx: &mut UdpRx, fid: u32, idx: usize, count: usize, payload: &[u8]| {
+            let mut w = Writer::with_capacity(VIDEO_HEADER + payload.len());
+            w.udp_header(U_VIDEO, VID_F_FEC, TOKEN)
+                .u32(fid)
+                .u16(idx as u16)
+                .u16(count as u16)
+                .u64(1000);
+            w.bytes(payload);
+            rx.handle(&w.0);
+        };
+        let send_fec = |rx: &mut UdpRx,
+                        fid: u32,
+                        k: usize,
+                        pidx: u8,
+                        r: u8,
+                        chunk: usize,
+                        last_len: usize,
+                        payload: &[u8]| {
+            let mut w = Writer::with_capacity(FEC_HEADER + payload.len());
+            w.udp_header(U_FEC, 0, TOKEN)
+                .u32(fid)
+                .u16(0)
+                .u16(k as u16)
+                .u8(pidx)
+                .u8(r)
+                .u16(k as u16)
+                .u16(chunk as u16)
+                .u16(last_len as u16)
+                .u64(1000);
+            w.bytes(payload);
+            rx.handle(&w.0);
+        };
+
+        for idx in [0, 1, 3, 4, 5] {
+            send_vid(&mut rx, 2, idx, k, &small_shards[idx]);
+        }
+        send_fec(&mut rx, 2, k, 0, 1, small_chunk, small_chunk, &p1);
+        // Must already be delivered synchronously (no drain_fec_results needed)!
+        let f2 = frames
+            .try_recv()
+            .expect("single small shard should recover synchronously");
+        assert_eq!(f2.id, 2);
+        let exp2: Vec<u8> = small_shards.iter().flatten().copied().collect();
+        assert_eq!(f2.data, exp2);
+
+        // Part B: jumbo shard (4096 B > FEC_SYNC_MAX_SHARD_LEN) with 2 missing shards offloads to worker.
+        let jumbo_chunk = 4096usize;
+        let jumbo_last = 1234usize;
+        let r = 2usize;
+        let jumbo_shards: Vec<Vec<u8>> = (0..k)
+            .map(|i| {
+                let len = if i + 1 == k { jumbo_last } else { jumbo_chunk };
+                (0..len).map(|j| ((i * 53 + j * 7) & 0xff) as u8).collect()
+            })
+            .collect();
+        let jrefs: Vec<&[u8]> = jumbo_shards.iter().map(|s| s.as_slice()).collect();
+        let mut jpar = vec![0u8; r * jumbo_chunk];
+        crate::fec::encode_parity(&jrefs, jumbo_chunk, r, &mut jpar);
+
+        // Drop shards 1 and 5 (last fragment).
+        for idx in [0, 2, 3, 4] {
+            send_vid(&mut rx, 3, idx, k, &jumbo_shards[idx]);
+        }
+        send_fec(&mut rx, 3, k, 0, r as u8, jumbo_chunk, jumbo_last, &jpar[..jumbo_chunk]);
+        send_fec(&mut rx, 3, k, 1, r as u8, jumbo_chunk, jumbo_last, &jpar[jumbo_chunk..]);
+        // Offloaded asynchronously: pending_async is set and frame is not yet synchronously delivered.
+        assert!(rx.frames.get(&3).unwrap().fec_groups[0].pending_async);
+        assert!(frames.try_recv().is_err());
+
+        // Drain worker until frame 3 delivers intact.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while frames.try_recv().ok().map(|f| {
+            assert_eq!(f.id, 3);
+            let exp3: Vec<u8> = jumbo_shards.iter().flatten().copied().collect();
+            assert_eq!(f.data, exp3);
+        }).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async FEC worker did not complete in time"
+            );
+            rx.drain_fec_results(now_us());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(nacks(&host), vec![]);
+
+        // Part C: PyroWave ALF critical packets share Arc<[u8]> (zero duplicate byte copy)
+        // and offload multi-missing UEP-FEC to the worker.
+        let (mut rx_alf, _host_alf, _frames_alf) = receiver();
+        rx_alf.enable_fec_worker();
+        let (ptx, prx) = channel::<PyroStreamMsg>();
+        rx_alf.pyro_stream_slot.set(ptx);
+
+        let make_seq = |total_blocks: u32| -> [u8; 8] {
+            let w0 = ((640u32 - 1) & 0x3fff) | (((360u32 - 1) & 0x3fff) << 14) | (1u32 << 31);
+            let w1 = total_blocks & 0x00ff_ffff;
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&w0.to_le_bytes());
+            b[4..8].copy_from_slice(&w1.to_le_bytes());
+            b
+        };
+        let push_blk = |buf: &mut Vec<u8>, idx: u32, words: u16| {
+            let w0 = 0x0001u32 | (((words & 0x0fff) as u32) << 16);
+            let w1 = 10u32 | ((idx & 0x00ff_ffff) << 8);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&w1.to_le_bytes());
+            for k in 2..words as usize {
+                buf.extend_from_slice(&((idx as usize + k) as u32).to_le_bytes());
+            }
+        };
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&make_seq(48));
+        for idx in 0..36u32 {
+            push_blk(&mut bs, idx, 40);
+        }
+        for idx in 36..48u32 {
+            push_blk(&mut bs, idx, 60);
+        }
+        let plan = crate::alf::packetize_pyrowave(&bs, 400).unwrap();
+        assert!(plan.crit_pkts >= 4, "need >= 4 critical packets for 2-loss test");
+        let count = plan.packets.len() as u16;
+        let crit = plan.crit_pkts as usize;
+
+        // Drop critical packets 0 and 1; send 2..count.
+        for i in 2..plan.packets.len() {
+            let p = plan.packets[i];
+            let raw = &bs[p.start..p.end];
+            let flags = PYRO_F_KEY
+                | PYRO_F_PARTIAL_OK
+                | if p.critical {
+                    PYRO_F_CRITICAL | PYRO_F_FEC
+                } else {
+                    0
+                };
+            let mut w = Writer::with_capacity(PYRO_BLK_HEADER + raw.len());
+            w.udp_header(U_PYRO_BLK, flags, TOKEN)
+                .u32(1)
+                .u16(i as u16)
+                .u16(count)
+                .u16(plan.crit_pkts)
+                .u16(p.blocks)
+                .u32(plan.total_blocks)
+                .u64(3000)
+                .bytes(raw);
+            rx_alf.handle(&w.0);
+        }
+        // Verify Arc<[u8]> sharing: streamed critical packet 2 shares exact Arc buffer with alf.pkts[2].
+        let first_streamed = match prx.try_recv().unwrap() {
+            PyroStreamMsg::Chunk { data, .. } => data,
+            _ => panic!("expected Chunk"),
+        };
+        let retained = rx_alf.frames.get(&1).unwrap().alf.as_ref().unwrap().pkts[2]
+            .as_ref()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first_streamed, retained),
+            "critical ALF packet must share Arc<[u8]> between FEC store and PyroStreamMsg"
+        );
+
+        // Send 2 UEP-FEC parity shards to trigger async ALF recovery.
+        let max_crit = plan.packets[..crit].iter().map(|p| p.len()).max().unwrap();
+        let shard_len = 2 + max_crit;
+        let mut crit_bufs = vec![0u8; crit * shard_len];
+        for i in 0..crit {
+            let p = plan.packets[i];
+            let raw = &bs[p.start..p.end];
+            let dst = &mut crit_bufs[i * shard_len..(i + 1) * shard_len];
+            dst[0..2].copy_from_slice(&(raw.len() as u16).to_le_bytes());
+            dst[2..2 + raw.len()].copy_from_slice(raw);
+        }
+        let srefs: Vec<&[u8]> = (0..crit)
+            .map(|i| &crit_bufs[i * shard_len..(i + 1) * shard_len])
+            .collect();
+        let mut apar = vec![0u8; 2 * shard_len];
+        crate::fec::encode_parity(&srefs, shard_len, 2, &mut apar);
+        for pidx in 0..2u8 {
+            let mut fw = Writer::with_capacity(FEC_HEADER + shard_len);
+            fw.udp_header(U_FEC, fec_flags_encode(true, true, 1), TOKEN)
+                .u32(1)
+                .u16(0)
+                .u16(crit as u16)
+                .u8(pidx)
+                .u8(2)
+                .u16(count)
+                .u16(shard_len as u16)
+                .u16(plan.crit_pkts)
+                .u64(3000)
+                .bytes(&apar[pidx as usize * shard_len..(pidx as usize + 1) * shard_len]);
+            rx_alf.handle(&fw.0);
+        }
+        assert!(rx_alf.frames.get(&1).unwrap().fec_groups[0].pending_async);
+
+        let mut chunks = vec![first_streamed];
+        let mut done_frame = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while done_frame.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async ALF FEC worker did not complete in time"
+            );
+            rx_alf.drain_fec_results(now_us());
+            while let Ok(msg) = prx.try_recv() {
+                match msg {
+                    PyroStreamMsg::Chunk { data, .. } => chunks.push(data),
+                    PyroStreamMsg::Frame(f) => done_frame = Some(f),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(done_frame.unwrap().streamed);
+        assert_eq!(chunks.len(), plan.packets.len());
+        let p0 = &bs[plan.packets[0].start..plan.packets[0].end];
+        let p1 = &bs[plan.packets[1].start..plan.packets[1].end];
+        assert!(chunks.iter().any(|c| c.as_ref() == p0));
+        assert!(chunks.iter().any(|c| c.as_ref() == p1));
     }
 }
 

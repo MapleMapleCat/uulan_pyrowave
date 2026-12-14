@@ -778,6 +778,7 @@ impl Ui {
             audio,
             frames,
             frame_sink: _,
+            pyro_stream,
             events,
             closer,
         } = client;
@@ -801,12 +802,21 @@ impl Ui {
         let pyrowave_gpu = self.req.borrow().settings.codec
             == crate::config::CodecPref::PyroWaveGpu
             || info.pyrowave_gpu;
+        let pyro_rx = if info.pyrowave {
+            let (tx, rx) = std::sync::mpsc::channel();
+            pyro_stream.set(tx);
+            Some(rx)
+        } else {
+            None
+        };
         let _ = self.streams.send(Stream {
             frames,
+            pyro_stream: pyro_rx,
             video: (info.width, info.height),
             hevc: info.hevc,
             pyrowave: info.pyrowave,
             pyrowave_gpu,
+            chroma_444: info.chroma_444,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -877,7 +887,9 @@ impl Ui {
     fn start_connect(&self, tries: u32) {
         let req = self.req.borrow().clone();
         let mut params = req.params(self.game.get());
-        if params.chroma_444 && (self.no_444.get() || !super::decoder::hevc_444_available()) {
+        if params.chroma_444
+            && (self.no_444.get() || (!params.pyrowave && !super::decoder::hevc_444_available()))
+        {
             params.chroma_444 = false;
             super::log_crumb(&format!(
                 "4:4:4 not requested: {} ({})",
@@ -896,7 +908,7 @@ impl Ui {
         {
             params.hevc = true;
         }
-        if !params.hevc {
+        if !params.hevc && !params.pyrowave {
             params.chroma_444 = false;
         }
         let (w, h) = self.client_size();
@@ -1906,10 +1918,11 @@ impl Ui {
         let s = c.stats.take();
         let i = &c.info;
         let codec = if i.pyrowave {
-            if i.pyrowave_gpu {
-                "PyroWave GPU"
-            } else {
-                "PyroWave"
+            match (i.pyrowave_gpu, i.chroma_444) {
+                (true, true) => "PyroWave GPU 4:4:4",
+                (true, false) => "PyroWave GPU",
+                (false, true) => "PyroWave 4:4:4",
+                (false, false) => "PyroWave",
             }
         } else {
             match (i.hevc, i.chroma_444) {
@@ -2158,6 +2171,7 @@ impl Ui {
                 match cmd {
                     Cmd::Resolution(_) => r.size_override = None,
                     Cmd::Quality(_) => r.bitrate_override = None,
+                    Cmd::Codec(_) => self.no_444.set(false),
                     Cmd::SwapCtrlCmd => {
                         if let Some(c) = self.conn.borrow().as_ref() {
                             c.input.release_all();

@@ -231,11 +231,37 @@ pub const U_PYRO_BLK: u8 = 0x1D;
 /// `U_HELLO` UDP header flags (ignored by legacy hosts).
 pub const U_HELLO_F_FEC: u8 = 1 << 0;
 pub const U_HELLO_F_PYROWAVE_ALF: u8 = 1 << 1;
+/// Viewer supports `PYRO_F_PADDED` fixed-stride USO/URO ALF packets (2-byte valid_len prefix + zero pad).
+pub const U_HELLO_F_PYRO_PADDED: u8 = 1 << 2;
+/// Viewer supports interleaved/striped RS FEC (`stride > 1`) and `FEC_F_PYRO_ALF` critical-packet FEC.
+pub const U_HELLO_F_FEC_INTERLEAVED: u8 = 1 << 3;
+/// Viewer supports PyroWave Temporal Differential Coding (TDC, `SequenceHeader.code == 1`, `BlockHeader` bit31 `is_tdc`).
+pub const U_HELLO_F_PYROWAVE_TDC: u8 = 1 << 4;
 
 /// `U_VIDEO` UDP header flags (bit0 = keyframe, bit1 = VIDEO_F_SMALL, bit2 = VID_F_FEC).
 pub const VID_F_KEY: u8 = VIDEO_F_KEY;
 /// This frame carries adaptive `U_FEC` parity shards (viewer grants a short grace window before NACK).
 pub const VID_F_FEC: u8 = 1 << 2;
+
+/// `U_FEC` UDP header flags:
+/// - bit0: `VID_F_KEY` (frame is a keyframe)
+/// - bit1: `FEC_F_PYRO_ALF` (protects `U_PYRO_BLK` ALF packets with 2-byte `valid_len` prefix)
+/// - bits 2..=4: `(stride - 1) & 0x07` (`0` => contiguous stride 1, `1..=7` => interleaved stride 2..=8)
+pub const FEC_F_PYRO_ALF: u8 = 1 << 1;
+
+#[inline]
+pub fn fec_flags_encode(key: bool, pyro_alf: bool, stride: usize) -> u8 {
+    let s = stride.clamp(1, 8) as u8 - 1;
+    (if key { VID_F_KEY } else { 0 }) | (if pyro_alf { FEC_F_PYRO_ALF } else { 0 }) | (s << 2)
+}
+
+#[inline]
+pub fn fec_flags_decode(flags: u8) -> (bool, bool, usize) {
+    let key = (flags & VID_F_KEY) != 0;
+    let pyro_alf = (flags & FEC_F_PYRO_ALF) != 0;
+    let stride = (((flags >> 2) & 0x07) as usize) + 1;
+    (key, pyro_alf, stride)
+}
 
 /// `U_FEC` UDP header (8 B) + FEC metadata header (24 B) = 32 B.
 pub const FEC_HEADER: usize = 32;
@@ -256,11 +282,14 @@ pub const PYRO_F_KEY: u8 = 1 << 0;
 pub const PYRO_F_CRITICAL: u8 = 1 << 1;
 /// Packet begins with the 8-byte PyroWave SequenceHeader.
 pub const PYRO_F_HAS_SEQ_HDR: u8 = 1 << 2;
-/// Frame also carries `U_FEC` parity shards (reserved/optional).
+/// Frame also carries `U_FEC` (`FEC_F_PYRO_ALF`) parity shards for its critical packets.
 pub const PYRO_F_FEC: u8 = 1 << 3;
 /// Every Level 4 critical block (`0..level4_end`) was emitted by the encoder, so the viewer can
 /// safely trigger `allow_partial` decode once `0..crit_pkts` and > 90% of blocks arrive.
 pub const PYRO_F_PARTIAL_OK: u8 = 1 << 4;
+/// Payload begins with a 2-byte LE `valid_len` followed by `valid_len` PyroWave bytes and zero
+/// padding up to the USO/URO fixed segment size.
+pub const PYRO_F_PADDED: u8 = 1 << 5;
 
 /// U_HEARTBEAT flags bit0: payload carries 16-byte per-frame host timing trailer after frame_id:
 /// `u32 encode_us, u32 tx_queue_us, u32 tx_pace_us, u32 cap_wait_us` (`u32::MAX` = repeat frame).

@@ -303,6 +303,64 @@ pub fn decode_missing(
     Some(out)
 }
 
+/// One FEC super-block covering contiguous fragment indices `[start..end)` partitioned into
+/// `stride` interleaved RS lanes so consecutive burst losses spread evenly across groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FecSuperBlock {
+    pub start: usize,
+    pub end: usize,
+    pub stride: usize,
+}
+
+impl FecSuperBlock {
+    /// Returns `(group_start, data_count)` for interleaved `lane` in `0..self.stride`.
+    #[inline]
+    pub fn lane(&self, lane: usize) -> (usize, usize) {
+        debug_assert!(lane < self.stride);
+        let sb_len = self.end - self.start;
+        let group_start = self.start + lane;
+        let data_count = (sb_len - 1 - lane) / self.stride + 1;
+        (group_start, data_count)
+    }
+}
+
+/// Plans contiguous (`stride = 1`) or interleaved (`stride = 2 | 4`) FEC super-blocks covering
+/// `0..total_pkts`.
+///
+/// Interleaving spreads a consecutive burst loss of `B` packets across `stride` independent RS
+/// groups (`<= ceil(B / stride)` erasures per group) at zero additional bandwidth overhead.
+pub fn plan_fec_superblocks(total_pkts: usize, allow_interleave: bool) -> Vec<FecSuperBlock> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    // Cap interleaved super-blocks at 96 packets (4 lanes x 24 data shards) so parity shards
+    // arrive promptly without waiting for a huge frame tail.
+    const INTERLEAVED_SUPER_MAX: usize = 96;
+    while pos < total_pkts {
+        let rem = total_pkts - pos;
+        let sb_len = if allow_interleave && rem >= 12 {
+            rem.min(INTERLEAVED_SUPER_MAX)
+        } else {
+            rem.min(FEC_MAX_DATA_SHARDS)
+        };
+        let stride = if !allow_interleave {
+            1
+        } else if sb_len >= 32 {
+            4
+        } else if sb_len >= 12 {
+            2
+        } else {
+            1
+        };
+        out.push(FecSuperBlock {
+            start: pos,
+            end: pos + sb_len,
+            stride,
+        });
+        pos += sb_len;
+    }
+    out
+}
+
 /// Adaptive FEC + tail-duplication controller on the host send path.
 ///
 /// Stays completely silent (`0` parity packets) on clean wired LANs, ramps up immediately when
@@ -449,6 +507,37 @@ impl FecController {
             r = r.max(1);
         }
         r.min(max_r)
+    }
+
+    /// Number of UEP RS parity shards protecting PyroWave's critical Level 4 prefix (`0..crit_pkts`).
+    ///
+    /// Returns `0` when `crit_pkts < 2` (single critical packet uses temporal duplication instead) or
+    /// when `UULAN_FEC_PERCENT=0`. On lossy links ramps higher than normal data so Level 4 survives
+    /// burst loss and keeps `allow_partial` decoding smoothly.
+    pub fn uep_crit_parity(&self, crit_pkts: usize, now: Instant) -> usize {
+        if crit_pkts < 2 {
+            return 0;
+        }
+        let k = crit_pkts.min(FEC_MAX_DATA_SHARDS);
+        let max_r = FEC_MAX_PARITY_SHARDS.min(k);
+        if let Some(pct) = self.env_override_pct {
+            if pct == 0 {
+                return 0;
+            }
+            let r = ((k * pct as usize).div_ceil(100)).max(1);
+            return r.min(max_r);
+        }
+        let loss = self.loss_rate(now);
+        let recent_nack = self
+            .last_nack_at
+            .is_some_and(|t| now.saturating_duration_since(t) < LOSS_DECAY_IDLE);
+        if loss >= 0.001 || recent_nack {
+            self.parity_for_group(k, true, now).max(2).min(max_r)
+        } else {
+            // Even on clean links, 1 tiny parity shard shields multi-packet Level 4 prefixes
+            // (e.g. 4K keyframes) from single-packet drops without doubling all critical packets.
+            1.min(max_r)
+        }
     }
 
     /// Number of duplicate tail packets to transmit at the end of a frame (P0 tail protection).
@@ -607,5 +696,48 @@ mod tests {
         }
         let t3 = t2 + Duration::from_secs(6);
         assert_eq!(ctrl.parity_for_group(20, false, t3), 0);
+    }
+
+    #[test]
+    fn interleaved_superblocks_recover_eight_consecutive_burst_losses() {
+        let total = 64usize;
+        let shard_len = 1368usize;
+        let last_len = 511usize;
+        let shards = make_shards(total, shard_len, last_len);
+        let sbs = plan_fec_superblocks(total, true);
+        assert_eq!(sbs.len(), 1);
+        assert_eq!(sbs[0].stride, 4);
+
+        // Drop 8 consecutive packets (10..18) — a burst loss that breaks contiguous R=2 FEC,
+        // but spreads to only 2 erasures per lane across 4 interleaved lanes.
+        let burst: Vec<usize> = (10..18).collect();
+        for lane in 0..sbs[0].stride {
+            let (start, k) = sbs[0].lane(lane);
+            let lane_indices: Vec<usize> = (0..k).map(|l| start + l * sbs[0].stride).collect();
+            let lane_refs: Vec<&[u8]> = lane_indices.iter().map(|&i| shards[i].as_slice()).collect();
+            let r = 2usize;
+            let mut parity = vec![0u8; r * shard_len];
+            encode_parity(&lane_refs, shard_len, r, &mut parity);
+
+            let mut present_data = Vec::new();
+            let mut missing_local = Vec::new();
+            for (local, &gidx) in lane_indices.iter().enumerate() {
+                if burst.contains(&gidx) {
+                    missing_local.push(local);
+                } else {
+                    present_data.push((local, shards[gidx].as_slice()));
+                }
+            }
+            assert_eq!(missing_local.len(), 2);
+            let present_parity: Vec<(u8, &[u8])> = (0..r)
+                .map(|p| (p as u8, &parity[p * shard_len..(p + 1) * shard_len]))
+                .collect();
+            let rec = decode_missing(k, shard_len, &present_data, &missing_local, &present_parity)
+                .expect("each interleaved lane should recover its 2 erasures in 0 RTT");
+            for (&local, buf) in missing_local.iter().zip(&rec) {
+                let gidx = lane_indices[local];
+                assert_eq!(buf.as_slice(), shards[gidx].as_slice());
+            }
+        }
     }
 }

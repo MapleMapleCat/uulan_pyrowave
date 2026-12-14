@@ -56,7 +56,9 @@ use crate::quant::block::{
     QuantizedBlock,
 };
 use crate::quant::csf;
-use crate::quant::scale::{base_quant_code, decode_quant, modify_quant_code, quantize_code_word};
+use crate::quant::scale::{
+    base_quant_code, decode_quant, decode_quant_scale, modify_quant_code, quantize_code_word,
+};
 use crate::rdo::{self, Block32Rate, RdoScratch};
 
 /// 一个已经完整打包的 32x32 块包（含 8 字节头）。
@@ -137,6 +139,43 @@ impl EncodedFrame {
     }
 }
 
+/// 小波域时域差分编码（Temporal Differential Coding, TDC）配置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TdcConfig {
+    /// 是否启用 TDC（默认 `false`，保持纯帧内 v1 行为）。
+    pub enabled: bool,
+    /// 循环滚动 Intra 刷新周期（帧数；`0` 表示关闭滚动刷新，默认 `60`，60fps 下约 1 秒滚完一轮）。
+    pub refresh_period: u32,
+    /// L2 能量门控滞回系数（默认 `0.95`：`diff_energy <= intra_energy * hysteresis` 时选 TDC）。
+    pub energy_hysteresis: f32,
+}
+
+impl Default for TdcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            refresh_period: 60,
+            energy_hysteresis: 0.95,
+        }
+    }
+}
+
+impl TdcConfig {
+    /// 返回启用 TDC 的推荐默认配置（60 帧滚动刷新，0.95 能量滞回）。
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// 32×32 块在 TDC 编码阶段选定的模式。
+pub(crate) const BLOCK_MODE_INTRA: u8 = 0;
+pub(crate) const BLOCK_MODE_TDC: u8 = 1;
+pub(crate) const BLOCK_MODE_SKIP: u8 = 2;
+pub(crate) const BLOCK_MODE_CLEAR: u8 = 3;
+
 /// 与帧内容无关的编码器配置。
 #[derive(Clone, Default)]
 pub struct EncoderOptions {
@@ -146,13 +185,11 @@ pub struct EncoderOptions {
     pub acceleration: Acceleration,
     /// Vulkan 小波金字塔与 DWT 精度档位；默认 `Mixed`（对齐原版 `PYROWAVE_PRECISION=1`）；CPU 路径忽略该项并恒用 FP32。
     pub precision: Precision,
+    /// 小波域时域差分编码（TDC）配置；默认关闭以兼容纯帧内 v1。
+    pub tdc: TdcConfig,
     /// 可选 Windows DXGI 适配器 LUID：指定时优先匹配与 D3D11/D3D12 同一块 GPU（用于零拷贝互操作）。
     #[cfg(feature = "vulkan")]
     pub device_luid: Option<[u8; 8]>,
-    /// 启用 32×32 小波块级增量编码（`false` = 每帧独立全量关键帧；`true` = 首帧/强制关键帧全量，其余发增量块）。
-    pub delta_blocks: bool,
-    /// 增量模式下的后台滚动刷新周期（帧数；0 表示关闭，如 `120` 表示每约 120 帧全屏滚刷一圈）。
-    pub intra_refresh_frames: u32,
 }
 
 /// 单个非空 32x32 块的打包元数据（跨帧复用于扁平零分配并行直写）。
@@ -177,6 +214,8 @@ struct BlockPackMeta {
     payload_words: u16,
     /// 本块所有活动 8x8 块在截断 `q` 后的非零系数总个数（即需要写入的符号位总比特数）。
     total_sign_bits: u16,
+    /// 本块是否为 TDC 残差块（写入 `BlockHeader::is_tdc`）。
+    is_tdc: bool,
     /// 本块在完整扁平码流缓冲 `out` 中的起始字节偏移（已越过前 8 字节 `SequenceHeader`）。
     out_offset: usize,
     /// 紧凑排列的活动 8x8 块槽位索引表（前 `num_active` 项有效，升序对应 `ballot` 置位）。
@@ -233,20 +272,23 @@ struct CpuEncodeWorkspace {
     rdo: RdoScratch,
     /// 本帧非空 32x32 块的打包元数据与扁平输出偏移列表（保留容量跨帧复用）。
     pack_metas: Vec<BlockPackMeta>,
-    /// CPU 增量模式持久化：每个 32x32 块的 64-bit 满质量哈希（0 表示空块）。
-    prev_hashes: Vec<u64>,
-    /// CPU 增量模式当前帧块状态：`0 = SKIP`，`1 = UPDATE`，`2 = CLEAR`。
-    block_states: Vec<u8>,
-    /// CPU 路径是否已建立全量参考基线。
-    has_reference: bool,
-    /// CPU 路径滚动刷新游标。
-    refresh_cursor: u32,
+    /// TDC 闭环参考小波金字塔（仅在启用 TDC 时更新，保存上一帧重建系数 `Ŵ_{t-1}`）。
+    ref_waves: [WaveletComponent; 3],
+    /// 每 32x32 块本帧选定的 TDC 模式（`BLOCK_MODE_*`）。
+    block_modes: Vec<u8>,
+    /// 每 32x32 块在上一帧参考金字塔中是否非零（用于决定空 Intra 块是否需要发 8B CLEAR 头）。
+    prev_nonzero: Vec<u8>,
 }
 
 impl CpuEncodeWorkspace {
     /// 按给定几何一次性预分配 CPU 编码全流水线所需的复用缓冲。
     fn new(geometry: &Geometry) -> Self {
         let waves = [
+            WaveletComponent::zero(geometry.component(0)),
+            WaveletComponent::zero(geometry.component(1)),
+            WaveletComponent::zero(geometry.component(2)),
+        ];
+        let ref_waves = [
             WaveletComponent::zero(geometry.component(0)),
             WaveletComponent::zero(geometry.component(1)),
             WaveletComponent::zero(geometry.component(2)),
@@ -264,10 +306,9 @@ impl CpuEncodeWorkspace {
             rates: vec![Block32Rate::default(); block_count],
             rdo: RdoScratch::default(),
             pack_metas: Vec::with_capacity(block_count),
-            prev_hashes: vec![0u64; block_count],
-            block_states: vec![0u8; block_count],
-            has_reference: false,
-            refresh_cursor: 0,
+            ref_waves,
+            block_modes: vec![BLOCK_MODE_INTRA; block_count],
+            prev_nonzero: vec![0u8; block_count],
         }
     }
 }
@@ -285,6 +326,12 @@ pub struct Encoder {
     options: EncoderOptions,
     /// 3 位回绕帧序号计数器（`0..=7`），仅在编码成功后递增。
     sequence: u8,
+    /// TDC 帧序号（自上次关键帧以来的递增计数，用于推进滚动 Intra 刷新窗口）。
+    tdc_frame_idx: u64,
+    /// 为 `true` 时下一帧强制编码为全量关键帧（`code = 0`）并重置参考金字塔。
+    force_keyframe: bool,
+    /// 最近一帧是否编码为 TDC 帧（`code = 1`）。
+    last_frame_tdc: bool,
     /// CPU 编码复用工作区（延迟初始化，仅在首次实际走 CPU 路径时分配，GPU 路径零 CPU 内存占用）。
     cpu: Option<CpuEncodeWorkspace>,
     /// Vulkan 工作区；`None` 表示走 CPU。
@@ -341,8 +388,7 @@ impl Encoder {
                 None => crate::gpu::GpuEncoder::with_precision(&geometry, options.precision),
             };
             match gpu_res {
-                Ok(mut encoder) => {
-                    encoder.set_delta_mode(options.delta_blocks, options.intra_refresh_frames);
+                Ok(encoder) => {
                     gpu = Some(encoder);
                 }
                 Err(error) => {
@@ -359,6 +405,9 @@ impl Encoder {
             geometry,
             options,
             sequence: 0,
+            tdc_frame_idx: 0,
+            force_keyframe: true,
+            last_frame_tdc: false,
             cpu: None,
             #[cfg(feature = "vulkan")]
             gpu: Mutex::new(gpu),
@@ -380,56 +429,6 @@ impl Encoder {
     /// 返回当前 sequence 计数（0..7）。
     pub fn sequence(&self) -> u8 {
         self.sequence
-    }
-
-    /// 是否启用了 32×32 块级增量编码。
-    pub fn delta_blocks(&self) -> bool {
-        self.options.delta_blocks
-    }
-
-    /// 强制下一帧编码为全量关键帧（`I-Full`）并重置块级参考哈希基线。
-    pub fn force_keyframe(&mut self) {
-        if let Some(ws) = self.cpu.as_mut() {
-            ws.has_reference = false;
-        }
-        #[cfg(feature = "vulkan")]
-        if let Ok(mut guard) = self.gpu.lock() {
-            if let Some(gpu) = guard.as_mut() {
-                gpu.force_keyframe();
-            }
-        }
-    }
-
-    /// 为确定无任何像素变化的静止重复帧直接写出 8 字节空增量帧（`total_blocks = 0, delta = true`），
-    /// 跳过本帧 DWT/Quant/RDO/Pack 并正确推进 3 位 `sequence` 计数器。
-    /// 若未启用 `delta_blocks` 或尚未建立全量参考帧基线，返回 `None`。
-    pub fn emit_empty_delta(&mut self, out: &mut Vec<u8>) -> Option<SequenceHeader> {
-        if !self.options.delta_blocks {
-            return None;
-        }
-        let has_ref = {
-            #[cfg(feature = "vulkan")]
-            let gpu_ref = self
-                .gpu
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|e| e.has_reference()));
-            #[cfg(not(feature = "vulkan"))]
-            let gpu_ref: Option<bool> = None;
-            match gpu_ref {
-                Some(r) => r,
-                None => self.cpu.as_ref().is_some_and(|ws| ws.has_reference),
-            }
-        };
-        if !has_ref {
-            return None;
-        }
-        let seq = self.sequence;
-        let hdr = SequenceHeader::with_delta(&self.info, seq, 0, true);
-        out.clear();
-        out.extend_from_slice(&hdr.to_bytes());
-        self.sequence = (self.sequence + 1) & 0x7;
-        Some(hdr)
     }
 
     /// 实际使用的计算后端：`"vulkan"` 或 `"cpu"`。
@@ -543,9 +542,76 @@ impl Encoder {
         Ok(())
     }
 
-    /// 把 sequence 计数器重置为 0（例如重新开始一路流）。
+    /// 把 sequence 计数器重置为 0（例如重新开始一路流），同时强制下一帧为全量关键帧。
     pub fn reset_sequence(&mut self) {
         self.sequence = 0;
+        self.tdc_frame_idx = 0;
+        self.force_keyframe = true;
+        self.last_frame_tdc = false;
+    }
+
+    /// 强制下一帧编码为全量关键帧（`code = 0`）并重置 TDC 参考缓存。
+    pub fn force_keyframe(&mut self) {
+        self.force_keyframe = true;
+        self.tdc_frame_idx = 0;
+    }
+
+    /// 动态开关 TDC；状态变化时自动在下一帧插入全量关键帧。
+    pub fn set_tdc_enabled(&mut self, enabled: bool) {
+        if self.options.tdc.enabled != enabled {
+            self.options.tdc.enabled = enabled;
+            self.force_keyframe = true;
+            self.tdc_frame_idx = 0;
+        }
+    }
+
+    /// 返回当前生效的 TDC 配置。
+    pub fn tdc_config(&self) -> TdcConfig {
+        self.options.tdc
+    }
+
+    /// 最近一帧是否编码为 TDC 帧（`code = 1`）。
+    pub fn last_frame_was_tdc(&self) -> bool {
+        self.last_frame_tdc
+    }
+
+    /// 计算当前帧是否为 TDC 帧及滚动刷新块区间 `[refresh_start, refresh_end)`。
+    fn current_tdc_frame_plan(&self) -> (bool, usize, usize) {
+        if !self.options.tdc.enabled || self.force_keyframe {
+            return (false, 0, 0);
+        }
+        let period = self.options.tdc.refresh_period as usize;
+        if period == 0 {
+            return (true, 0, 0);
+        }
+        let block_count = self.geometry.block_count as usize;
+        let step = (self.tdc_frame_idx as usize) % period;
+        let start = (step * block_count) / period;
+        let end = ((step + 1) * block_count) / period;
+        (true, start, end)
+    }
+
+    /// 构造本帧提交给 `GpuEncoder` 的 TDC 控制参数。
+    #[cfg(feature = "vulkan")]
+    fn gpu_tdc_frame(&self) -> crate::gpu::GpuTdcFrame {
+        let (is_tdc, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        crate::gpu::GpuTdcFrame {
+            track_ref: self.options.tdc.enabled,
+            is_tdc,
+            refresh_start: refresh_start as u32,
+            refresh_end: refresh_end as u32,
+            hysteresis: self.options.tdc.energy_hysteresis,
+        }
+    }
+
+    /// 一帧编码成功后推进 sequence 与 TDC 状态。
+    fn commit_encoded_frame(&mut self, is_tdc: bool) {
+        self.sequence = (self.sequence + 1) & 0x7;
+        self.last_frame_tdc = is_tdc;
+        if self.options.tdc.enabled {
+            self.force_keyframe = false;
+            self.tdc_frame_idx = self.tdc_frame_idx.wrapping_add(1);
+        }
     }
 
     /// 在硬字节预算下直接编码 4:2:0 NV12 平面（零 CPU 解交错）。
@@ -569,7 +635,7 @@ impl Encoder {
             }
             None => self.encode_nv12_impl(y, y_stride, uv, uv_stride, target_bytes, sequence),
         }?;
-        self.sequence = (self.sequence + 1) & 0x7;
+        self.commit_encoded_frame(result.sequence_header.tdc);
         Ok(result)
     }
 
@@ -596,15 +662,25 @@ impl Encoder {
 
         #[cfg(feature = "vulkan")]
         {
+            let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
                 .lock()
                 .map_err(|_| Error::Gpu("GPU encoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_tdc_frame(tdc_frame);
                 let encoded =
                     gpu.encode_nv12(y, y_stride, uv, uv_stride, target_words, sequence)?;
-                let hdr = gpu_write_bitstream(&self.geometry, &self.info, &encoded, sequence, out)?;
-                self.sequence = (self.sequence + 1) & 0x7;
+                let hdr = gpu_write_bitstream(
+                    &self.geometry,
+                    &self.info,
+                    &encoded,
+                    sequence,
+                    tdc_frame.is_tdc,
+                    out,
+                )?;
+                drop(guard);
+                self.commit_encoded_frame(hdr.tdc);
                 return Ok(hdr);
             }
         }
@@ -618,7 +694,60 @@ impl Encoder {
                 self.encode_cpu_nv12_into(y, y_stride, uv, uv_stride, target_bytes, sequence, out)
             }
         }?;
-        self.sequence = (self.sequence + 1) & 0x7;
+        self.commit_encoded_frame(header.tdc);
+        Ok(header)
+    }
+
+    /// 编码借用的 3-plane Y/Cb/Cr 切片（支持 4:2:0 I420 与 4:4:4 I444）并直接写入复用缓冲 `out`。
+    ///
+    /// 无需构造临时 `YcbcrFrame` / `Vec<u8>`，GPU 与 CPU 路径均零每帧堆分配；仅在编码成功后推进
+    /// 3 位 `sequence` 计数器。
+    pub fn encode_planes_into(
+        &mut self,
+        planes: [&[u8]; 3],
+        strides: [usize; 3],
+        target_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<SequenceHeader> {
+        self.validate_planes(planes, strides, target_bytes)?;
+        let sequence = self.sequence;
+        let aligned_target = target_bytes & !3;
+        let payload_target_bytes =
+            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
+        let target_words = (payload_target_bytes / 4) as u32;
+
+        #[cfg(feature = "vulkan")]
+        {
+            let tdc_frame = self.gpu_tdc_frame();
+            let mut guard = self
+                .gpu
+                .lock()
+                .map_err(|_| Error::Gpu("GPU encoder lock poisoned".into()))?;
+            if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_tdc_frame(tdc_frame);
+                let encoded = gpu.encode_planes(planes, strides, target_words, sequence)?;
+                let hdr = gpu_write_bitstream(
+                    &self.geometry,
+                    &self.info,
+                    &encoded,
+                    sequence,
+                    tdc_frame.is_tdc,
+                    out,
+                )?;
+                drop(guard);
+                self.commit_encoded_frame(hdr.tdc);
+                return Ok(hdr);
+            }
+        }
+
+        let pool = self.options.thread_pool.clone();
+        let header = match pool {
+            Some(pool) => pool.install(|| {
+                self.encode_cpu_planes_into(planes, strides, target_bytes, sequence, out)
+            }),
+            None => self.encode_cpu_planes_into(planes, strides, target_bytes, sequence, out),
+        }?;
+        self.commit_encoded_frame(header.tdc);
         Ok(header)
     }
 
@@ -652,14 +781,24 @@ impl Encoder {
 
         #[cfg(feature = "vulkan")]
         {
+            let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
                 .lock()
                 .map_err(|_| Error::Gpu("GPU encoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_tdc_frame(tdc_frame);
                 let encoded = gpu.encode(frame, target_words, sequence)?;
-                let hdr = gpu_write_bitstream(&self.geometry, &self.info, &encoded, sequence, out)?;
-                self.sequence = (self.sequence + 1) & 0x7;
+                let hdr = gpu_write_bitstream(
+                    &self.geometry,
+                    &self.info,
+                    &encoded,
+                    sequence,
+                    tdc_frame.is_tdc,
+                    out,
+                )?;
+                drop(guard);
+                self.commit_encoded_frame(hdr.tdc);
                 return Ok(hdr);
             }
         }
@@ -671,7 +810,7 @@ impl Encoder {
             }),
             None => self.encode_cpu_frame_into(frame, target_bytes, sequence, out),
         }?;
-        self.sequence = (self.sequence + 1) & 0x7;
+        self.commit_encoded_frame(header.tdc);
         Ok(header)
     }
 
@@ -699,6 +838,7 @@ impl Encoder {
         let payload_target_bytes =
             aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
         let target_words = (payload_target_bytes / 4) as u32;
+        let tdc_frame = self.gpu_tdc_frame();
         let mut guard = self
             .gpu
             .lock()
@@ -706,9 +846,18 @@ impl Encoder {
         let gpu = guard
             .as_mut()
             .ok_or_else(|| Error::Gpu("encode_gpu requires Vulkan backend".into()))?;
+        gpu.set_next_tdc_frame(tdc_frame);
         let encoded = gpu.encode_gpu(planes, acquire, release, target_words, sequence)?;
-        let hdr = gpu_write_bitstream(&self.geometry, &self.info, &encoded, sequence, out)?;
-        self.sequence = (self.sequence + 1) & 0x7;
+        let hdr = gpu_write_bitstream(
+            &self.geometry,
+            &self.info,
+            &encoded,
+            sequence,
+            tdc_frame.is_tdc,
+            out,
+        )?;
+        drop(guard);
+        self.commit_encoded_frame(hdr.tdc);
         Ok(hdr)
     }
 
@@ -737,6 +886,7 @@ impl Encoder {
         let payload_target_bytes =
             aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
         let target_words = (payload_target_bytes / 4) as u32;
+        let tdc_frame = self.gpu_tdc_frame();
         let mut guard = self
             .gpu
             .lock()
@@ -744,11 +894,54 @@ impl Encoder {
         let gpu = guard
             .as_mut()
             .ok_or_else(|| Error::Gpu("encode_gpu_scaled requires Vulkan backend".into()))?;
+        gpu.set_next_tdc_frame(tdc_frame);
         let encoded =
             gpu.encode_gpu_scaled(input, scale_info, acquire, release, target_words, sequence)?;
-        let hdr = gpu_write_bitstream(&self.geometry, &self.info, &encoded, sequence, out)?;
-        self.sequence = (self.sequence + 1) & 0x7;
+        let hdr = gpu_write_bitstream(
+            &self.geometry,
+            &self.info,
+            &encoded,
+            sequence,
+            tdc_frame.is_tdc,
+            out,
+        )?;
+        drop(guard);
+        self.commit_encoded_frame(hdr.tdc);
         Ok(hdr)
+    }
+
+    /// 校验 3-plane Y/Cb/Cr 切片尺寸、步距与预算。
+    fn validate_planes(
+        &self,
+        planes: [&[u8]; 3],
+        strides: [usize; 3],
+        target_bytes: usize,
+    ) -> Result<()> {
+        for (c, comp) in self.geometry.components.iter().enumerate() {
+            let min_len = if comp.height == 0 {
+                0
+            } else {
+                strides[c]
+                    .saturating_mul(comp.height - 1)
+                    .saturating_add(comp.width)
+            };
+            if strides[c] < comp.width || planes[c].len() < min_len {
+                return Err(Error::InvalidFrame(format!(
+                    "invalid plane {c} buffer: stride={}, len={}, need {}x{}",
+                    strides[c],
+                    planes[c].len(),
+                    comp.width,
+                    comp.height
+                )));
+            }
+        }
+        if target_bytes < crate::bitstream::SEQUENCE_HEADER_SIZE {
+            return Err(Error::BudgetTooSmall {
+                minimum: crate::bitstream::SEQUENCE_HEADER_SIZE,
+                requested: target_bytes,
+            });
+        }
+        Ok(())
     }
 
     /// 校验 NV12 平面尺寸与预算。
@@ -802,11 +995,13 @@ impl Encoder {
 
         #[cfg(feature = "vulkan")]
         {
+            let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
                 .lock()
                 .map_err(|_| Error::Gpu("GPU encoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_tdc_frame(tdc_frame);
                 let encoded =
                     gpu.encode_nv12(y, y_stride, uv, uv_stride, target_words, sequence)?;
                 return gpu_pack_frame(
@@ -814,6 +1009,7 @@ impl Encoder {
                     &self.info,
                     &encoded,
                     sequence,
+                    tdc_frame.is_tdc,
                     target_bytes,
                 );
             }
@@ -871,20 +1067,34 @@ impl Encoder {
         target_bytes: usize,
         sequence: u8,
     ) -> Result<EncodedFrame> {
+        let tdc_enabled = self.options.tdc.enabled;
+        let hysteresis = self.options.tdc.energy_hysteresis;
+        let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
         let planes = self.nv12_strided_planes(y, y_stride, uv, uv_stride);
         let ws = self
             .cpu
             .get_or_insert_with(|| CpuEncodeWorkspace::new(&self.geometry));
-        encode_cpu_strided_blocks(&self.geometry, planes, ws)?;
-        pack_frame_with_ws(
+        encode_cpu_strided_blocks(
+            &self.geometry,
+            planes,
+            ws,
+            is_tdc_frame,
+            refresh_start,
+            refresh_end,
+            hysteresis,
+        )?;
+        let encoded = pack_frame_with_ws(
             &self.geometry,
             &self.info,
             ws,
             target_bytes,
             sequence,
-            self.options.delta_blocks,
-            self.options.intra_refresh_frames,
-        )
+            is_tdc_frame,
+        )?;
+        if tdc_enabled {
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+        }
+        Ok(encoded)
     }
 
     /// CPU 路径编码 NV12 输入并扁平直写进复用码流缓冲 `out`。
@@ -898,21 +1108,100 @@ impl Encoder {
         sequence: u8,
         out: &mut Vec<u8>,
     ) -> Result<SequenceHeader> {
+        let tdc_enabled = self.options.tdc.enabled;
+        let hysteresis = self.options.tdc.energy_hysteresis;
+        let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
         let planes = self.nv12_strided_planes(y, y_stride, uv, uv_stride);
         let ws = self
             .cpu
             .get_or_insert_with(|| CpuEncodeWorkspace::new(&self.geometry));
-        encode_cpu_strided_blocks(&self.geometry, planes, ws)?;
-        pack_bitstream_with_ws(
+        encode_cpu_strided_blocks(
+            &self.geometry,
+            planes,
+            ws,
+            is_tdc_frame,
+            refresh_start,
+            refresh_end,
+            hysteresis,
+        )?;
+        let header = pack_bitstream_with_ws(
             &self.geometry,
             &self.info,
             ws,
             target_bytes,
             sequence,
-            self.options.delta_blocks,
-            self.options.intra_refresh_frames,
+            is_tdc_frame,
             out,
-        )
+        )?;
+        if tdc_enabled {
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+        }
+        Ok(header)
+    }
+
+    /// CPU 路径编码借用的 3-plane Y/Cb/Cr 切片并扁平直写进复用码流缓冲 `out`。
+    fn encode_cpu_planes_into(
+        &mut self,
+        planes: [&[u8]; 3],
+        strides: [usize; 3],
+        target_bytes: usize,
+        sequence: u8,
+        out: &mut Vec<u8>,
+    ) -> Result<SequenceHeader> {
+        let tdc_enabled = self.options.tdc.enabled;
+        let hysteresis = self.options.tdc.energy_hysteresis;
+        let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        let strided = [
+            StridedPlane {
+                data: planes[0],
+                width: self.geometry.components[0].width,
+                height: self.geometry.components[0].height,
+                row_stride: strides[0],
+                elem_stride: 1,
+                elem_offset: 0,
+            },
+            StridedPlane {
+                data: planes[1],
+                width: self.geometry.components[1].width,
+                height: self.geometry.components[1].height,
+                row_stride: strides[1],
+                elem_stride: 1,
+                elem_offset: 0,
+            },
+            StridedPlane {
+                data: planes[2],
+                width: self.geometry.components[2].width,
+                height: self.geometry.components[2].height,
+                row_stride: strides[2],
+                elem_stride: 1,
+                elem_offset: 0,
+            },
+        ];
+        let ws = self
+            .cpu
+            .get_or_insert_with(|| CpuEncodeWorkspace::new(&self.geometry));
+        encode_cpu_strided_blocks(
+            &self.geometry,
+            strided,
+            ws,
+            is_tdc_frame,
+            refresh_start,
+            refresh_end,
+            hysteresis,
+        )?;
+        let header = pack_bitstream_with_ws(
+            &self.geometry,
+            &self.info,
+            ws,
+            target_bytes,
+            sequence,
+            is_tdc_frame,
+            out,
+        )?;
+        if tdc_enabled {
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+        }
+        Ok(header)
     }
 
     /// CPU 路径编码 3-plane `YcbcrFrame` 并扁平直写进复用码流缓冲 `out`。
@@ -923,21 +1212,35 @@ impl Encoder {
         sequence: u8,
         out: &mut Vec<u8>,
     ) -> Result<SequenceHeader> {
+        let tdc_enabled = self.options.tdc.enabled;
+        let hysteresis = self.options.tdc.energy_hysteresis;
+        let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
         let planes = frame_strided_planes(frame);
         let ws = self
             .cpu
             .get_or_insert_with(|| CpuEncodeWorkspace::new(&self.geometry));
-        encode_cpu_strided_blocks(&self.geometry, planes, ws)?;
-        pack_bitstream_with_ws(
+        encode_cpu_strided_blocks(
+            &self.geometry,
+            planes,
+            ws,
+            is_tdc_frame,
+            refresh_start,
+            refresh_end,
+            hysteresis,
+        )?;
+        let header = pack_bitstream_with_ws(
             &self.geometry,
             &self.info,
             ws,
             target_bytes,
             sequence,
-            self.options.delta_blocks,
-            self.options.intra_refresh_frames,
+            is_tdc_frame,
             out,
-        )
+        )?;
+        if tdc_enabled {
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+        }
+        Ok(header)
     }
 
     /// 在硬字节预算下编码一帧。
@@ -968,8 +1271,7 @@ impl Encoder {
             Some(pool) => pool.install(|| self.encode_impl(frame, target_bytes, sequence)),
             None => self.encode_impl(frame, target_bytes, sequence),
         }?;
-        // 3 位回绕计数器。
-        self.sequence = (self.sequence + 1) & 0x7;
+        self.commit_encoded_frame(result.sequence_header.tdc);
         Ok(result)
     }
 
@@ -988,38 +1290,55 @@ impl Encoder {
 
         #[cfg(feature = "vulkan")]
         {
+            let tdc_frame = self.gpu_tdc_frame();
             // GPU 路径：锁一直持有到读取压缩码流/meta 结束。
             let mut guard = self
                 .gpu
                 .lock()
                 .map_err(|_| Error::Gpu("GPU encoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_tdc_frame(tdc_frame);
                 let encoded = gpu.encode(frame, target_words, sequence)?;
                 return gpu_pack_frame(
                     &self.geometry,
                     &self.info,
                     &encoded,
                     sequence,
+                    tdc_frame.is_tdc,
                     target_bytes,
                 );
             }
         }
 
         // CPU 路径：融合补边的前向 DWT + 逐子带量化（全部复用 CpuEncodeWorkspace）。
+        let tdc_enabled = self.options.tdc.enabled;
+        let hysteresis = self.options.tdc.energy_hysteresis;
+        let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
         let planes = frame_strided_planes(frame);
         let ws = self
             .cpu
             .get_or_insert_with(|| CpuEncodeWorkspace::new(&self.geometry));
-        encode_cpu_strided_blocks(&self.geometry, planes, ws)?;
-        pack_frame_with_ws(
+        encode_cpu_strided_blocks(
+            &self.geometry,
+            planes,
+            ws,
+            is_tdc_frame,
+            refresh_start,
+            refresh_end,
+            hysteresis,
+        )?;
+        let encoded = pack_frame_with_ws(
             &self.geometry,
             &self.info,
             ws,
             target_bytes,
             sequence,
-            self.options.delta_blocks,
-            self.options.intra_refresh_frames,
-        )
+            is_tdc_frame,
+        )?;
+        if tdc_enabled {
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+        }
+        Ok(encoded)
     }
 }
 
@@ -1060,6 +1379,10 @@ fn encode_cpu_strided_blocks(
     geometry: &Geometry,
     planes: [StridedPlane<'_>; 3],
     ws: &mut CpuEncodeWorkspace,
+    is_tdc_frame: bool,
+    refresh_start: usize,
+    refresh_end: usize,
+    hysteresis: f32,
 ) -> Result<()> {
     // 阶段 1：Y/Cb/Cr 三路分量独立并行做前向 DWT，复用各自的 WaveletComponent 与 DwtScratch。
     ws.waves
@@ -1071,25 +1394,212 @@ fn encode_cpu_strided_blocks(
             forward_component_from_u8_into(planes[component], geo, wave, scratch)
         })?;
 
-    // 按 `geometry.bands` 顺序把扁平量化块数组切成与每个子带一一对应的独占切片。
-    let mut rest = ws.blocks.as_mut_slice();
+    // 按 `geometry.bands` 顺序把扁平量化块数组与模式数组切成与每个子带一一对应的独占切片。
+    let mut rest_blocks = ws.blocks.as_mut_slice();
+    let mut rest_modes = ws.block_modes.as_mut_slice();
     let mut band_slices = Vec::with_capacity(geometry.bands.len());
     for band in &geometry.bands {
-        let len = band.block32_count as usize * 16;
-        let (head, tail) = rest.split_at_mut(len);
-        band_slices.push(head);
-        rest = tail;
+        let bcount = band.block32_count as usize;
+        let (b_head, b_tail) = rest_blocks.split_at_mut(bcount * 16);
+        let (m_head, m_tail) = rest_modes.split_at_mut(bcount);
+        band_slices.push((b_head, m_head));
+        rest_blocks = b_tail;
+        rest_modes = m_tail;
     }
 
     // 阶段 2：所有子带并行量化（子带内部进一步按 32x32 块并行）。
     let waves = &ws.waves;
+    let ref_waves = &ws.ref_waves;
+    let prev_nonzero = ws.prev_nonzero.as_slice();
     band_slices
         .into_par_iter()
         .zip(geometry.bands.par_iter())
-        .for_each(|(out, band)| {
-            quantize_band_into(geometry, &waves[band.component], band, out);
+        .for_each(|((out, modes), band)| {
+            if is_tdc_frame {
+                quantize_band_tdc_into(
+                    geometry,
+                    &waves[band.component],
+                    &ref_waves[band.component],
+                    band,
+                    prev_nonzero,
+                    refresh_start,
+                    refresh_end,
+                    hysteresis,
+                    out,
+                    modes,
+                );
+            } else {
+                modes.fill(BLOCK_MODE_INTRA);
+                quantize_band_into(geometry, &waves[band.component], band, out);
+            }
         });
     Ok(())
+}
+
+/// TDC 帧单子带量化：对每个 32x32 块先做单遍 L2 能量门控（Intra vs TDC），再仅量化一次。
+#[allow(clippy::too_many_arguments)]
+fn quantize_band_tdc_into(
+    geometry: &Geometry,
+    wave: &WaveletComponent,
+    ref_wave: &WaveletComponent,
+    band: &BandLayout,
+    prev_nonzero: &[u8],
+    refresh_start: usize,
+    refresh_end: usize,
+    hysteresis: f32,
+    out: &mut [CompactQuantBlock],
+    modes: &mut [u8],
+) {
+    let level = wave.level(band.level);
+    let plane = match band.band {
+        0 => level.ll.as_ref().expect("LL band missing"),
+        1 => &level.hl,
+        2 => &level.lh,
+        3 => &level.hh,
+        _ => unreachable!(),
+    };
+    let ref_level = ref_wave.level(band.level);
+    let ref_plane = match band.band {
+        0 => ref_level.ll.as_ref().expect("ref LL band missing"),
+        1 => &ref_level.hl,
+        2 => &ref_level.lh,
+        3 => &ref_level.hh,
+        _ => unreachable!(),
+    };
+
+    let base_code = base_quant_code(band.level, band.component, band.band);
+    let quant_resolution = 1.0 / decode_quant(base_code);
+    let rdo_scale =
+        csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
+            * (1.0 / 256.0);
+
+    let start = band.block32_start as usize;
+    let count = band.block32_count as usize;
+    let layouts = &geometry.blocks32[start..start + count];
+
+    let pw = plane.width;
+    let ph = plane.height;
+    let pdata = plane.data.as_slice();
+    let rdata = ref_plane.data.as_slice();
+    let use_avx2 = has_avx2();
+
+    out.par_chunks_mut(16)
+        .zip(modes.par_iter_mut())
+        .zip(layouts.par_iter())
+        .for_each(|((slots, mode_out), layout)| {
+            let bi = layout.index as usize;
+            let in_refresh = bi >= refresh_start && bi < refresh_end;
+            let bx0 = layout.x as usize * 32;
+            let by0 = layout.y as usize * 32;
+
+            // 1) 单遍 L2 能量门控：比较块内 Σ W² 与 Σ (W - Ref)²，决定本块走 TDC 还是 Intra。
+            let use_tdc = if in_refresh {
+                false
+            } else {
+                let x_end = (bx0 + layout.width_8 as usize * 8).min(pw);
+                let y_end = (by0 + layout.height_8 as usize * 8).min(ph);
+                let mut intra_e = 0.0f32;
+                let mut diff_e = 0.0f32;
+                for y in by0..y_end {
+                    let row = y * pw;
+                    for x in bx0..x_end {
+                        let w = pdata[row + x];
+                        let d = w - rdata[row + x];
+                        intra_e += w * w;
+                        diff_e += d * d;
+                    }
+                }
+                diff_e <= intra_e * hysteresis
+            };
+
+            // 2) 按选定模式仅执行一次 8x8 量化。
+            let mut any_active = false;
+            if use_tdc {
+                for sy in 0..layout.height_8 {
+                    let y0 = (4 * layout.y + sy) as usize * 8;
+                    for sx in 0..layout.width_8 {
+                        let x0 = (4 * layout.x + sx) as usize * 8;
+                        let slot = (sy * 4 + sx) as usize;
+                        let mut coeffs = [0.0f32; 64];
+                        let max_ly = ph.saturating_sub(y0).min(8);
+                        let max_lx = pw.saturating_sub(x0).min(8);
+                        for ly in 0..max_ly {
+                            let row = (y0 + ly) * pw + x0;
+                            let dst = &mut coeffs[ly * 8..ly * 8 + max_lx];
+                            for lx in 0..max_lx {
+                                dst[lx] = pdata[row + lx] - rdata[row + lx];
+                            }
+                        }
+                        quantize_block_compact_into(
+                            &coeffs,
+                            quant_resolution,
+                            rdo_scale,
+                            use_avx2,
+                            &mut slots[slot],
+                        );
+                        if slots[slot].code_word != 0 {
+                            any_active = true;
+                        }
+                    }
+                }
+                *mode_out = if any_active {
+                    BLOCK_MODE_TDC
+                } else {
+                    BLOCK_MODE_SKIP
+                };
+            } else {
+                for sy in 0..layout.height_8 {
+                    let y0 = (4 * layout.y + sy) as usize * 8;
+                    let y_in_bounds = y0 + 8 <= ph;
+                    for sx in 0..layout.width_8 {
+                        let x0 = (4 * layout.x + sx) as usize * 8;
+                        let slot = (sy * 4 + sx) as usize;
+                        if y_in_bounds && x0 + 8 <= pw {
+                            // SAFETY: y0 + 8 <= ph 且 x0 + 8 <= pw，连续 8 行每行 8 个 f32 均在界内。
+                            unsafe {
+                                quantize_block_strided_compact_into(
+                                    pdata.as_ptr().add(y0 * pw + x0),
+                                    pw,
+                                    quant_resolution,
+                                    rdo_scale,
+                                    use_avx2,
+                                    &mut slots[slot],
+                                );
+                            }
+                        } else {
+                            let mut coeffs = [0.0f32; 64];
+                            for ly in 0..8usize {
+                                let py = y0 + ly;
+                                if py >= ph {
+                                    break;
+                                }
+                                let max_lx = (pw - x0).min(8);
+                                let row = py * pw + x0;
+                                coeffs[ly * 8..ly * 8 + max_lx]
+                                    .copy_from_slice(&pdata[row..row + max_lx]);
+                            }
+                            quantize_block_compact_into(
+                                &coeffs,
+                                quant_resolution,
+                                rdo_scale,
+                                use_avx2,
+                                &mut slots[slot],
+                            );
+                        }
+                        if slots[slot].code_word != 0 {
+                            any_active = true;
+                        }
+                    }
+                }
+                *mode_out = if any_active {
+                    BLOCK_MODE_INTRA
+                } else if prev_nonzero[bi] != 0 {
+                    BLOCK_MODE_CLEAR
+                } else {
+                    BLOCK_MODE_SKIP
+                };
+            }
+        });
 }
 
 /// 量化单个子带内的全部 32x32 块，写入 `global*16 + slot` 扁平切片。
@@ -1188,6 +1698,7 @@ fn gpu_pack_frame(
     info: &VideoInfo,
     encoded: &crate::gpu::GpuEncoded<'_>,
     sequence: u8,
+    is_tdc_frame: bool,
     target_bytes: usize,
 ) -> Result<EncodedFrame> {
     let mut blocks = Vec::new();
@@ -1206,8 +1717,7 @@ fn gpu_pack_frame(
             bytes: encoded.bitstream[start..end].to_vec(),
         });
     }
-    let sequence_header =
-        SequenceHeader::with_delta(info, sequence, blocks.len() as u32, encoded.delta);
+    let sequence_header = SequenceHeader::with_tdc(info, sequence, blocks.len() as u32, is_tdc_frame);
     Ok(EncodedFrame {
         sequence_header,
         blocks,
@@ -1225,6 +1735,7 @@ fn gpu_write_bitstream(
     info: &VideoInfo,
     encoded: &crate::gpu::GpuEncoded<'_>,
     sequence: u8,
+    is_tdc_frame: bool,
     out: &mut Vec<u8>,
 ) -> Result<SequenceHeader> {
     out.clear();
@@ -1245,143 +1756,47 @@ fn gpu_write_bitstream(
         out.extend_from_slice(&encoded.bitstream[start..end]);
         total_blocks += 1;
     }
-    let sequence_header =
-        SequenceHeader::with_delta(info, sequence, total_blocks, encoded.delta);
+    let sequence_header = SequenceHeader::with_tdc(info, sequence, total_blocks, is_tdc_frame);
     out[..crate::bitstream::SEQUENCE_HEADER_SIZE].copy_from_slice(&sequence_header.to_bytes());
     Ok(sequence_header)
 }
 
 /// 运行率点聚合与全局 RDO，并把所有非空 32x32 块的打包元数据与扁平偏移收集到 `ws.pack_metas`。
 ///
-/// 步骤：
-/// 1. 并行把每 16 个 `CompactQuantBlock` 聚合为 `Block32Rate`；
-/// 2. 将 `target_bytes` 向下 4 字节对齐、扣除 8 字节 `SequenceHeader` 并换算为 32 位 `target_words`，
-///    调用 `rdo::resolve_with_scratch` 求出每块截断档位 `q`；
-/// 3. 串行遍历所有块，O(1) 跳过 `words[q] == 0` 的空块，计算非空块的 `ballot`、控制字、
-///    位平面与符号字节长度，过滤超出 12 位 `payload_words <= 0x0fff` 编码上限的极端块，
-///    同时做前缀累加得到互不重叠的 `out_offset` 供后续并行直写。
-///
 /// 返回所有非空块的 payload 总字节数（不含 8 字节 sequence 头）。
-/// 计算一个 CPU 32×32 满质量量化块（16 个 8×8 槽）的 64-bit 内容指纹（0 表示全空块）。
-fn hash_cpu_block32(chunk: &[CompactQuantBlock]) -> u64 {
-    let mut any_active = false;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for (slot, b) in chunk.iter().enumerate() {
-        if b.code_word == 0 {
-            continue;
-        }
-        any_active = true;
-        h ^= ((slot as u64) << 32) | (b.code_word as u64);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        h ^= b.signs;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        for &m in &b.magnitudes {
-            h ^= m as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    if !any_active {
-        0
-    } else {
-        // 最低位 (bit 0) 保留给 emitted_nonempty 标志，高 63 位存满质量内容指纹。
-        let sig = h & !1u64;
-        if sig == 0 { 2 } else { sig }
-    }
-}
-
-/// 返回 `(payload_bytes, is_delta)`。
 fn prepare_pack_metas_with_ws(
     geometry: &Geometry,
     ws: &mut CpuEncodeWorkspace,
     target_bytes: usize,
-    delta_blocks: bool,
-    intra_refresh_frames: u32,
-) -> (usize, bool) {
+    is_tdc_frame: bool,
+) -> usize {
     let block_count = geometry.block_count as usize;
     debug_assert_eq!(ws.blocks.len(), block_count * 16);
 
-    let is_delta = delta_blocks && ws.has_reference;
-    let (refresh_start, refresh_end) =
-        if is_delta && intra_refresh_frames > 0 && block_count > 0 {
-            let total = block_count as u32;
-            let step = total.div_ceil(intra_refresh_frames).max(1);
-            let start = ws.refresh_cursor % total;
-            let end = (start + step) % total;
-            ws.refresh_cursor = end;
-            (start, if end == start { total } else { end })
-        } else {
-            (0u32, 0u32)
-        };
-
-    let mut dirty_blocks = 0u64;
-    let mut clear_blocks = 0u64;
-    if delta_blocks {
-        let blocks = ws.blocks.as_slice();
-        let prev_hashes = ws.prev_hashes.as_mut_slice();
-        let states = ws.block_states.as_mut_slice();
-        for block_index in 0..block_count {
-            let cur_sig = hash_cpu_block32(&blocks[block_index * 16..(block_index + 1) * 16]);
-            let prev = prev_hashes[block_index];
-            let prev_sig = prev & !1u64;
-            let prev_emitted = (prev & 1u64) != 0;
-            let bi = block_index as u32;
-            let in_refresh = (refresh_start < refresh_end
-                && bi >= refresh_start
-                && bi < refresh_end)
-                || (refresh_start > refresh_end && (bi >= refresh_start || bi < refresh_end));
-            // 0=SKIP, 1=UPDATE(prev empty), 2=CLEAR, 3=UPDATE(prev nonempty)
-            let st = if !is_delta {
-                prev_hashes[block_index] = if cur_sig != 0 { cur_sig | 1 } else { 0 };
-                if cur_sig != 0 { 1u8 } else { 0u8 }
-            } else if cur_sig == 0 {
-                prev_hashes[block_index] = 0;
-                if prev_emitted {
-                    clear_blocks += 1;
-                    2u8
-                } else {
-                    0u8
-                }
-            } else if cur_sig == prev_sig && !in_refresh {
-                0u8
-            } else {
-                prev_hashes[block_index] = cur_sig | 1;
-                dirty_blocks += 1;
-                if prev_emitted { 3u8 } else { 1u8 }
-            };
-            states[block_index] = st;
-        }
-        ws.has_reference = true;
-    } else {
-        ws.block_states.fill(1u8);
-        ws.has_reference = false;
-    }
-
-    // 按 32x32 块粒度并行聚合 16 个 8x8 子块的 RD 率点（仅 UPDATE 块 1/3 参与 RDO）。
+    // 按 32x32 块粒度并行聚合 16 个 8x8 子块的 RD 率点；TDC 帧的 SKIP/CLEAR 块不参与 RDO。
+    let modes = ws.block_modes.as_slice();
     ws.rates
         .par_iter_mut()
         .zip(ws.blocks.par_chunks_exact(16))
-        .zip(ws.block_states.par_iter())
-        .for_each(|((rate, chunk), &st)| {
-            if (st & 1) != 0 {
-                *rate = Block32Rate::analyze_compact(chunk);
-            } else {
+        .enumerate()
+        .for_each(|(bi, (rate, chunk))| {
+            if is_tdc_frame && matches!(modes[bi], BLOCK_MODE_SKIP | BLOCK_MODE_CLEAR) {
                 *rate = Block32Rate::default();
+            } else {
+                *rate = Block32Rate::analyze_compact(chunk);
             }
         });
 
-    // 预算边界对齐：向下取整到 4 字节，扣除 sequence 头后换算为 32 位字。
+    // 预算边界对齐：向下取整到 4 字节，扣除 sequence 头与显式 CLEAR 块的固定 2 字/块。
     let aligned_target = target_bytes & !3;
     let payload_target_bytes =
         aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-    let mut target_words = (payload_target_bytes / 4) as u64;
-    if is_delta {
-        let clear_words = clear_blocks * 2;
-        let avail = target_words.saturating_sub(clear_words);
-        let scaled =
-            ((avail as f64) * (dirty_blocks as f64 / block_count.max(1) as f64) * 1.5) as u64;
-        let floor_words = dirty_blocks * 24;
-        target_words = avail.min(scaled.max(floor_words));
-    }
+    let clear_words: u64 = if is_tdc_frame {
+        modes.iter().filter(|&&m| m == BLOCK_MODE_CLEAR).count() as u64 * 2
+    } else {
+        0
+    };
+    let target_words = ((payload_target_bytes / 4) as u64).saturating_sub(clear_words);
     let (quant, _, _, _) = rdo::resolve_with_scratch(
         &ws.rates,
         geometry.block_index_shamt,
@@ -1394,13 +1809,19 @@ fn prepare_pack_metas_with_ws(
     let mut running_offset = crate::bitstream::SEQUENCE_HEADER_SIZE;
     let blocks = ws.blocks.as_slice();
     let rates = ws.rates.as_slice();
+    let modes = ws.block_modes.as_slice();
+    let prev_nonzero = ws.prev_nonzero.as_slice();
 
     for block_index in 0..block_count {
-        let st = ws.block_states[block_index];
-        if st == 0 {
+        let mode = if is_tdc_frame {
+            modes[block_index]
+        } else {
+            BLOCK_MODE_INTRA
+        };
+        if mode == BLOCK_MODE_SKIP {
             continue;
         }
-        if st == 2 {
+        if mode == BLOCK_MODE_CLEAR {
             ws.pack_metas.push(BlockPackMeta {
                 block_index: block_index as u32,
                 q: 0,
@@ -1410,6 +1831,7 @@ fn prepare_pack_metas_with_ws(
                 padded_size: BLOCK_HEADER_SIZE as u16,
                 payload_words: 2,
                 total_sign_bits: 0,
+                is_tdc: false,
                 out_offset: running_offset,
                 active_slots: [0; 16],
                 active_codes: [0; 16],
@@ -1417,14 +1839,11 @@ fn prepare_pack_metas_with_ws(
             running_offset += BLOCK_HEADER_SIZE;
             continue;
         }
+
         let q = quant[block_index] as u32;
-        let prev_emitted = st >= 2;
-        // O(1) 跳过 RDO 截断后为空的 32x32 块（仅清 bit0，保留 63-bit 指纹防乒乓）。
+        // O(1) 跳过 RDO 截断后为空的 32x32 块；若为 TDC 帧中的 Intra 块且上一帧非零，发 8B CLEAR 防止旧帧残留。
         if rates[block_index].words[q as usize] == 0 {
-            if delta_blocks {
-                ws.prev_hashes[block_index] &= !1u64;
-            }
-            if is_delta && prev_emitted {
+            if is_tdc_frame && mode == BLOCK_MODE_INTRA && prev_nonzero[block_index] != 0 {
                 ws.pack_metas.push(BlockPackMeta {
                     block_index: block_index as u32,
                     q: 0,
@@ -1434,6 +1853,7 @@ fn prepare_pack_metas_with_ws(
                     padded_size: BLOCK_HEADER_SIZE as u16,
                     payload_words: 2,
                     total_sign_bits: 0,
+                    is_tdc: false,
                     out_offset: running_offset,
                     active_slots: [0; 16],
                     active_codes: [0; 16],
@@ -1474,10 +1894,7 @@ fn prepare_pack_metas_with_ws(
         }
 
         if ballot == 0 {
-            if delta_blocks {
-                ws.prev_hashes[block_index] &= !1u64;
-            }
-            if is_delta && prev_emitted {
+            if is_tdc_frame && mode == BLOCK_MODE_INTRA && prev_nonzero[block_index] != 0 {
                 ws.pack_metas.push(BlockPackMeta {
                     block_index: block_index as u32,
                     q: 0,
@@ -1487,6 +1904,7 @@ fn prepare_pack_metas_with_ws(
                     padded_size: BLOCK_HEADER_SIZE as u16,
                     payload_words: 2,
                     total_sign_bits: 0,
+                    is_tdc: false,
                     out_offset: running_offset,
                     active_slots: [0; 16],
                     active_codes: [0; 16],
@@ -1515,6 +1933,7 @@ fn prepare_pack_metas_with_ws(
             padded_size: padded_size as u16,
             payload_words: payload_words as u16,
             total_sign_bits: total_sign_bits as u16,
+            is_tdc: mode == BLOCK_MODE_TDC,
             out_offset: running_offset,
             active_slots,
             active_codes,
@@ -1522,10 +1941,115 @@ fn prepare_pack_metas_with_ws(
         running_offset += padded_size;
     }
 
-    (
-        running_offset - crate::bitstream::SEQUENCE_HEADER_SIZE,
-        is_delta,
-    )
+    running_offset - crate::bitstream::SEQUENCE_HEADER_SIZE
+}
+
+/// CPU 闭环参考金字塔更新：按本帧最终打包的 `ws.pack_metas` 与解码端同构反量化重建 `ws.ref_waves`。
+fn update_cpu_ref_with_ws(
+    geometry: &Geometry,
+    ws: &mut CpuEncodeWorkspace,
+    is_tdc_frame: bool,
+) {
+    if !is_tdc_frame {
+        // 关键帧：先整图清零参考金字塔与非零表，再写入所有发送出的 Intra 块。
+        for comp in &mut ws.ref_waves {
+            for lvl in comp.levels.iter_mut().flatten() {
+                if let Some(ll) = lvl.ll.as_mut() {
+                    ll.data.fill(0.0);
+                }
+                lvl.hl.data.fill(0.0);
+                lvl.lh.data.fill(0.0);
+                lvl.hh.data.fill(0.0);
+            }
+        }
+        ws.prev_nonzero.fill(0);
+    }
+
+    let blocks_slice = ws.blocks.as_slice();
+    let metas = ws.pack_metas.as_slice();
+    let ref_waves = &mut ws.ref_waves;
+    let prev_nonzero = &mut ws.prev_nonzero;
+
+    for meta in metas {
+        let bi = meta.block_index as usize;
+        let layout = &geometry.blocks32[bi];
+        let band_layout = &geometry.bands[layout.band as usize];
+        let level = ref_waves[band_layout.component].level_mut(band_layout.level);
+        let plane = match band_layout.band {
+            0 => level.ll.as_mut().expect("ref LL band missing"),
+            1 => &mut level.hl,
+            2 => &mut level.lh,
+            3 => &mut level.hh,
+            _ => unreachable!(),
+        };
+        let bw = plane.width;
+        let bh = plane.height;
+        let bx0 = layout.x as usize * 32;
+        let by0 = layout.y as usize * 32;
+        let x_end = (bx0 + 32).min(bw);
+        let y_end = (by0 + 32).min(bh);
+
+        // 非 TDC 块（Intra 覆写或 CLEAR）在 TDC 帧中必须先清掉该 32×32 区域的旧系数。
+        if !meta.is_tdc && is_tdc_frame {
+            for y in by0..y_end {
+                plane.data[y * bw + bx0..y * bw + x_end].fill(0.0);
+            }
+        }
+
+        if meta.ballot == 0 {
+            prev_nonzero[bi] = 0;
+            continue;
+        }
+
+        let base_code = base_quant_code(band_layout.level, band_layout.component, band_layout.band);
+        let block_scale = decode_quant(modify_quant_code(base_code, meta.q));
+        let base_slot = bi * 16;
+        let q = meta.q;
+
+        for i in 0..meta.num_active as usize {
+            let slot = meta.active_slots[i] as usize;
+            let slot_x = slot & 3;
+            let slot_y = slot >> 2;
+            let code_word = meta.active_codes[i];
+            let block = &blocks_slice[base_slot + slot];
+            let qscale_code = ((code_word >> 20) & 0xf) as u8;
+            let scale = block_scale * decode_quant_scale(qscale_code);
+            let q_bits = (code_word >> 16) & 0xf;
+            let sx0 = bx0 + slot_x * 8;
+            let sy0 = by0 + slot_y * 8;
+
+            for subblock in 0..8usize {
+                let planes = q_bits + ((code_word >> (2 * subblock)) & 0x3);
+                if planes == 0 {
+                    continue;
+                }
+                let sub_x = sx0 + 4 * (subblock >> 2);
+                let sub_y = sy0 + 2 * (subblock & 3);
+                let sb_off = subblock * 8;
+                for k in 0..8usize {
+                    let mag = block.magnitude_at(sb_off + k) >> q;
+                    if mag == 0 {
+                        continue;
+                    }
+                    let px = sub_x + (k >> 1);
+                    let py = sub_y + (k & 1);
+                    if px >= bw || py >= bh {
+                        continue;
+                    }
+                    let negative = ((block.signs >> (sb_off + k)) & 1) != 0;
+                    let signed = (mag as f32 + 0.5) * scale;
+                    let val = if negative { -signed } else { signed };
+                    let idx = py * bw + px;
+                    if meta.is_tdc {
+                        plane.data[idx] += val;
+                    } else {
+                        plane.data[idx] = val;
+                    }
+                }
+            }
+        }
+        prev_nonzero[bi] = 1;
+    }
 }
 
 /// 用复用的 `CpuEncodeWorkspace` 跑整帧 RDO 并打包成 [`EncodedFrame`]（CPU 路径）。
@@ -1537,11 +2061,9 @@ fn pack_frame_with_ws(
     ws: &mut CpuEncodeWorkspace,
     target_bytes: usize,
     sequence: u8,
-    delta_blocks: bool,
-    intra_refresh_frames: u32,
+    is_tdc_frame: bool,
 ) -> Result<EncodedFrame> {
-    let (_, is_delta) =
-        prepare_pack_metas_with_ws(geometry, ws, target_bytes, delta_blocks, intra_refresh_frames);
+    let _ = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame);
     let blocks_slice = ws.blocks.as_slice();
     let metas = ws.pack_metas.as_slice();
     let use_avx2 = has_avx2();
@@ -1590,7 +2112,7 @@ fn pack_frame_with_ws(
     };
 
     let total_blocks = blocks.len() as u32;
-    let sequence_header = SequenceHeader::with_delta(info, sequence, total_blocks, is_delta);
+    let sequence_header = SequenceHeader::with_tdc(info, sequence, total_blocks, is_tdc_frame);
 
     Ok(EncodedFrame {
         sequence_header,
@@ -1603,21 +2125,18 @@ fn pack_frame_with_ws(
 ///
 /// 先一次性预留 `SEQUENCE_HEADER_SIZE + payload_bytes` 并设置长度，再在 `metas.len() >= 16` 时
 /// 借由 `SendMutU8Ptr` 让各线程向各自独占的 `[out_offset, out_offset + padded_size)` 区间无锁直写。
-#[allow(clippy::too_many_arguments)]
 fn pack_bitstream_with_ws(
     geometry: &Geometry,
     info: &VideoInfo,
     ws: &mut CpuEncodeWorkspace,
     target_bytes: usize,
     sequence: u8,
-    delta_blocks: bool,
-    intra_refresh_frames: u32,
+    is_tdc_frame: bool,
     out: &mut Vec<u8>,
 ) -> Result<SequenceHeader> {
-    let (payload_bytes, is_delta) =
-        prepare_pack_metas_with_ws(geometry, ws, target_bytes, delta_blocks, intra_refresh_frames);
+    let payload_bytes = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame);
     let total_blocks = ws.pack_metas.len() as u32;
-    let sequence_header = SequenceHeader::with_delta(info, sequence, total_blocks, is_delta);
+    let sequence_header = SequenceHeader::with_tdc(info, sequence, total_blocks, is_tdc_frame);
 
     let total_len = crate::bitstream::SEQUENCE_HEADER_SIZE + payload_bytes;
     out.clear();
@@ -1785,26 +2304,29 @@ fn write_block_into_slice(
     let base = meta.block_index as usize * 16;
     let q = meta.q;
     let num_active = meta.num_active as usize;
-    // 增量帧显式清零块（ballot=0, payload_words=2）：仅写出 8 B 块头。
-    if num_active == 0 && meta.ballot == 0 && meta.payload_words == 2 {
-        let header = BlockHeader::new(0, 2, sequence, 0, meta.block_index);
-        dst[..BLOCK_HEADER_SIZE].copy_from_slice(&header.to_bytes());
-        return;
-    }
 
     let base_code = base_quant_code(band.level, band.component, band.band);
-    let header_code = modify_quant_code(base_code, q);
-    let header = BlockHeader::new(
+    let header_code = if meta.ballot == 0 {
+        0
+    } else {
+        modify_quant_code(base_code, q)
+    };
+    let header = BlockHeader::with_tdc(
         meta.ballot,
         meta.payload_words,
         sequence,
         header_code,
         meta.block_index,
+        meta.is_tdc,
     );
 
     let mut pos = 0usize;
     // 1) 8 字节块头。
     dst[pos..pos + BLOCK_HEADER_SIZE].copy_from_slice(&header.to_bytes());
+    if meta.ballot == 0 {
+        // 显式 CLEAR 块（8 字节空头）无后续载荷。
+        return;
+    }
     pos += BLOCK_HEADER_SIZE;
     // 2) N 个 16 位控制字。
     for &code_word in &meta.active_codes[..num_active] {

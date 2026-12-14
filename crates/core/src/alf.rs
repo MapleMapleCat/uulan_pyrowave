@@ -9,6 +9,8 @@
 //! level4_end`), enabling Unequal Error Protection (UEP) on the sender and fast partial decode
 //! (`allow_partial`) on the receiver without waiting for NACK RTTs on lost high-frequency blocks.
 
+use crate::proto::PYRO_BLK_HEADER;
+
 /// One contiguous byte range inside the original PyroWave bitstream forming a single `U_PYRO_BLK`
 /// packet payload (zero-copy view).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,13 +44,13 @@ impl AlfPacket {
 pub struct AlfPlan {
     pub width: u32,
     pub height: u32,
-    /// True if this frame is a 32x32 delta frame (`EXTENDED_CODE_DELTA_FRAME = 1`).
-    /// Delta frames require 100% block delivery; full keyframes (`delta == false`) support partial decode.
-    pub delta: bool,
     /// Total 32x32 blocks declared in the `SequenceHeader`.
     pub total_blocks: u32,
-    /// True if `!delta` and every Level 4 critical block (`0..level4_end`) is present in the
-    /// bitstream, guaranteeing `pyrowave-codec`'s `frame_ready(true)` accepts partial decode.
+    /// True if this frame is a PyroWave TDC frame (`SequenceHeader.code == 1`).
+    pub is_tdc: bool,
+    /// True if every Level 4 critical block (`0..level4_end`) is present in the
+    /// bitstream (or for TDC frames, where unchanged Level 4 blocks are legitimately skipped),
+    /// guaranteeing `pyrowave-codec`'s `frame_ready(true)` accepts partial decode.
     pub partial_ok: bool,
     /// Number of leading critical packets (`packets[0..crit_pkts]` all have `critical == true`).
     pub crit_pkts: u16,
@@ -84,11 +86,10 @@ pub fn packetize_pyrowave(bitstream: &[u8], max_payload: usize) -> Option<AlfPla
         return None;
     }
     let code = ((w1 >> 24) & 0x3) as u8;
-    let delta = match code {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
+    if code > 1 {
+        return None;
+    }
+    let is_tdc = code == 1;
     let width = (w0 & 0x3fff) + 1;
     let height = ((w0 >> 14) & 0x3fff) + 1;
     let total_blocks = w1 & 0x00ff_ffff;
@@ -123,7 +124,8 @@ pub fn packetize_pyrowave(bitstream: &[u8], max_payload: usize) -> Option<AlfPla
         if offset + blk_len > bitstream.len() || blk_len > max_payload {
             return None;
         }
-        let block_index = bw1 >> 8;
+        // Lower 23 bits hold `block_index`; bit 31 of `bw1` is the TDC residual flag (`is_tdc`).
+        let block_index = (bw1 >> 8) & 0x007f_ffff;
         let is_crit = block_index < level4_end;
         if is_crit {
             emitted_crit_blocks = emitted_crit_blocks.saturating_add(1);
@@ -177,24 +179,137 @@ pub fn packetize_pyrowave(bitstream: &[u8], max_payload: usize) -> Option<AlfPla
     Some(AlfPlan {
         width,
         height,
-        delta,
         total_blocks,
-        partial_ok: !delta && emitted_crit_blocks == level4_end,
+        is_tdc,
+        partial_ok: is_tdc || emitted_crit_blocks == level4_end,
         crit_pkts,
         packets,
     })
+}
+
+/// Computes a uniform USO/URO UDP datagram size for `packets[start..end]` when every packet is
+/// wrapped with `PYRO_F_PADDED` (`2 B valid_len + payload + zero pad`).
+///
+/// Returns `None` if fewer than 2 packets, if the padded segment would exceed `max_udp`, or if
+/// padding overhead across the batch would exceed ~30% (e.g. mixing a tiny trailing packet with
+/// full-size packets; caller sends individually instead).
+pub fn compute_uso_batch_seg_size(
+    packets: &[AlfPacket],
+    start: usize,
+    end: usize,
+    max_udp: usize,
+) -> Option<usize> {
+    if end <= start + 1 || end > packets.len() {
+        return None;
+    }
+    let slice = &packets[start..end];
+    let n = slice.len();
+    let mut max_len = 0usize;
+    let mut sum_raw = 0usize;
+    for p in slice {
+        let l = p.len();
+        if l == 0 || l > u16::MAX as usize {
+            return None;
+        }
+        max_len = max_len.max(l);
+        sum_raw += PYRO_BLK_HEADER + 2 + l;
+    }
+    let seg_size = PYRO_BLK_HEADER + 2 + max_len;
+    if seg_size > max_udp || seg_size > u16::MAX as usize {
+        return None;
+    }
+    // Require >= 70% average fill across the batch so padding never wastes bandwidth.
+    let padded_total = seg_size * n;
+    if sum_raw * 10 < padded_total * 7 {
+        return None;
+    }
+    Some(seg_size)
+}
+
+/// Unwraps a `PYRO_F_PADDED` payload (`u16 LE valid_len` + valid PyroWave bytes + zero padding).
+#[inline]
+pub fn unwrap_padded_alf(payload: &[u8]) -> Option<&[u8]> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let valid_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if valid_len == 0 || 2 + valid_len > payload.len() {
+        return None;
+    }
+    Some(&payload[2..2 + valid_len])
+}
+
+/// Inspects a self-contained PyroWave v1 packet buffer (e.g. reconstructed by `FEC_F_PYRO_ALF`)
+/// and returns `(has_seq_hdr, block_count, seq_total_blocks)`.
+pub fn inspect_pyrowave_packet(pkt: &[u8]) -> Option<(bool, u16, Option<u32>)> {
+    if pkt.len() < 8 {
+        return None;
+    }
+    let mut offset = 0usize;
+    let mut has_seq_hdr = false;
+    let mut seq_total_blocks = None;
+    let w0 = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+    let w1 = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
+    if (w0 >> 31) != 0 {
+        has_seq_hdr = true;
+        seq_total_blocks = Some(w1 & 0x00ff_ffff);
+        offset = 8;
+    }
+    let mut blocks = 0u16;
+    while offset + 8 <= pkt.len() {
+        let bw0 = u32::from_le_bytes(pkt[offset..offset + 4].try_into().unwrap());
+        if (bw0 >> 31) != 0 {
+            return None;
+        }
+        let payload_words = ((bw0 >> 16) & 0x0fff) as usize;
+        if payload_words < 2 {
+            return None;
+        }
+        let blk_len = payload_words * 4;
+        if offset + blk_len > pkt.len() {
+            return None;
+        }
+        blocks = blocks.saturating_add(1);
+        offset += blk_len;
+    }
+    if offset != pkt.len() {
+        return None;
+    }
+    Some((has_seq_hdr, blocks, seq_total_blocks))
+}
+
+/// Selects the shortest prefix of `plan.packets` (`>= plan.crit_pkts`) whose cumulative blocks
+/// strictly exceed `min_block_pct`% of `plan.total_blocks` (for scalable high-frequency tail-drop
+/// under host send-queue congestion while guaranteeing `pyrowave-codec`'s `allow_partial` criteria).
+///
+/// Returns `plan.packets.len()` if the frame is not `partial_ok` or no packets can be dropped.
+pub fn select_scalable_prefix(plan: &AlfPlan, min_block_pct: u32) -> usize {
+    // Never tail-drop TDC frames on the sender: encoder reference already applied every emitted block.
+    if plan.is_tdc || !plan.partial_ok || plan.total_blocks == 0 || plan.packets.is_empty() {
+        return plan.packets.len();
+    }
+    let min_pkts = (plan.crit_pkts as usize).max(1).min(plan.packets.len());
+    let mut blocks = 0u64;
+    let threshold = (plan.total_blocks as u64).saturating_mul(min_block_pct as u64);
+    for (i, p) in plan.packets.iter().enumerate() {
+        blocks = blocks.saturating_add(p.blocks as u64);
+        if i + 1 >= min_pkts && blocks.saturating_mul(100) > threshold {
+            return i + 1;
+        }
+    }
+    plan.packets.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_seq_hdr(w: u32, h: u32, seq: u8, total_blocks: u32, delta: bool) -> [u8; 8] {
+    fn make_seq_hdr(w: u32, h: u32, seq: u8, total_blocks: u32) -> [u8; 8] {
         let word0 = ((w - 1) & 0x3fff)
             | (((h - 1) & 0x3fff) << 14)
             | (((seq as u32) & 0x7) << 28)
             | (1u32 << 31);
-        let word1 = (total_blocks & 0x00ff_ffff) | ((delta as u32) << 24);
+        let word1 = total_blocks & 0x00ff_ffff;
         let mut out = [0u8; 8];
         out[0..4].copy_from_slice(&word0.to_le_bytes());
         out[4..8].copy_from_slice(&word1.to_le_bytes());
@@ -227,7 +342,7 @@ mod tests {
     fn packetizes_blocks_separating_critical_prefix_without_splitting_blocks() {
         // 640x360 has level4_end = 12. Emit 12 critical blocks + 20 non-critical blocks.
         let mut bs = Vec::new();
-        bs.extend_from_slice(&make_seq_hdr(640, 360, 1, 32, false));
+        bs.extend_from_slice(&make_seq_hdr(640, 360, 1, 32));
         for idx in 0..12u32 {
             push_block(&mut bs, 1, idx, 40); // 160 B each -> 12*160 + 8 = 1928 B
         }
@@ -236,7 +351,6 @@ mod tests {
         }
 
         let plan = packetize_pyrowave(&bs, 1300).expect("valid bitstream");
-        assert!(!plan.delta);
         assert_eq!(plan.total_blocks, 32);
         assert_eq!(plan.crit_pkts, 2); // pkt0: 8 + 8*160 = 1288 B, pkt1: 4*160 = 640 B
         assert!(plan.packets[0].has_seq_hdr);
@@ -257,10 +371,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_delta_frame_produces_single_critical_packet() {
-        let bs = make_seq_hdr(1920, 1080, 3, 0, true);
-        let plan = packetize_pyrowave(&bs, 1300).expect("empty delta frame is valid");
-        assert!(plan.delta);
+    fn empty_keyframe_produces_single_critical_packet() {
+        let bs = make_seq_hdr(1920, 1080, 3, 0);
+        let plan = packetize_pyrowave(&bs, 1300).expect("empty keyframe is valid");
         assert_eq!(plan.total_blocks, 0);
         assert_eq!(plan.crit_pkts, 1);
         assert_eq!(plan.packets.len(), 1);
@@ -271,8 +384,85 @@ mod tests {
     #[test]
     fn oversized_single_block_falls_back_gracefully() {
         let mut bs = Vec::new();
-        bs.extend_from_slice(&make_seq_hdr(640, 360, 0, 1, false));
+        bs.extend_from_slice(&make_seq_hdr(640, 360, 0, 1));
         push_block(&mut bs, 0, 0, 400); // 1600 B > max_payload 1300
         assert!(packetize_pyrowave(&bs, 1300).is_none());
+    }
+
+    #[test]
+    fn uso_batch_seg_size_enforces_fill_and_mtu_bounds() {
+        let pkts = vec![
+            AlfPacket { start: 0, end: 1200, blocks: 4, critical: false, has_seq_hdr: false },
+            AlfPacket { start: 1200, end: 2350, blocks: 4, critical: false, has_seq_hdr: false },
+            AlfPacket { start: 2350, end: 2450, blocks: 1, critical: false, has_seq_hdr: false },
+        ];
+        // First two are ~1200 B & ~1150 B: high fill -> approved with seg_size = 32 + 2 + 1200 = 1234.
+        assert_eq!(compute_uso_batch_seg_size(&pkts, 0, 2, 1400), Some(PYRO_BLK_HEADER + 2 + 1200));
+        // Exceeds tight MTU -> rejected.
+        assert_eq!(compute_uso_batch_seg_size(&pkts, 0, 2, 1200), None);
+        // Mixing a 1150 B packet with a tiny 100 B packet drops fill below 70% -> rejected.
+        assert_eq!(compute_uso_batch_seg_size(&pkts, 1, 3, 1400), None);
+    }
+
+    #[test]
+    fn scalable_prefix_and_inspect_packet_work() {
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&make_seq_hdr(640, 360, 2, 100));
+        for idx in 0..12u32 {
+            push_block(&mut bs, 2, idx, 32); // 128 B each (Level 4 critical)
+        }
+        for idx in 12..100u32 {
+            push_block(&mut bs, 2, idx, 40); // 160 B each
+        }
+        let plan = packetize_pyrowave(&bs, 1300).unwrap();
+        assert!(plan.partial_ok);
+        let keep = select_scalable_prefix(&plan, 91);
+        assert!(keep >= plan.crit_pkts as usize && keep < plan.packets.len());
+        let kept_blocks: u32 = plan.packets[..keep].iter().map(|p| p.blocks as u32).sum();
+        assert!(kept_blocks * 100 > plan.total_blocks * 91);
+
+        let p0 = &bs[plan.packets[0].start..plan.packets[0].end];
+        let (has_seq, blks, tb) = inspect_pyrowave_packet(p0).unwrap();
+        assert!(has_seq);
+        assert_eq!(blks, plan.packets[0].blocks);
+        assert_eq!(tb, Some(100));
+    }
+
+    #[test]
+    fn tdc_frame_packetizes_with_bit31_masked_and_no_tail_drop() {
+        let mut bs = Vec::new();
+        // SequenceHeader with code = 1 (TDC frame), 640x360 (level4_end = 12).
+        let mut hdr = make_seq_hdr(640, 360, 1, 5);
+        let mut w1 = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        w1 |= 1u32 << 24;
+        hdr[4..8].copy_from_slice(&w1.to_le_bytes());
+        bs.extend_from_slice(&hdr);
+
+        // 2 critical Level 4 TDC blocks (bit31 set in word1) + 3 non-critical TDC/CLEAR blocks.
+        let push_tdc = |buf: &mut Vec<u8>, idx: u32, words: u16, is_tdc: bool| {
+            let word0 = (if words > 2 { 0x0001u32 } else { 0u32 })
+                | (((words & 0x0fff) as u32) << 16)
+                | (1u32 << 28);
+            let word1 = 10u32 | ((idx & 0x007f_ffff) << 8) | (u32::from(is_tdc) << 31);
+            buf.extend_from_slice(&word0.to_le_bytes());
+            buf.extend_from_slice(&word1.to_le_bytes());
+            for i in 2..words as usize {
+                buf.extend_from_slice(&(i as u32).to_le_bytes());
+            }
+        };
+        push_tdc(&mut bs, 0, 20, true);
+        push_tdc(&mut bs, 5, 20, true);
+        push_tdc(&mut bs, 12, 2, false); // CLEAR block
+        push_tdc(&mut bs, 25, 30, true);
+        push_tdc(&mut bs, 40, 30, false);
+
+        let plan = packetize_pyrowave(&bs, 1300).expect("TDC bitstream must packetize");
+        assert!(plan.is_tdc);
+        assert!(plan.partial_ok);
+        assert_eq!(plan.crit_pkts, 1);
+        assert_eq!(plan.packets[0].blocks, 2); // both Level 4 TDC blocks classified critical
+        assert_eq!(plan.packets.len(), 2);
+        // Scalable prefix must never tail-drop TDC frames.
+        assert_eq!(select_scalable_prefix(&plan, 50), plan.packets.len());
     }
 }

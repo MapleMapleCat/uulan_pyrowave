@@ -329,20 +329,35 @@ impl Workspace {
     }
 
     /// 绑定 Quant 描述符集（对应 `quant_set_layout`）：
-    /// `binding 0` = `COMBINED_IMAGE_SAMPLER`（`sampler` + `band_view`，布局 `GENERAL`），
-    /// `binding 1..=3` = `STORAGE_BUFFER`（量化参数/RD 统计/输出缓冲）。
+    /// `binding 0` = `COMBINED_IMAGE_SAMPLER`（`sampler` + `band_view`），
+    /// `binding 1..=3` = `STORAGE_BUFFER`（`slot_meta`/`payload`/`slot_stats`），
+    /// `binding 4` = `COMBINED_IMAGE_SAMPLER`（`sampler` + `ref_band_view`），
+    /// `binding 5..=7` = `STORAGE_BUFFER`（`block_modes`/`prev_nonzero`/`tdc_params`）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_quant_set(
         &self,
         set: vk::DescriptorSet,
         sampler: vk::Sampler,
         band_view: vk::ImageView,
+        ref_band_view: vk::ImageView,
         buffers: &[vk::Buffer; 3],
+        tdc_buffers: &[vk::Buffer; 3],
     ) {
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(sampler)
             .image_view(band_view)
             .image_layout(vk::ImageLayout::GENERAL)];
+        let ref_img_info = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(ref_band_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
         let buf_infos: [vk::DescriptorBufferInfo; 3] = buffers.map(|buffer| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)
+        });
+        let tdc_buf_infos: [vk::DescriptorBufferInfo; 3] = tdc_buffers.map(|buffer| {
             vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
@@ -369,22 +384,44 @@ impl Workspace {
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&buf_infos[2..3]),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&ref_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&tdc_buf_infos[0..1]),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&tdc_buf_infos[1..2]),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&tdc_buf_infos[2..3]),
         ];
-        // SAFETY: `img_info` 与 `buf_infos` 在调用期间有效，`set` 未被在途提交引用。
+        // SAFETY: 所有 info 数组在调用期间有效，`set` 未被在途提交引用。
         unsafe {
             self.ctx.device().update_descriptor_sets(&writes, &[]);
         }
     }
 
-    /// 绑定 Dequant 描述符集（对应 `dequant_set_layout`）：
-    /// `binding 0` = `payload_buf`，`binding 1` = `offsets_buf`（均为 `STORAGE_BUFFER`），
-    /// `binding 2` = `coeff_view`（`STORAGE_IMAGE`，布局 `GENERAL`）。
+    /// 绑定 Dequant / UpdateRef 描述符集（对应 `dequant_set_layout`）：
+    /// `binding 0` = `payload_buf`，`binding 1` = `offsets_or_meta_buf`（均为 `STORAGE_BUFFER`），
+    /// `binding 2` = `coeff_view`（`STORAGE_IMAGE`，布局 `GENERAL`），
+    /// `binding 3` = `frame_params_buf`（`STORAGE_BUFFER`，首字为 `is_tdc_frame`）。
     pub(crate) fn bind_dequant_set(
         &self,
         set: vk::DescriptorSet,
         payload_buf: vk::Buffer,
         offsets_buf: vk::Buffer,
         coeff_view: vk::ImageView,
+        frame_params_buf: vk::Buffer,
     ) {
         let buf_infos = [
             vk::DescriptorBufferInfo::default()
@@ -393,6 +430,10 @@ impl Workspace {
                 .range(vk::WHOLE_SIZE),
             vk::DescriptorBufferInfo::default()
                 .buffer(offsets_buf)
+                .offset(0)
+                .range(vk::WHOLE_SIZE),
+            vk::DescriptorBufferInfo::default()
+                .buffer(frame_params_buf)
                 .offset(0)
                 .range(vk::WHOLE_SIZE),
         ];
@@ -415,6 +456,11 @@ impl Workspace {
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&buf_infos[2..3]),
         ];
         // SAFETY: `buf_infos` 与 `img_info` 在调用期间有效，`set` 未被在途提交引用。
         unsafe {

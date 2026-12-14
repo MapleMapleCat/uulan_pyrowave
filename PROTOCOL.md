@@ -116,7 +116,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | type | 方向 | 头之后的内容 |
 |---|---|---|
 | 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload 默认 ≤ 1376 字节（经 DPLPMTUD 探测后单帧可变长，最大 16332 字节；发过 `0x27 SmallPackets` 时每片 1176 字节；同一帧内所有非尾片长度一致，接收端按非尾片长度动态重组）；flags bit0=关键帧，bit1=小包（`VIDEO_F_SMALL`），bit2=`VID_F_FEC`（本帧附带自适应 `0x1C Fec` 冗余校验包） |
-| 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址）；公共头 `flags` 可宣告扩展能力（旧被控端忽略）：bit0=`U_HELLO_F_FEC`（支持 `0x1C Fec`），bit1=`U_HELLO_F_PYROWAVE_ALF`（支持 `0x1D PyroBlk`） |
+| 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址）；公共头 `flags` 可宣告扩展能力（旧被控端忽略）：bit0=`U_HELLO_F_FEC`（支持 `0x1C Fec`），bit1=`U_HELLO_F_PYROWAVE_ALF`（支持 `0x1D PyroBlk`），bit2=`U_HELLO_F_PYRO_PADDED`（支持 `PYRO_F_PADDED` 固定步长 USO/URO 批收发），bit3=`U_HELLO_F_FEC_INTERLEAVED`（支持交织 RS FEC 与 PyroWave 关键包 UEP-FEC），bit4=`U_HELLO_F_PYROWAVE_TDC`（支持 PyroWave 小波域时域差分编码 TDC，`SequenceHeader.code=1`、`BlockHeader` bit31=`is_tdc`） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
 | 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
 | 0x14 Ping | C→H | u64 client_us |
@@ -127,8 +127,8 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x19 Telemetry | C→H | 协商 `F_TELEMETRY` 时每 500ms 发送：schema 2 为 112 字节小端（schema 1 为 104 字节，被控端两种都接受）：见下表 |
 | 0x1A MtuProbe | H→C | DPLPMTUD 探测包（开启 IPv4 `DF=1`）：`u32 probe_id, u16 udp_len`，后补 0 填充使整个 UDP 载荷精确等于 `udp_len` 字节（14..=16356）。旧控制端不认识此类型会静默忽略，被控端保持默认 1376 B 载荷，完全向后兼容 |
 | 0x1B MtuAck | C→H | DPLPMTUD 确认包（固定 14 字节）：`u32 probe_id, u16 udp_len`。控制端仅在完整收到 `udp_len` 字节且 `udp_len ≤ 16356` 时回复，用于端到端确认前向路径 MTU 并按阶梯（1472→2272→4044→8972→16356）+ 二分细化动态提升分片大小；遇到 `EMSGSIZE` 或连续大帧全量 NACK 黑洞时自动回退至 1400 B（1376 B 视频载荷） |
-| 0x1C Fec | H→C | 自适应 GF(256) Cauchy Reed-Solomon 校验包（仅在控制端宣告 `U_HELLO_F_FEC` 且近期检测到丢包时发送，零丢包时 0 开销）：公共头（flags bit0=关键帧）后接 24 字节元信息 `u32 frame_id, u16 group_start, u16 data_count (1..=48), u8 parity_idx, u8 parity_count (1..=12), u16 frame_count, u16 chunk_size, u16 last_len, u64 capture_us`，后接 `chunk_size` 字节校验载荷；支持任意 `≤ parity_count` 个丢失分片（含变长尾片）0-RTT 还原 |
-| 0x1D PyroBlk | H→C | PyroWave v1 块级应用层分帧（ALF）包（仅在 PyroWave 会话且控制端宣告 `U_HELLO_F_PYROWAVE_ALF` 时发送）：公共头（flags bit0=全量帧 `PYRO_F_KEY`, bit1=关键 Level 4 包 `PYRO_F_CRITICAL`, bit2=含 8B SequenceHeader `PYRO_F_HAS_SEQ_HDR`, bit4=全部 Level 4 块齐全可部分解码 `PYRO_F_PARTIAL_OK`）后接 24 字节元信息 `u32 frame_id, u16 idx, u16 count, u16 crit_pkts, u16 blocks_in_pkt, u32 total_blocks, u64 capture_us`，后接整数个自描述 `SequenceHeader`/`BlockHeader` 载荷；前 `0..crit_pkts` 关键包采用 UEP 时间错位双发保护与优先重传，满足 `PYRO_F_PARTIAL_OK` 且关键包齐全、到达块数 > 90% 时可在极短宽限后直接触发 `allow_partial` 出帧 |
+| 0x1C Fec | H→C | 自适应 GF(256) Cauchy Reed-Solomon 校验包（仅在控制端宣告 `U_HELLO_F_FEC` 时发送）：公共头 `flags`（bit0=关键帧，bit1=`FEC_F_PYRO_ALF` 保护 PyroWave 关键 ALF 包，bits2..4=`(stride-1)` 交织步长 1..=8）后接 24 字节元信息 `u32 frame_id, u16 group_start, u16 data_count (1..=48), u8 parity_idx, u8 parity_count (1..=12), u16 frame_count, u16 chunk_size, u16 last_len, u64 capture_us`，后接 `chunk_size` 字节校验载荷；交织步长 `stride=2/4` 将连续突发丢包均匀分散到多个独立 RS 组中实现 0-RTT 还原 |
+| 0x1D PyroBlk | H→C | PyroWave v1 块级应用层分帧（ALF）包（仅在 PyroWave 会话且控制端宣告 `U_HELLO_F_PYROWAVE_ALF` 时发送）：公共头 `flags`（bit0=`PYRO_F_KEY`，bit1=`PYRO_F_CRITICAL`，bit2=`PYRO_F_HAS_SEQ_HDR`，bit3=`PYRO_F_FEC` 附带关键包 UEP-FEC，bit4=`PYRO_F_PARTIAL_OK`，bit5=`PYRO_F_PADDED` 载荷前 2 字节为 `valid_len` 后补零对齐以支持 Windows USO/URO 批收发）后接 24 字节元信息 `u32 frame_id, u16 idx, u16 count, u16 crit_pkts, u16 blocks_in_pkt, u32 total_blocks, u64 capture_us`，后接整数个自描述 `SequenceHeader`/`BlockHeader` 载荷；发送端抢先无 pacing 发出关键 Level 4 包、队列拥塞时自动截断尾部高频包（保持 >91% 块），接收端零重组直接逐包流式喂入解码器 |
 
 ### UDP `0x19` Telemetry 载荷（schema 2：112 字节小端）
 
@@ -198,4 +198,4 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 - ≤ 2560×1600 的 H.264：VideoToolbox 低延迟码控（`EnableLowLatencyRateControl`）。
 - HEVC 或更大的分辨率：普通实时会话，每编一帧立刻 `CompleteFrames` 冲出（否则会缓冲约 46 ms）。
   4K 下硬件 H.264 编码比 HEVC 慢得多，所以客户端"自动"编码在 4K 时选 HEVC。
-- 4:4:4 模式（协商 `F_CHROMA_444`）：在双方硬件支持的前提下使用 8-bit 4:4:4 编码（Mac 为 `HEVC_Main444_AutoLevel`，Windows NVENC 为 `AYUV` HEVC/H.264 4:4:4）；客户端「自动」编码在开启 4:4:4 时也会优先选 HEVC，任一方不支持时自动回退 4:2:0。
+- 4:4:4 模式（协商 `F_CHROMA_444`）：在双方支持的前提下使用 8-bit 4:4:4 编码（Mac 为 `HEVC_Main444_AutoLevel`，Windows NVENC 为 `AYUV` HEVC/H.264 4:4:4，PyroWave CPU/GPU 为全分辨率 4:4:4 小波编解码）；客户端「自动」编码在开启 4:4:4 时也会优先选 HEVC，任一方不支持时自动回退 4:2:0。
