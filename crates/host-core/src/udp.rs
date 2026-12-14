@@ -15,8 +15,10 @@ use uulan_core::net::now_us;
 use uulan_core::proto::*;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use uulan_core::alf::{packetize_pyrowave, AlfPlan};
-use uulan_core::fec::{encode_parity, FecController};
+use uulan_core::alf::{
+    compute_uso_batch_seg_size, packetize_pyrowave, select_scalable_prefix, AlfPlan,
+};
+use uulan_core::fec::{encode_parity, plan_fec_superblocks, FecController};
 use uulan_core::pmtud::{is_msg_too_long, set_dont_fragment, Pmtud};
 
 /// Max segments and target byte cap per Windows USO batch (under 48 KB burst credit & 64 KB USO cap).
@@ -31,6 +33,8 @@ pub struct Handlers {
     pub mouse_rel: Box<dyn Fn(i16, i16) + Send + Sync>,
     /// The client's UDP endpoint is known (first UdpHello, or it changed): it needs a keyframe.
     pub ready: Box<dyn Fn() + Send + Sync>,
+    /// Client UDP capability flags (`U_HELLO_F_*`) reported/updated by `U_HELLO`.
+    pub on_caps: Box<dyn Fn(u8) + Send + Sync>,
     /// A telemetry report (sessions that granted F_TELEMETRY).
     pub telemetry: Box<dyn Fn(ClientTelemetry) + Send + Sync>,
 }
@@ -304,14 +308,17 @@ impl Udp {
     pub fn pace_mbps(&self) -> u64 {
         self.pace_mbps.load(Relaxed)
     }
+    /// Sets the UDP pacing rate in Mbit/s (`0` disables pacing for full line-rate sending).
     pub fn set_pace_mbps(&self, mbps: u64) {
-        self.pace_mbps.store(mbps.max(20), Relaxed);
+        self.pace_mbps.store(if mbps == 0 { 0 } else { mbps.max(20) }, Relaxed);
     }
 
     /// How long the video bytes still waiting to be sent take at the current pacing rate.
     pub fn backlog_us(&self) -> u64 {
         let b = self.backlog.load(Relaxed).max(0) as u64;
-        b * 8 / self.pace_mbps.load(Relaxed).max(20)
+        let rate = self.pace_mbps.load(Relaxed);
+        let eff = if rate == 0 { 10_000 } else { rate.max(20) };
+        b * 8 / eff
     }
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
@@ -437,9 +444,12 @@ impl Udp {
                 };
                 if is_new {
                     log(format!(
-                        "client UDP endpoint {from} (fec={}, pyro_alf={})",
+                        "client UDP endpoint {from} (fec={}, fec_interleaved={}, pyro_alf={}, pyro_padded={}, pyro_tdc={})",
                         flags & U_HELLO_F_FEC != 0,
-                        flags & U_HELLO_F_PYROWAVE_ALF != 0
+                        flags & U_HELLO_F_FEC_INTERLEAVED != 0,
+                        flags & U_HELLO_F_PYROWAVE_ALF != 0,
+                        flags & U_HELLO_F_PYRO_PADDED != 0,
+                        flags & U_HELLO_F_PYROWAVE_TDC != 0
                     ));
                     {
                         let mut q = self.q.lock().unwrap();
@@ -448,15 +458,20 @@ impl Udp {
                         self.cv.notify_one();
                     }
                     if let Some(h) = handlers {
+                        (h.on_caps)(flags);
                         (h.ready)();
                     }
                 } else {
                     if caps_changed {
                         log(format!(
-                            "client UDP caps updated (fec={}, pyro_alf={})",
+                            "client UDP caps updated (fec={}, pyro_alf={}, pyro_tdc={})",
                             flags & U_HELLO_F_FEC != 0,
-                            flags & U_HELLO_F_PYROWAVE_ALF != 0
+                            flags & U_HELLO_F_PYROWAVE_ALF != 0,
+                            flags & U_HELLO_F_PYROWAVE_TDC != 0
                         ));
+                        if let Some(h) = handlers {
+                            (h.on_caps)(flags);
+                        }
                     }
                     self.wake();
                 }
@@ -623,6 +638,8 @@ enum FrameLayout {
     PyroAlf {
         plan: AlfPlan,
         max_pkt_payload: usize,
+        has_uep_fec: bool,
+        has_crit_dup: bool,
     },
 }
 
@@ -852,7 +869,8 @@ impl Sender {
                     has_high = false;
                 }
             }
-            self.mbps = self.udp.pace_mbps.load(Relaxed).max(20);
+            let raw_pace = self.udp.pace_mbps.load(Relaxed);
+            self.mbps = if raw_pace == 0 { 0 } else { raw_pace.max(20) };
             if session_reset {
                 self.set_df(false);
             }
@@ -903,6 +921,9 @@ impl Sender {
     /// and yields before spinning on short sub-ms tails so `host-udp-tx` doesn't preempt
     /// `host-video`; macOS sleeps up to 2 ms because its timers are fine enough.
     fn charge(&mut self, wire: usize, allow_wait: bool) {
+        if self.mbps == 0 {
+            return;
+        }
         let now = Instant::now();
         let burst = Duration::from_nanos(49_152 * 8_000 / self.mbps);
         let floor = now.checked_sub(burst).unwrap_or(now);
@@ -959,12 +980,18 @@ impl Sender {
                 dst[VIDEO_HEADER..VIDEO_HEADER + n].copy_from_slice(&e.data[start..end]);
                 VIDEO_HEADER + n
             }
-            FrameLayout::PyroAlf { plan, .. } => {
+            FrameLayout::PyroAlf {
+                plan,
+                has_uep_fec,
+                has_crit_dup,
+                ..
+            } => {
                 let p = plan.packets[idx];
                 let n = p.len();
                 let flags = (if e.key { PYRO_F_KEY } else { 0 })
                     | (if p.critical { PYRO_F_CRITICAL } else { 0 })
                     | (if p.has_seq_hdr { PYRO_F_HAS_SEQ_HDR } else { 0 })
+                    | (if *has_uep_fec || *has_crit_dup { PYRO_F_FEC } else { 0 })
                     | (if plan.partial_ok { PYRO_F_PARTIAL_OK } else { 0 });
                 dst[0..2].copy_from_slice(&MAGIC.to_le_bytes());
                 dst[2] = U_PYRO_BLK;
@@ -983,11 +1010,55 @@ impl Sender {
         }
     }
 
+    /// Writes a `U_PYRO_BLK` packet padded with `PYRO_F_PADDED` (`2 B valid_len + payload + zero pad`)
+    /// to an exact `seg_size` for Windows USO/URO batching.
+    fn write_pyro_alf_padded(dst: &mut [u8], e: &Entry, idx: usize, seg_size: usize) -> usize {
+        let FrameLayout::PyroAlf {
+            plan,
+            has_uep_fec,
+            has_crit_dup,
+            ..
+        } = &e.layout
+        else {
+            unreachable!();
+        };
+        let p = plan.packets[idx];
+        let n = p.len();
+        debug_assert!(PYRO_BLK_HEADER + 2 + n <= seg_size);
+        let flags = (if e.key { PYRO_F_KEY } else { 0 })
+            | (if p.critical { PYRO_F_CRITICAL } else { 0 })
+            | (if p.has_seq_hdr { PYRO_F_HAS_SEQ_HDR } else { 0 })
+            | (if *has_uep_fec || *has_crit_dup { PYRO_F_FEC } else { 0 })
+            | (if plan.partial_ok { PYRO_F_PARTIAL_OK } else { 0 })
+            | PYRO_F_PADDED;
+        dst[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+        dst[2] = U_PYRO_BLK;
+        dst[3] = flags;
+        dst[4..8].copy_from_slice(&e.token.to_le_bytes());
+        dst[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+        dst[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
+        dst[14..16].copy_from_slice(&(e.count as u16).to_le_bytes());
+        dst[16..18].copy_from_slice(&plan.crit_pkts.to_le_bytes());
+        dst[18..20].copy_from_slice(&p.blocks.to_le_bytes());
+        dst[20..24].copy_from_slice(&plan.total_blocks.to_le_bytes());
+        dst[24..32].copy_from_slice(&e.capture_us.to_le_bytes());
+        dst[PYRO_BLK_HEADER..PYRO_BLK_HEADER + 2].copy_from_slice(&(n as u16).to_le_bytes());
+        dst[PYRO_BLK_HEADER + 2..PYRO_BLK_HEADER + 2 + n]
+            .copy_from_slice(&e.data[p.start..p.end]);
+        let pad_start = PYRO_BLK_HEADER + 2 + n;
+        if pad_start < seg_size {
+            dst[pad_start..seg_size].fill(0);
+        }
+        seg_size
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn send_fec_group(
         &mut self,
         e: &Entry,
         chunk_size: usize,
         group_start: usize,
+        stride: usize,
         group_k: usize,
         parity_count: usize,
         to: SocketAddr,
@@ -1002,7 +1073,8 @@ impl Sender {
         }
         let mut shards: Vec<&[u8]> = Vec::with_capacity(group_k);
         for local in 0..group_k {
-            let start = (group_start + local) * chunk_size;
+            let frag_idx = group_start + local * stride;
+            let start = frag_idx * chunk_size;
             let end = (start + chunk_size).min(e.data.len());
             shards.push(&e.data[start..end]);
         }
@@ -1014,10 +1086,11 @@ impl Sender {
             e.data.len().saturating_sub((e.count - 1) * chunk_size)
         };
         let pkt_len = FEC_HEADER + chunk_size;
+        let fec_flags = fec_flags_encode(e.key, false, stride);
         for r in 0..parity_count {
             self.scratch[0..2].copy_from_slice(&MAGIC.to_le_bytes());
             self.scratch[2] = U_FEC;
-            self.scratch[3] = if e.key { VID_F_KEY } else { 0 };
+            self.scratch[3] = fec_flags;
             self.scratch[4..8].copy_from_slice(&e.token.to_le_bytes());
             self.scratch[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
             self.scratch[12..14].copy_from_slice(&(group_start as u16).to_le_bytes());
@@ -1038,6 +1111,69 @@ impl Sender {
                 return SendResult::MsgTooLong;
             }
             self.charge(pkt_len + 42, paced);
+        }
+        SendResult::Ok
+    }
+
+    /// Emits UEP GF(256) RS parity shards (`FEC_F_PYRO_ALF`) protecting PyroWave's critical
+    /// Level 4 prefix `0..crit_pkts`. Each variable-length ALF packet is encoded as
+    /// `[u16 LE valid_len | raw_bytes | zero_pad]` to `shard_len` so exact lengths recover in 0 RTT.
+    fn send_pyro_crit_fec(
+        &mut self,
+        e: &Entry,
+        plan: &AlfPlan,
+        shard_len: usize,
+        parity_count: usize,
+        to: SocketAddr,
+    ) -> SendResult {
+        let crit = (plan.crit_pkts as usize).min(e.count).min(FEC_MAX_DATA_SHARDS);
+        if crit < 2 || parity_count == 0 || shard_len < 3 {
+            return SendResult::Ok;
+        }
+        let mut padded_crit = vec![0u8; crit * shard_len];
+        for i in 0..crit {
+            let p = plan.packets[i];
+            let n = p.len();
+            let dst = &mut padded_crit[i * shard_len..(i + 1) * shard_len];
+            dst[0..2].copy_from_slice(&(n as u16).to_le_bytes());
+            dst[2..2 + n].copy_from_slice(&e.data[p.start..p.end]);
+        }
+        let shards: Vec<&[u8]> = (0..crit)
+            .map(|i| &padded_crit[i * shard_len..(i + 1) * shard_len])
+            .collect();
+        let need = parity_count * shard_len;
+        if self.fec_buf.len() < need {
+            self.fec_buf.resize(need, 0);
+        }
+        encode_parity(&shards, shard_len, parity_count, &mut self.fec_buf[..need]);
+
+        let pkt_len = FEC_HEADER + shard_len;
+        let fec_flags = fec_flags_encode(e.key, true, 1);
+        for r in 0..parity_count {
+            self.scratch[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+            self.scratch[2] = U_FEC;
+            self.scratch[3] = fec_flags;
+            self.scratch[4..8].copy_from_slice(&e.token.to_le_bytes());
+            self.scratch[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+            self.scratch[12..14].copy_from_slice(&0u16.to_le_bytes());
+            self.scratch[14..16].copy_from_slice(&(crit as u16).to_le_bytes());
+            self.scratch[16] = r as u8;
+            self.scratch[17] = parity_count as u8;
+            self.scratch[18..20].copy_from_slice(&(e.count as u16).to_le_bytes());
+            self.scratch[20..22].copy_from_slice(&(shard_len as u16).to_le_bytes());
+            // For FEC_F_PYRO_ALF, `last_len` carries `crit_pkts` so the receiver can initialize AlfAsm even if pkt 0 was lost.
+            self.scratch[22..24].copy_from_slice(&plan.crit_pkts.to_le_bytes());
+            self.scratch[24..32].copy_from_slice(&e.capture_us.to_le_bytes());
+            self.scratch[FEC_HEADER..pkt_len]
+                .copy_from_slice(&self.fec_buf[r * shard_len..(r + 1) * shard_len]);
+            let pkt = std::mem::take(&mut self.scratch);
+            let res = self.udp.send_raw(&pkt[..pkt_len], to);
+            self.scratch = pkt;
+            if res == SendResult::MsgTooLong {
+                self.on_data_emsgsize(pkt_len);
+                return SendResult::MsgTooLong;
+            }
+            self.charge(pkt_len + 42, false);
         }
         SendResult::Ok
     }
@@ -1217,29 +1353,80 @@ impl Sender {
             self.pmtud.active_udp_payload()
         };
         let client_fec = (client_caps & U_HELLO_F_FEC) != 0;
+        let client_fec_interleaved = (client_caps & U_HELLO_F_FEC_INTERLEAVED) != 0;
         let client_pyro_alf = (client_caps & U_HELLO_F_PYROWAVE_ALF) != 0;
+        let client_pyro_padded = (client_caps & U_HELLO_F_PYRO_PADDED) != 0;
+        let use_pyro_uso = self.uso.is_supported() && client_pyro_padded;
 
         // P1b: PyroWave block-aligned ALF when both ends support it and bitstream fits cleanly.
-        let alf_plan = if pyrowave && client_pyro_alf {
+        let mut alf_plan = if pyrowave && client_pyro_alf {
+            // Reserve 2 bytes for PYRO_F_PADDED valid_len prefix (and UEP FEC valid_len prefix).
+            let pad_reserve = if use_pyro_uso || (client_fec && client_fec_interleaved) {
+                2
+            } else {
+                0
+            };
             let max_pyro_payload = if small {
-                SMALL_PAYLOAD.saturating_sub(8)
+                SMALL_PAYLOAD.saturating_sub(8 + pad_reserve)
             } else {
                 active_udp
-                    .saturating_sub(PYRO_BLK_HEADER)
-                    .max(MAX_PAYLOAD.saturating_sub(8))
+                    .saturating_sub(PYRO_BLK_HEADER + pad_reserve)
+                    .max(MAX_PAYLOAD.saturating_sub(8 + pad_reserve))
             };
             packetize_pyrowave(&job.data, max_pyro_payload)
         } else {
             None
         };
 
+        // #3C Scalable High-Frequency Tail-Drop: when a newer frame is already queued or send
+        // backlog exceeds 12 ms on a `partial_ok` full PyroWave keyframe, proactively drop the
+        // lowest-priority high-frequency tail packets while keeping all Level 4 critical blocks
+        // and > 91% of total blocks so the viewer decodes cleanly via `allow_partial` with 0 NACKs.
+        let mut dropped_tail_bytes = 0i64;
+        if let Some(plan) = alf_plan.as_mut() {
+            if plan.partial_ok && plan.packets.len() > plan.crit_pkts as usize {
+                let queued_newer = !self.udp.q.lock().unwrap().video.is_empty();
+                let congested = queued_newer || self.udp.backlog_us() >= 12_000;
+                if congested {
+                    let keep = select_scalable_prefix(plan, 91);
+                    if keep < plan.packets.len() {
+                        dropped_tail_bytes = plan.packets[keep..]
+                            .iter()
+                            .map(|p| p.len() as i64)
+                            .sum();
+                        plan.packets.truncate(keep);
+                    }
+                }
+            }
+        }
+        if dropped_tail_bytes > 0 {
+            self.udp.backlog.fetch_sub(dropped_tail_bytes, Relaxed);
+        }
+
         let (layout, count) = if let Some(plan) = alf_plan {
             let max_pkt_payload = plan.packets.iter().map(|p| p.len()).max().unwrap_or(0);
             let cnt = plan.packets.len();
+            let crit = (plan.crit_pkts as usize).min(cnt);
+            let max_crit_payload = plan.packets[..crit]
+                .iter()
+                .map(|p| p.len())
+                .max()
+                .unwrap_or(0);
+            let has_uep_fec = client_fec
+                && client_fec_interleaved
+                && crit >= 2
+                && (2 + max_crit_payload) <= active_udp.saturating_sub(FEC_HEADER)
+                && self.fec.uep_crit_parity(crit, now_inst) > 0;
+            let has_crit_dup = !has_uep_fec
+                && crit > 0
+                && cnt > crit
+                && ((crit <= 2 && cnt >= 4) || self.fec.loss_rate(now_inst) > 0.0);
             (
                 FrameLayout::PyroAlf {
                     plan,
                     max_pkt_payload,
+                    has_uep_fec,
+                    has_crit_dup,
                 },
                 cnt,
             )
@@ -1312,24 +1499,59 @@ impl Sender {
                 self.history.remove(&old);
             }
         }
-        let paced = (total as usize) > 16 * MAX_PAYLOAD;
-        let mut unsent = total;
+        let paced = ((total - dropped_tail_bytes).max(0) as usize) > 16 * MAX_PAYLOAD;
+        let mut unsent = total - dropped_tail_bytes;
         let mut send_aborted = false;
 
         match &e.layout {
-            FrameLayout::PyroAlf { plan, .. } => {
-                for i in 0..count {
-                    let (len, res) = self.send_fragment(&e, i, to);
-                    if res == SendResult::MsgTooLong {
-                        send_aborted = true;
-                        break;
-                    }
-                    e.sent.set(i + 1);
-                    let payload = (len - PYRO_BLK_HEADER) as i64;
-                    unsent -= payload;
-                    self.udp.backlog.fetch_sub(payload, Relaxed);
-                    if paced {
-                        if (i + 1) % 4 == 0 && i + 1 < count {
+            FrameLayout::PyroAlf {
+                plan,
+                has_uep_fec,
+                has_crit_dup,
+                ..
+            } => {
+                let crit = (plan.crit_pkts as usize).min(count);
+                let has_uep_fec = *has_uep_fec;
+                let has_crit_dup = *has_crit_dup;
+                // #1 Fast-start band emission: flush critical Level 4 prefix immediately without
+                // pacing wait so packet 0 reaches the viewer's zero-reassembly decoder right away.
+                let mut i = 0usize;
+                while i < count && !send_aborted {
+                    // #5 Fixed-stride USO batching for PyroWave ALF when viewer supports PYRO_F_PADDED.
+                    let in_crit = i < crit;
+                    let region_end = if in_crit { crit } else { count };
+                    let batch_cap = (USO_TARGET_BATCH_BYTES / active_udp.max(1)).clamp(1, USO_MAX_SEGS);
+                    let batch_end = (i + batch_cap).min(region_end);
+                    let uso_seg = if use_pyro_uso && batch_end > i + 1 {
+                        compute_uso_batch_seg_size(&plan.packets, i, batch_end, active_udp)
+                    } else {
+                        None
+                    };
+                    if let Some(seg_size) = uso_seg {
+                        let n_segs = batch_end - i;
+                        let mut pos = 0usize;
+                        let mut batch_payload = 0i64;
+                        let mut batch_wire = 0usize;
+                        for k in i..batch_end {
+                            let len = Self::write_pyro_alf_padded(
+                                &mut self.uso_batch[pos..],
+                                &e,
+                                k,
+                                seg_size,
+                            );
+                            pos += len;
+                            batch_payload += plan.packets[k].len() as i64;
+                            batch_wire += len + 42;
+                        }
+                        let res = self.send_uso_batch(to, pos, n_segs, seg_size);
+                        if res == SendResult::MsgTooLong {
+                            send_aborted = true;
+                            break;
+                        }
+                        e.sent.set(batch_end);
+                        unsent -= batch_payload;
+                        self.udp.backlog.fetch_sub(batch_payload, Relaxed);
+                        if paced && !in_crit && batch_end < count {
                             let has_high = {
                                 let q = self.udp.q.lock().unwrap();
                                 !q.nacks.is_empty() || !q.audio.is_empty()
@@ -1337,21 +1559,68 @@ impl Sender {
                             if has_high {
                                 self.drain_high();
                             }
+                            self.charge(batch_wire, true);
+                        } else {
+                            self.charge(batch_wire, false);
                         }
-                        self.charge(len + 42, i + 1 < count);
+                        i = batch_end;
                     } else {
-                        self.charge(len + 42, false);
+                        let (len, res) = self.send_fragment(&e, i, to);
+                        if res == SendResult::MsgTooLong {
+                            send_aborted = true;
+                            break;
+                        }
+                        e.sent.set(i + 1);
+                        let payload = (len - PYRO_BLK_HEADER) as i64;
+                        unsent -= payload;
+                        self.udp.backlog.fetch_sub(payload, Relaxed);
+                        if paced && !in_crit {
+                            if (i + 1) % 4 == 0 && i + 1 < count {
+                                let has_high = {
+                                    let q = self.udp.q.lock().unwrap();
+                                    !q.nacks.is_empty() || !q.audio.is_empty()
+                                };
+                                if has_high {
+                                    self.drain_high();
+                                }
+                            }
+                            self.charge(len + 42, i + 1 < count);
+                        } else {
+                            self.charge(len + 42, false);
+                        }
+                        i += 1;
                     }
                 }
                 if !send_aborted {
-                    // UEP: transmit one temporally spaced duplicate of critical Level 4 packets
-                    // (`0..crit_pkts`) at frame end so burst loss at frame start never disables
-                    // `allow_partial` decode on keyframes.
-                    let crit = plan.crit_pkts as usize;
-                    let dup_crit = !plan.delta
-                        && crit > 0
-                        && count > crit
-                        && ((crit <= 2 && count >= 4) || self.fec.loss_rate(now_inst) > 0.0);
+                    // #3B Layered UEP-FEC: emit RS parity shards for multi-packet Level 4 critical
+                    // prefix at frame end (combining RS erasure coding with temporal burst spacing).
+                    let mut uep_fec_sent = false;
+                    if has_uep_fec && crit >= 2 {
+                        let max_crit_payload = plan.packets[..crit]
+                            .iter()
+                            .map(|p| p.len())
+                            .max()
+                            .unwrap_or(0);
+                        let shard_len = 2 + max_crit_payload;
+                        let r = self.fec.uep_crit_parity(crit, now_inst);
+                        if r > 0 && shard_len <= active_udp.saturating_sub(FEC_HEADER) {
+                            if self.send_pyro_crit_fec(&e, plan, shard_len, r, to)
+                                == SendResult::MsgTooLong
+                            {
+                                send_aborted = true;
+                            } else {
+                                uep_fec_sent = true;
+                            }
+                        }
+                    }
+                    // Fallback UEP temporal duplicate when crit == 1 or viewer doesn't support UEP-FEC.
+                    let dup_crit = !send_aborted
+                        && !uep_fec_sent
+                        && (has_crit_dup
+                            || (crit > 0
+                                && count > crit
+                                && ((crit <= 2 && count >= 4)
+                                    || self.fec.loss_rate(now_inst) > 0.0)));
                     if dup_crit {
                         for ci in 0..crit {
                             let (len, res) = self.send_fragment(&e, ci, to);
@@ -1362,14 +1631,9 @@ impl Sender {
                             self.charge(len + 42, false);
                         }
                     }
-                    // P0 tail packet protection for delta frames (cannot partial-decode) or lossy links.
-                    if !send_aborted {
+                    // P0 tail packet protection when `partial_ok` is not available (e.g. missing Level 4 blocks).
+                    if !send_aborted && !plan.partial_ok {
                         let tail_dups = self.fec.tail_dup_count(e.key, true, now_inst);
-                        let tail_dups = if plan.delta && self.fec.loss_rate(now_inst) > 0.0 {
-                            tail_dups.max(1)
-                        } else {
-                            tail_dups
-                        };
                         if tail_dups > 0 {
                             let start_tail = count.saturating_sub(tail_dups);
                             for ti in start_tail..count {
@@ -1395,13 +1659,20 @@ impl Sender {
                 let has_fec = *has_fec;
                 let seg_size = VIDEO_HEADER + chunk_size;
                 let uso_batch_segs = (USO_TARGET_BATCH_BYTES / seg_size).clamp(1, USO_MAX_SEGS);
-                let mut g_start = 0usize;
-                while g_start < count && !send_aborted {
-                    let g_end = if has_fec {
-                        (g_start + FEC_MAX_DATA_SHARDS).min(count)
-                    } else {
-                        count
-                    };
+                let superblocks = if has_fec {
+                    plan_fec_superblocks(count, client_fec_interleaved)
+                } else {
+                    vec![uulan_core::fec::FecSuperBlock {
+                        start: 0,
+                        end: count,
+                        stride: 1,
+                    }]
+                };
+                for sb in superblocks {
+                    if send_aborted {
+                        break;
+                    }
+                    let (g_start, g_end) = (sb.start, sb.end);
                     let g_k = g_end - g_start;
                     if self.uso.is_supported() && uso_batch_segs >= 2 && g_k >= 2 {
                         let mut i = g_start;
@@ -1466,24 +1737,31 @@ impl Sender {
                             }
                         }
                     }
-                    // P1a: Emit RS FEC parity shards immediately at the end of each FEC group.
+                    // #3A Emit interleaved (or stride=1) RS FEC parity shards for each lane in this super-block.
                     if has_fec && !send_aborted && g_k >= 2 {
-                        let r = self.fec.parity_for_group(g_k, e.key, now_inst);
-                        if r > 0
-                            && self.send_fec_group(
-                                &e,
-                                chunk_size,
-                                g_start,
-                                g_k,
-                                r,
-                                to,
-                                paced && g_end < count,
-                            ) == SendResult::MsgTooLong
-                        {
-                            send_aborted = true;
+                        for lane in 0..sb.stride {
+                            let (lane_start, lane_k) = sb.lane(lane);
+                            if lane_k < 2 {
+                                continue;
+                            }
+                            let r = self.fec.parity_for_group(lane_k, e.key, now_inst);
+                            if r > 0
+                                && self.send_fec_group(
+                                    &e,
+                                    chunk_size,
+                                    lane_start,
+                                    sb.stride,
+                                    lane_k,
+                                    r,
+                                    to,
+                                    paced && g_end < count,
+                                ) == SendResult::MsgTooLong
+                            {
+                                send_aborted = true;
+                                break;
+                            }
                         }
                     }
-                    g_start = g_end;
                 }
                 // P0: Tail packet protection when FEC isn't already trailing parity shards.
                 if !send_aborted && (!has_fec || count == 1) {
@@ -1524,7 +1802,7 @@ impl Sender {
         }
         let s = &self.udp.stats;
         s.frames.fetch_add(1, Relaxed);
-        s.bytes.fetch_add(total as u64, Relaxed);
+        s.bytes.fetch_add((total - dropped_tail_bytes).max(0) as u64, Relaxed);
         s.cap_to_tx_sum_us.fetch_add(tx_start.saturating_sub(e.capture_us), Relaxed);
     }
 
@@ -1588,6 +1866,7 @@ mod tests {
                 mouse_move: Box::new(|_, _| {}),
                 mouse_rel: Box::new(|_, _| {}),
                 ready: Box::new(|| {}),
+                on_caps: Box::new(|_| {}),
                 telemetry: Box::new(|_| {}),
             },
         );
@@ -1694,6 +1973,7 @@ mod tests {
                 mouse_move: Box::new(|_, _| {}),
                 mouse_rel: Box::new(|_, _| {}),
                 ready: Box::new(|| {}),
+                on_caps: Box::new(|_| {}),
                 telemetry: Box::new(|_| {}),
             },
         );
@@ -1860,7 +2140,6 @@ mod tests {
             info,
             EncoderOptions {
                 acceleration: Acceleration::Cpu,
-                delta_blocks: false,
                 ..Default::default()
             },
         )
@@ -1904,6 +2183,7 @@ mod tests {
                 mouse_move: Box::new(|_, _| {}),
                 mouse_rel: Box::new(|_, _| {}),
                 ready: Box::new(|| {}),
+                on_caps: Box::new(|_| {}),
                 telemetry: Box::new(|_| {}),
             },
         );
@@ -2025,5 +2305,72 @@ mod tests {
         assert_eq!(decoded.info.height, h);
 
         host.end_session(token);
+        host.close();
+    }
+
+    #[test]
+    fn host_interleaved_fec_and_pyro_padded_uep_fec_over_loopback() {
+        // 1. Verify interleaved RS FEC (stride > 1) when U_HELLO_F_FEC_INTERLEAVED is negotiated.
+        let host = Udp::bind(0).expect("bind host UDP");
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.sock.local_addr().unwrap().port()));
+        let token = 0x99DD_4567u32;
+        host.begin_session(
+            token,
+            Ipv4Addr::LOCALHOST,
+            false,
+            false,
+            Handlers {
+                mouse_move: Box::new(|_, _| {}),
+                mouse_rel: Box::new(|_, _| {}),
+                ready: Box::new(|| {}),
+                on_caps: Box::new(|_| {}),
+                telemetry: Box::new(|_| {}),
+            },
+        );
+        host.start();
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut uro = uulan_core::udp_offload::UdpUro::new(&client);
+
+        let mut hello = Writer::with_capacity(12);
+        hello
+            .udp_header(U_HELLO, U_HELLO_F_FEC | U_HELLO_F_FEC_INTERLEAVED, token)
+            .u32(0);
+        client.send_to(&hello.0, host_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Trigger NACK loss so FecController enables adaptive FEC, then send a 60 KiB frame (~44 frags -> stride=4).
+        host.send_frame_timed(vec![0x22u8; 8_000], true, 1_000, 1_000, 1, token, 100, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut nack = Writer::with_capacity(18);
+        nack.udp_header(U_NACK, 0, token).u32(1).u16(2).u16(0).u16(1);
+        client.send_to(&nack.0, host_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let big_frame: Vec<u8> = (0..60_000).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        host.send_frame_timed(big_frame, true, 2_000, 2_000, 2, token, 100, 0);
+
+        let mut max_stride = 1usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = uro.recv_batch(&client, |_from, pkt| {
+                let mut r = Reader::new(pkt);
+                let (Some(MAGIC), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else {
+                    return;
+                };
+                if tok == token && ty == U_FEC && r.u32() == Some(2) {
+                    let (_, pyro_alf, stride) = fec_flags_decode(flags);
+                    assert!(!pyro_alf);
+                    max_stride = max_stride.max(stride);
+                }
+            });
+            if max_stride >= 4 {
+                break;
+            }
+        }
+        assert!(max_stride >= 2, "expected interleaved FEC stride >= 2, got {max_stride}");
+        host.end_session(token);
+        host.close();
     }
 }

@@ -86,8 +86,8 @@ layout(std430, binding = 6) readonly buffer Payload {
 } payload;
 layout(std430, binding = 7) readonly buffer SlotStatsBuf { SlotStats stats[]; } slot_stats;
 layout(std430, binding = 8) readonly buffer BaseCodes { uint codes[]; } base_codes;
-layout(std430, binding = 9) readonly buffer BlockState { uint state[]; } block_state;
-layout(std430, binding = 10) buffer PrevHash { uvec2 hashes[]; } prev_hash;
+layout(std430, binding = 9) readonly buffer BlockModes { uint modes[]; } block_modes;
+layout(std430, binding = 10) buffer PrevNonzero { uint nz[]; } prev_nonzero;
 
 // 每块 1024 bit 的符号位暂存区（4 块 × 32 字 = 512 B；每 32x32 块最多 1024 个系数符号位）。
 shared uint sign_bank[4][32];
@@ -173,13 +173,13 @@ void main() {
     uint capacity_words = params.params[2];
     uint block_count = params.params[3];
     uint sequence = params.params[4];
-    bool is_delta = params.params[5] != 0u;
+    uint is_tdc_frame = params.params[5];
     bool in_range = block_index < block_count;
-    uint st = in_range ? block_state.state[block_index] : 0u; // 0=SKIP, 1=UPDATE(prev empty), 2=CLEAR, 3=UPDATE(prev nonempty)
-    bool is_update = (st & 1u) != 0u;
-    bool prev_emitted = st >= 2u;
+    uint mode = (in_range && is_tdc_frame != 0u) ? block_modes.modes[block_index] : 0u;
+    uint prev_nz = (in_range && is_tdc_frame != 0u) ? prev_nonzero.nz[block_index] : 0u;
 
     // A) 解析本 8x8 槽位在最终档位 q 下的控制字、位平面字节数与符号位数。
+    //    TDC 帧中 SKIP(2) 与 CLEAR(3) 块强制所有槽位为空。
     uint q = 0u;
     uint raw = 0u;
     uint payload_offset = 0u;
@@ -188,7 +188,7 @@ void main() {
     uint plane_bytes = 0u;
     uint sign_bits = 0u;
     uint slot_live = 0u;
-    if (in_range && is_update) {
+    if (in_range && mode < 2u) {
         uint record = block_index * 16u + slot;
         q = quant.quant[block_index];
         SlotMeta sm = slot_meta.meta[record];
@@ -229,23 +229,18 @@ void main() {
     uint sign_start = sign_scan - sign_bits;      // 本槽位在块符号位流中的起始 bit 偏移
 
     uint sign_bytes = (sign_total + 7u) / 8u;
+    // TDC 帧中显式 CLEAR(mode==3) 或被 RDO 截空且上一帧非零的 Intra(mode==0) 块需发 8B 清零头。
+    bool emit_clear = in_range
+        && (is_tdc_frame != 0u)
+        && (mode == 3u || (mode == 0u && nactive == 0u && prev_nz != 0u));
     // 8 B 块头 + 每 active 槽 3 B（2 B 控制字 + 1 B qscale）+ 位平面 + 符号位，补齐到 32 位字。
-    // - UPDATE 且非空：按实际字节打包；
-    // - CLEAR，或增量帧下 UPDATE 被 RDO 裁空：发 8 B 显式清零头（words=2, ballot=0）防残影；
-    // - SKIP 或全量帧空块：不占码流空间（words=0）。
-    uint raw_bytes = 8u + 3u * nactive + plane_total + sign_bytes;
-    bool pruned_to_empty = in_range && is_update && (nactive == 0u);
-    bool emit_clear = in_range && (st == 2u || (pruned_to_empty && is_delta && prev_emitted));
+    uint raw_bytes = emit_clear ? 8u : (8u + 3u * nactive + plane_total + sign_bytes);
     uint words = 0u;
-    if (in_range && is_update && nactive != 0u) {
-        words = (raw_bytes + 3u) / 4u;
-    } else if (emit_clear) {
+    if (emit_clear) {
         words = 2u;
-    }
-    if (pruned_to_empty && lane_in_cluster == 15u) {
-        // 本块被 RDO 裁空：保留 63-bit 满质量内容指纹，仅把 bit0 (emitted_nonempty) 清回 0，
-        // 避免下一帧静止微弱块重复进入 UPDATE/CLEAR 乒乓循环。
-        prev_hash.hashes[block_index].y &= ~1u;
+    } else if (in_range && nactive != 0u && mode < 2u) {
+        uint w = (raw_bytes + 3u) / 4u;
+        words = (w <= 4095u) ? w : 0u;
     }
 
     // C) 两级全局码流偏移分配：4 个簇的 lane 15 汇总字数到 shared，0 号线程一次性向全局计数器申请，
@@ -282,6 +277,13 @@ void main() {
     }
     if (lane_in_cluster == 15u && in_range) {
         meta.meta[block_index] = BlockMeta(base, words);
+        if (is_tdc_frame == 0u) {
+            prev_nonzero.nz[block_index] = (words != 0u) ? 1u : 0u;
+        } else if (emit_clear) {
+            prev_nonzero.nz[block_index] = 0u;
+        } else if (words != 0u) {
+            prev_nonzero.nz[block_index] = 1u;
+        }
     }
     // 整块为空时不占码流空间；但后面的 barrier 必须由所有线程执行，
     // 所以这里只置标志、不提前 return（子组/工作组屏障分歧是未定义行为）。
@@ -308,11 +310,14 @@ void main() {
     if (work && lane_in_cluster == 15u) {
         if (emit_clear) {
             bitstream32.data[base] = (2u << 16u) | (sequence << 28u);
-            bitstream32.data[base + 1u] = (block_index << 8u);
+            bitstream32.data[base + 1u] = (block_index & 0x007fffffu) << 8u;
         } else {
+            uint tdc_flag = (is_tdc_frame != 0u && mode == 1u) ? (1u << 31u) : 0u;
             bitstream32.data[base] = vote | (words << 16u) | (sequence << 28u);
             bitstream32.data[base + 1u] =
-                modify_quant_code(base_codes.codes[block_index], q) | (block_index << 8u);
+                modify_quant_code(base_codes.codes[block_index], q)
+                | ((block_index & 0x007fffffu) << 8u)
+                | tdc_flag;
             // 块尾补齐到 32 位字的填充字节必须写零：字节直写不会自动补零，
             // 否则会残留上一帧同一位置的数据。
             for (uint p = raw_bytes; p < words * 4u; ++p) {

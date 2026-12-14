@@ -33,12 +33,30 @@
 
 layout(local_size_x = 128) in;
 
+#ifndef COEFF_FMT
+#define COEFF_FMT r16f
+#endif
+#ifndef UPDATE_REF
+#define UPDATE_REF 0
+#endif
+
 layout(std430, binding = 0) readonly buffer Payload32 { uint data[]; } payload32;
 layout(std430, binding = 0) readonly buffer Payload16 { uint16_t data[]; } payload16;
 layout(std430, binding = 0) readonly buffer Payload8 { uint8_t data[]; } payload8;
+#if UPDATE_REF == 1
+struct BlockMeta {
+    uint offset_words;
+    uint payload_words;
+};
+layout(std430, binding = 1) readonly buffer MetaBuf { BlockMeta meta[]; } block_meta;
+#else
 layout(std430, binding = 1) readonly buffer Offsets { uint offsets[]; } offsets;
-// 省略格式限定符（shaderStorageImageWriteWithoutFormat），兼容 R16_SFLOAT 与 R32_SFLOAT 金字塔。
-layout(set = 0, binding = 2) writeonly uniform image2D uCoeff;
+#endif
+// 显式格式限定符（r16f / r32f 双变体），无需 shaderStorageImageReadWithoutFormat 即可原地读写累加。
+layout(set = 0, binding = 2, COEFF_FMT) uniform image2D uCoeff;
+layout(std430, binding = 3) readonly buffer FrameParams {
+    uint is_tdc_frame;
+} frame_params;
 
 layout(push_constant) uniform Registers {
     uint band_width;    // 当前子带像素宽
@@ -87,30 +105,56 @@ void main() {
                 + ivec2(int(slot_x * 8u + base_x), int(slot_y * 8u + base_y));
 
     uint block_index = pc.block32_start + gl_WorkGroupID.y * pc.blocks_x_32 + gl_WorkGroupID.x;
-    uint offset = offsets.offsets[block_index];
-    // 增量帧未变化块哨兵（0xfffffffeu）：零显存写入，原地保留上一帧小波金字塔系数。
-    if (offset == 0xfffffffeu) {
-        return;
-    }
-    uint payload_bytes = offsets.offsets[pc.block_count];
+    bool is_tdc_frame = frame_params.is_tdc_frame != 0u;
 
     // 1) 全组一致校验 8 B 块头：
     //    - word0: [0..15]=16-bit 活跃槽位掩码 ballot, [16..27]=块字数 words, [28..31]=帧序号 sequence；
-    //    - word1: [0..7]=最终 8-bit 量化码 quant_code, [8..31]=block_index；
-    //    缺失块或损坏包直接由 128 线程行优先清零输出后返回（0 barrier）。
-    bool valid = (offset != 0xffffffffu) && (offset + 8u <= payload_bytes);
+    //    - word1: [0..7]=最终 8-bit 量化码 quant_code, [8..30]=23-bit block_index, [31]=is_tdc；
+    //    缺失块或损坏包：关键帧由 128 线程清零输出；TDC 帧直接 return 原地保留上一帧系数。
+    uint offset = 0xffffffffu;
     uint word0 = 0u;
     uint word1 = 0u;
     uint packet_end = 0u;
-    if (valid) {
+    bool valid = false;
+#if UPDATE_REF == 1
+    BlockMeta bm = block_meta.meta[block_index];
+    if (bm.payload_words >= 2u) {
+        offset = bm.offset_words * 4u;
+        word0 = payload32.data[bm.offset_words];
+        word1 = payload32.data[bm.offset_words + 1u];
+        uint words = (word0 >> 16u) & 0xfffu;
+        packet_end = offset + words * 4u;
+        valid = (words >= 2u) && (words <= bm.payload_words) && (((word1 >> 8u) & 0x007fffffu) == block_index);
+    }
+#else
+    offset = offsets.offsets[block_index];
+    uint payload_bytes = offsets.offsets[pc.block_count];
+    if ((offset != 0xffffffffu) && (offset + 8u <= payload_bytes)) {
         word0 = payload32.data[offset >> 2u];
         word1 = payload32.data[(offset + 4u) >> 2u];
         uint words = (word0 >> 16u) & 0xfffu;
         packet_end = offset + words * 4u;
-        valid = (words >= 2u) && (packet_end <= payload_bytes) && ((word1 >> 8u) == block_index);
+        valid = (words >= 2u) && (packet_end <= payload_bytes) && (((word1 >> 8u) & 0x007fffffu) == block_index);
     }
+#endif
 
     if (!valid) {
+        if (!is_tdc_frame) {
+            for (int i = 0; i < 4; ++i) {
+                imageStore(uCoeff, coord + ivec2(i, 0), vec4(0.0));
+            }
+            for (int i = 0; i < 4; ++i) {
+                imageStore(uCoeff, coord + ivec2(i, 1), vec4(0.0));
+            }
+        }
+        return;
+    }
+
+    // 块内区段字节起点：[8 B 块头] [2*N B 控制字] [1*N B qscale] [位平面字节流] [紧致符号位流]。
+    uint ballot = word0 & 0xffffu;
+    bool is_tdc_block = (word1 >> 31u) != 0u;
+    if (ballot == 0u) {
+        // 显式 CLEAR 块（或空 Intra 块）：整块清零。
         for (int i = 0; i < 4; ++i) {
             imageStore(uCoeff, coord + ivec2(i, 0), vec4(0.0));
         }
@@ -119,9 +163,6 @@ void main() {
         }
         return;
     }
-
-    // 块内区段字节起点：[8 B 块头] [2*N B 控制字] [1*N B qscale] [位平面字节流] [紧致符号位流]。
-    uint ballot = word0 & 0xffffu;
     uint quant_code = word1 & 0xffu;
     float base_quant = decode_quant(quant_code);
     uint num_active = uint(bitCount(ballot));
@@ -259,12 +300,24 @@ void main() {
     }
 
     // 6) 行优先写出紧邻 4x2 共 8 个系数（与 quant.comp `.wxzy` 顺序镜像对应，越界像素由 Vulkan imageStore 规范静默丢弃）。
-    imageStore(uCoeff, coord + ivec2(0, 0), vec4(v0.x));
-    imageStore(uCoeff, coord + ivec2(1, 0), vec4(v0.z));
-    imageStore(uCoeff, coord + ivec2(2, 0), vec4(v1.x));
-    imageStore(uCoeff, coord + ivec2(3, 0), vec4(v1.z));
-    imageStore(uCoeff, coord + ivec2(0, 1), vec4(v0.y));
-    imageStore(uCoeff, coord + ivec2(1, 1), vec4(v0.w));
-    imageStore(uCoeff, coord + ivec2(2, 1), vec4(v1.y));
-    imageStore(uCoeff, coord + ivec2(3, 1), vec4(v1.w));
+    //    TDC 残差块执行原地累加（零残差跳过读写）；Intra 块直接覆写全部 8 个系数（含清零未激活位）。
+    if (is_tdc_frame && is_tdc_block) {
+        if (v0.x != 0.0) { ivec2 p = coord + ivec2(0, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.x)); }
+        if (v0.z != 0.0) { ivec2 p = coord + ivec2(1, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.z)); }
+        if (v1.x != 0.0) { ivec2 p = coord + ivec2(2, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.x)); }
+        if (v1.z != 0.0) { ivec2 p = coord + ivec2(3, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.z)); }
+        if (v0.y != 0.0) { ivec2 p = coord + ivec2(0, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.y)); }
+        if (v0.w != 0.0) { ivec2 p = coord + ivec2(1, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.w)); }
+        if (v1.y != 0.0) { ivec2 p = coord + ivec2(2, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.y)); }
+        if (v1.w != 0.0) { ivec2 p = coord + ivec2(3, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.w)); }
+    } else {
+        imageStore(uCoeff, coord + ivec2(0, 0), vec4(v0.x));
+        imageStore(uCoeff, coord + ivec2(1, 0), vec4(v0.z));
+        imageStore(uCoeff, coord + ivec2(2, 0), vec4(v1.x));
+        imageStore(uCoeff, coord + ivec2(3, 0), vec4(v1.z));
+        imageStore(uCoeff, coord + ivec2(0, 1), vec4(v0.y));
+        imageStore(uCoeff, coord + ivec2(1, 1), vec4(v0.w));
+        imageStore(uCoeff, coord + ivec2(2, 1), vec4(v1.y));
+        imageStore(uCoeff, coord + ivec2(3, 1), vec4(v1.w));
+    }
 }

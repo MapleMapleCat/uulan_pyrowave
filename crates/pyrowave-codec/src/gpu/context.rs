@@ -35,8 +35,6 @@ pub(crate) enum PipelineKind {
     DwtDc(Precision),
     /// 8x8 量化 + RD。
     Quant,
-    /// GPU 32x32 块级增量判脏。
-    BlockDiff,
     /// 二维逆 DWT（中间层级，写回上一级 LL）。
     Idwt(Precision),
     /// 二维逆 DWT（末级输出：加回 `+0.5` + clamp `[0, 1]` + 硬件裁剪）。
@@ -49,8 +47,14 @@ pub(crate) enum PipelineKind {
     RdoResolve,
     /// GPU 熵打包。
     Pack,
-    /// GPU 码流解析 + 反量化。
-    Dequant,
+    /// GPU 码流解析 + 反量化（`R16_SFLOAT` 存储图像变体）。
+    DequantR16f,
+    /// GPU 码流解析 + 反量化（`R32_SFLOAT` 存储图像变体）。
+    DequantR32f,
+    /// GPU 编码端 TDC 参考金字塔闭环更新（`R16_SFLOAT` 存储图像变体）。
+    UpdateRefR16f,
+    /// GPU 编码端 TDC 参考金字塔闭环更新（`R32_SFLOAT` 存储图像变体）。
+    UpdateRefR32f,
     /// GPU 解码端 Cb/Cr → 交错 NV12 UV 打包。
     Nv12Uv,
     /// GPU 解码端 Y/Cb/Cr (BT.709 Limited) → 单平面 RGBA8 输出。
@@ -68,8 +72,6 @@ pub(crate) struct Pipelines {
     pub(crate) dwt_dc: [vk::Pipeline; 3],
     /// 8×8 自适应量化与 RD 统计管线。
     pub(crate) quant: vk::Pipeline,
-    /// GPU 32×32 块级增量判脏管线。
-    pub(crate) block_diff: vk::Pipeline,
     /// 逆 DWT（中间层级，写回上一级 LL），按 `Precision` 索引。
     pub(crate) idwt: [vk::Pipeline; 3],
     /// 逆 DWT（末级输出：融合 `+0.5` DC 恢复、`[0, 1]` 钳位与裁剪），按 `Precision` 索引。
@@ -82,8 +84,14 @@ pub(crate) struct Pipelines {
     pub(crate) rdo_resolve: vk::Pipeline,
     /// GPU 熵打包管线。
     pub(crate) pack: vk::Pipeline,
-    /// GPU 解码端熵解包与反量化管线。
-    pub(crate) dequant: vk::Pipeline,
+    /// GPU 解码端熵解包与反量化管线（`R16_SFLOAT`）。
+    pub(crate) dequant_r16f: vk::Pipeline,
+    /// GPU 解码端熵解包与反量化管线（`R32_SFLOAT`）。
+    pub(crate) dequant_r32f: vk::Pipeline,
+    /// GPU 编码端 TDC 参考金字塔更新管线（`R16_SFLOAT`）。
+    pub(crate) update_ref_r16f: vk::Pipeline,
+    /// GPU 编码端 TDC 参考金字塔更新管线（`R32_SFLOAT`）。
+    pub(crate) update_ref_r32f: vk::Pipeline,
     /// GPU 解码端 Cb/Cr → NV12 UV 交织打包管线。
     pub(crate) nv12_uv: vk::Pipeline,
     /// GPU 解码端 Y/Cb/Cr → RGBA8 输出管线。
@@ -97,21 +105,23 @@ impl Pipelines {
             dwt: [vk::Pipeline::null(); 3],
             dwt_dc: [vk::Pipeline::null(); 3],
             quant: vk::Pipeline::null(),
-            block_diff: vk::Pipeline::null(),
             idwt: [vk::Pipeline::null(); 3],
             idwt_final: [vk::Pipeline::null(); 3],
             rdo_analyze: vk::Pipeline::null(),
             rdo_finalize: vk::Pipeline::null(),
             rdo_resolve: vk::Pipeline::null(),
             pack: vk::Pipeline::null(),
-            dequant: vk::Pipeline::null(),
+            dequant_r16f: vk::Pipeline::null(),
+            dequant_r32f: vk::Pipeline::null(),
+            update_ref_r16f: vk::Pipeline::null(),
+            update_ref_r32f: vk::Pipeline::null(),
             nv12_uv: vk::Pipeline::null(),
             ycbcr_to_rgba: vk::Pipeline::null(),
         }
     }
 
     /// 全部管线句柄，供 Drop 统一销毁。
-    fn all(&self) -> [vk::Pipeline; 21] {
+    fn all(&self) -> [vk::Pipeline; 23] {
         [
             self.dwt[0],
             self.dwt[1],
@@ -120,7 +130,6 @@ impl Pipelines {
             self.dwt_dc[1],
             self.dwt_dc[2],
             self.quant,
-            self.block_diff,
             self.idwt[0],
             self.idwt[1],
             self.idwt[2],
@@ -131,7 +140,10 @@ impl Pipelines {
             self.rdo_finalize,
             self.rdo_resolve,
             self.pack,
-            self.dequant,
+            self.dequant_r16f,
+            self.dequant_r32f,
+            self.update_ref_r16f,
+            self.update_ref_r32f,
             self.nv12_uv,
             self.ycbcr_to_rgba,
         ]
@@ -151,14 +163,16 @@ impl Pipelines {
             PipelineKind::Dwt(p) => pick(self.dwt, p),
             PipelineKind::DwtDc(p) => pick(self.dwt_dc, p),
             PipelineKind::Quant => self.quant,
-            PipelineKind::BlockDiff => self.block_diff,
             PipelineKind::Idwt(p) => pick(self.idwt, p),
             PipelineKind::IdwtFinal(p) => pick(self.idwt_final, p),
             PipelineKind::RdoAnalyze => self.rdo_analyze,
             PipelineKind::RdoFinalize => self.rdo_finalize,
             PipelineKind::RdoResolve => self.rdo_resolve,
             PipelineKind::Pack => self.pack,
-            PipelineKind::Dequant => self.dequant,
+            PipelineKind::DequantR16f => self.dequant_r16f,
+            PipelineKind::DequantR32f => self.dequant_r32f,
+            PipelineKind::UpdateRefR16f => self.update_ref_r16f,
+            PipelineKind::UpdateRefR32f => self.update_ref_r32f,
             PipelineKind::Nv12Uv => self.nv12_uv,
             PipelineKind::YcbcrToRgba => self.ycbcr_to_rgba,
         }
@@ -893,7 +907,7 @@ impl GpuContext {
         let _ = std::fs::create_dir_all(&out_dir);
         println!("[probe] 内部表示目录: {}", out_dir.display());
         self.probe_original_pack(probe, &out_dir);
-        let stages: [(&str, vk::Pipeline); 18] = [
+        let stages: [(&str, vk::Pipeline); 21] = [
             ("dwt_fp16", self.pipelines.dwt[0]),
             ("dwt_mixed", self.pipelines.dwt[1]),
             ("dwt_fp32", self.pipelines.dwt[2]),
@@ -911,7 +925,10 @@ impl GpuContext {
             ("rdo_finalize", self.pipelines.rdo_finalize),
             ("rdo_resolve", self.pipelines.rdo_resolve),
             ("pack", self.pipelines.pack),
-            ("dequant", self.pipelines.dequant),
+            ("dequant_r16f", self.pipelines.dequant_r16f),
+            ("dequant_r32f", self.pipelines.dequant_r32f),
+            ("update_ref_r16f", self.pipelines.update_ref_r16f),
+            ("update_ref_r32f", self.pipelines.update_ref_r32f),
         ];
         for (label, pipeline) in stages {
             if pipeline == vk::Pipeline::null() {
@@ -1963,8 +1980,13 @@ impl GpuContext {
         self.dwt_pipeline_layout =
             self.create_pipeline_layout(self.dwt_set_layout, 32)?;
 
-        // Quant: binding 0 = sampler, binding 1..=3 = storage buffer + 48 B push constant
+        // Quant: binding 0 = uBand sampler, 1..=3 = storage buffer,
+        //        binding 4 = uRefBand sampler, 5..=7 = block_modes / prev_nonzero / tdc_params + 48 B push constant
         self.quant_set_layout = self.create_typed_set_layout(&[
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
@@ -1973,16 +1995,17 @@ impl GpuContext {
         self.quant_pipeline_layout =
             self.create_pipeline_layout(self.quant_set_layout, 48)?;
 
-        // Dequant: binding 0..=1 = storage buffer, binding 2 = storage image + 32 B push constant
+        // Dequant / UpdateRef: binding 0..=1 = storage buffer, binding 2 = storage image, binding 3 = frame_params + 32 B push constant
         self.dequant_set_layout = self.create_typed_set_layout(&[
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::STORAGE_BUFFER,
         ])?;
         self.dequant_pipeline_layout =
             self.create_pipeline_layout(self.dequant_set_layout, 32)?;
 
-        // BlockDiff / RDO / Pack: 11 槽 storage buffer + 16 B push constant
+        // RDO / Pack: 11 槽 storage buffer（0..=8 原槽位 + 9=block_modes + 10=prev_nonzero）+ 16 B push constant
         let wide_types = [vk::DescriptorType::STORAGE_BUFFER; 11];
         self.wide_set_layout = self.create_typed_set_layout(&wide_types)?;
         self.wide_pipeline_layout =
@@ -2147,23 +2170,6 @@ impl GpuContext {
         unsafe { self.device.destroy_shader_module(quant_module, None) };
         result?;
 
-        let diff_module = self.create_module(
-            &shaders::to_words(shaders::BLOCK_DIFF_SPV),
-            "block_diff.spv",
-        )?;
-        let diff_res: Result<()> = (|| {
-            self.pipelines.block_diff = self.create_pipeline_full(
-                diff_module,
-                "main",
-                wide,
-                self.subgroup_size_16.then_some(16),
-                None,
-            )?;
-            Ok(())
-        })();
-        unsafe { self.device.destroy_shader_module(diff_module, None) };
-        diff_res?;
-
         let analyze_module = self.create_module(
             &shaders::to_words(shaders::RDO_ANALYZE_SPV),
             "rdo_analyze.spv",
@@ -2235,17 +2241,26 @@ impl GpuContext {
         unsafe { self.device.destroy_shader_module(pack_module, None) };
         result?;
 
-        let dequant_module =
-            self.create_module(&shaders::to_words(shaders::DEQUANT_SPV), "dequant.spv")?;
-        let result: Result<()> = (|| {
-            // 与原版 `set_subgroup_size_log2(true, 4, 7)` 对齐：启用 ALLOW_VARYING_SUBGROUP_SIZE，
-            // 让驱动按寄存器压力自动选最优宽度（Arc 130T 自动选 0-scratch 的 SIMD16）。
-            self.pipelines.dequant =
-                self.create_pipeline_full(dequant_module, "main", dequant_layout, None, None)?;
-            Ok(())
-        })();
-        unsafe { self.device.destroy_shader_module(dequant_module, None) };
-        result?;
+        let (dq16, dq32, up16, up32) = {
+            let build_dequant = |spv: &[u8], name: &str| -> Result<vk::Pipeline> {
+                let module = self.create_module(&shaders::to_words(spv), name)?;
+                // 与原版 `set_subgroup_size_log2(true, 4, 7)` 对齐：启用 ALLOW_VARYING_SUBGROUP_SIZE，
+                // 让驱动按寄存器压力自动选最优宽度（Arc 130T 自动选 0-scratch 的 SIMD16）。
+                let res = self.create_pipeline_full(module, "main", dequant_layout, None, None);
+                unsafe { self.device.destroy_shader_module(module, None) };
+                res
+            };
+            (
+                build_dequant(shaders::DEQUANT_R16F_SPV, "dequant_r16f.spv")?,
+                build_dequant(shaders::DEQUANT_R32F_SPV, "dequant_r32f.spv")?,
+                build_dequant(shaders::UPDATE_REF_R16F_SPV, "update_ref_r16f.spv")?,
+                build_dequant(shaders::UPDATE_REF_R32F_SPV, "update_ref_r32f.spv")?,
+            )
+        };
+        self.pipelines.dequant_r16f = dq16;
+        self.pipelines.dequant_r32f = dq32;
+        self.pipelines.update_ref_r16f = up16;
+        self.pipelines.update_ref_r32f = up32;
 
         self.scaler_module =
             self.create_module(&shaders::to_words(shaders::SCALER_SPV), "scaler.spv")?;

@@ -305,15 +305,16 @@ impl Settings {
         let (w, h) = self.resolution.request();
         let size = self.resolution.estimate(native);
         let hevc = self.use_hevc(size, hevc_available);
+        let pyrowave = self.codec.is_pyrowave();
         Params {
             width: w,
             height: h,
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            pyrowave: self.codec.is_pyrowave(),
+            pyrowave,
             pyrowave_gpu: self.codec == CodecPref::PyroWaveGpu,
-            chroma_444: self.chroma_444 && hevc,
+            chroma_444: self.chroma_444 && (hevc || pyrowave),
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -667,6 +668,13 @@ mod tests {
         // to_params forwards chroma_444 when HEVC is used.
         let p = s.to_params("123456", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
+        // PyroWave (CPU and GPU) forwards chroma_444 even without HEVC hardware support.
+        s.codec = CodecPref::PyroWave;
+        let p_pw = s.to_params("123456", 0, Some((1920, 1080)), false);
+        assert!(p_pw.pyrowave && !p_pw.pyrowave_gpu && !p_pw.hevc && p_pw.chroma_444);
+        s.codec = CodecPref::PyroWaveGpu;
+        let p_pw_gpu = s.to_params("123456", 0, Some((1920, 1080)), false);
+        assert!(p_pw_gpu.pyrowave && p_pw_gpu.pyrowave_gpu && !p_pw_gpu.hevc && p_pw_gpu.chroma_444);
     }
 
     #[test]

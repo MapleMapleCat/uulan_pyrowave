@@ -135,8 +135,6 @@ pub struct GpuEncoded<'a> {
     pub meta: &'a [GpuBlockMeta],
     /// 本帧实际写入的压缩码流字节数（`counter[0] * 4`）。
     pub used_bytes: usize,
-    /// 本帧是否为 32×32 块级增量帧（`false` = 全量关键帧 `I-Full`，`true` = 增量帧 `P-Delta`）。
-    pub delta: bool,
 }
 
 /// 编码输入模式（决定首级 DWT 绑定的描述符集与是否重录静态 Compute 命令缓冲）。
@@ -148,6 +146,33 @@ enum InputMode {
     Nv12,
     /// 外部 GPU 纹理零拷贝或前置 `GpuScaler` 输出视图（每帧动态绑定并重录命令缓冲）。
     External,
+}
+
+/// 单帧 GPU TDC 控制参数（由 [`crate::encoder::Encoder`] 在每帧提交前设置）。
+#[derive(Clone, Copy, Debug)]
+pub struct GpuTdcFrame {
+    /// 是否维护编码端闭环参考金字塔（TDC 启用时关键帧与 TDC 帧均为 `true`；纯帧内 v1 为 `false`）。
+    pub track_ref: bool,
+    /// 本帧是否为 TDC 帧（`false` = 全量关键帧，`true` = TDC 帧）。
+    pub is_tdc: bool,
+    /// 滚动 Intra 刷新起始块索引（含）。
+    pub refresh_start: u32,
+    /// 滚动 Intra 刷新结束块索引（不含）。
+    pub refresh_end: u32,
+    /// L2 能量门控滞回系数（默认 `0.95`）。
+    pub hysteresis: f32,
+}
+
+impl Default for GpuTdcFrame {
+    fn default() -> Self {
+        Self {
+            track_ref: false,
+            is_tdc: false,
+            refresh_start: 0,
+            refresh_end: 0,
+            hysteresis: 0.95,
+        }
+    }
 }
 
 /// 单个帧上下文的私有缓冲、图像与命令/同步对象。
@@ -179,12 +204,18 @@ struct EncodeContext {
     /// RDO 动态目标字数（设备本地 + 上传 staging；静态几何参数走 Push Constants）。
     rdo_params: GpuBuffer,
     rdo_params_upload: GpuBuffer,
+    /// TDC 动态帧参数（`[is_tdc_frame, refresh_start, refresh_end, hysteresis_bits]`，设备本地 + 上传 staging）。
+    tdc_params: GpuBuffer,
+    tdc_params_upload: GpuBuffer,
     /// 本上下文专用的首级 DWT 描述符集（planar / nv12 / external）。
     dwt_planar_sets: [vk::DescriptorSet; 3],
     dwt_nv12_sets: Option<[vk::DescriptorSet; 3]>,
     dwt_ext_sets: [vk::DescriptorSet; 3],
-    /// 本上下文专用的 BlockDiff、RDO 与 Pack 描述符集。
-    diff_set: vk::DescriptorSet,
+    /// 本上下文专用的 31 个子带 Quant 描述符集（绑定本上下文 `tdc_params`）。
+    quant_sets: Vec<vk::DescriptorSet>,
+    /// 本上下文专用的 31 个子带 `update_ref` 描述符集（读本上下文 `bitstream`/`meta`/`tdc_params` 写共享 `ref_pyramid`）。
+    update_ref_sets: Vec<vk::DescriptorSet>,
+    /// 本上下文专用的 RDO 与 Pack 描述符集。
     rdo_set: vk::DescriptorSet,
     pack_set: vk::DescriptorSet,
     /// AsyncTransfer 上传命令池与命令缓冲。
@@ -200,14 +231,12 @@ struct EncodeContext {
     fence: vk::Fence,
     /// 本帧上下文的时间戳查询池。
     query_pool: Option<vk::QueryPool>,
-    /// 当前静态录制的 `compute_cmd` 对应的输入模式；None 表示需重录。
-    recorded_mode: Option<InputMode>,
+    /// 当前静态录制的 `compute_cmd` 对应的 `(输入模式, track_ref)`；None 表示需重录。
+    recorded_mode: Option<(InputMode, bool)>,
     /// 当前上下文是否有未完成的在途提交。
     in_flight: bool,
     /// 最近一次提交时配对拷贝的码流上限字节数（用于 `complete_encode` 判断是否需要补拷）。
     last_copy_bytes: u64,
-    /// 最近一次提交是否为块级增量帧。
-    last_is_delta: bool,
     /// 本上下文最近一次完成帧的 GPU 时间戳采样（槽位 0=起点，1=DWT，2=Quant，3=RDO，4=Pack，5=终点）。
     last_timestamps: [u64; 8],
     /// 本上下文最近一次完成帧的纯 GPU 计算耗时（微秒，对应 `timestamps[5] - timestamps[0]`）。
@@ -262,16 +291,18 @@ struct StaticOp {
 /// `StaticOp` 录制时如何选择绑定的描述符集。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpSlot {
-    /// 绑定跨帧上下文共享的静态描述符集（非首级 DWT 与全部 Quant 子带）。
+    /// 绑定跨帧上下文共享的静态描述符集（非首级 DWT）。
     Shared,
     /// 绑定当前帧上下文指定分量（0=Y、1=Cb、2=Cr）的首级 DWT 描述符集（按 `InputMode` 分发）。
     FirstLevelDwt(usize),
-    /// 绑定当前帧上下文的 BlockDiff 描述符集（满质量块哈希判脏）。
-    Diff,
+    /// 绑定当前帧上下文指定子带的 Quant 描述符集（接入本上下文 `tdc_params`）。
+    Quant(usize),
     /// 绑定当前帧上下文的 RDO 描述符集（接入本上下文的 `rdo_params` 动态目标字数）。
     Rdo,
     /// 绑定当前帧上下文的 Pack 描述符集（写出到本上下文的 `bitstream`/`meta`/`counter`）。
     Pack,
+    /// 绑定当前帧上下文指定子带的 `update_ref` 描述符集（闭环反量化更新 `ref_pyramid`）。
+    UpdateRef(usize),
 }
 
 /// GPU 编码工作区（支持 4:2:0 NV12 直通、双帧上下文、AsyncTransfer 与外部 GPU 零拷贝）。
@@ -281,6 +312,14 @@ pub struct GpuEncoder {
     ws: Workspace,
     /// 5 级 × 12 层 2D Tiled 小波金字塔（双上下文在 Compute 队列上按序复用）。
     pyramid: WaveletPyramid,
+    /// TDC 持久化闭环参考小波金字塔（与 `pyramid` 同精度档位，保存上一帧重建系数 `Ŵ_{t-1}`）。
+    ref_pyramid: WaveletPyramid,
+    /// 每 32×32 块本帧选定的 TDC 模式（`0=INTRA, 1=TDC, 2=SKIP, 3=CLEAR`）。
+    block_modes: GpuBuffer,
+    /// 每 32×32 块在上一帧参考金字塔中是否非零（跨帧持久化，`pack.comp` 原地更新）。
+    prev_nonzero: GpuBuffer,
+    /// 下一帧提交使用的 TDC 参数（默认关闭，保持向后兼容）。
+    next_tdc: GpuTdcFrame,
     /// 8x8 槽位元数据（8 B/槽，共 `block_count * 16` 槽）。
     slot_meta: GpuBuffer,
     /// 8x8 槽位融合统计块（64 B/槽：`u32[16]`，单缓存行对齐）。
@@ -295,14 +334,10 @@ pub struct GpuEncoder {
     rdo_ops: GpuBuffer,
     /// 2048 个 `(bucket, subdivision)` 格子的节省量直方图及 `rdo_finalize` 原地前缀和。
     bucket: GpuBuffer,
-    /// 满质量（`q = 0`）下整帧编码的 payload 总字数与脏块计数（`[consumed_words, dirty_blocks, clear_blocks, 0]`）。
+    /// 满质量（`q = 0`）下整帧编码的 payload 总字数（`consumed[0]`）。
     consumed: GpuBuffer,
     /// RDO 求解出的每 32×32 块最终量化档位 `q`（`block_count * 4 B`）。
     quant: GpuBuffer,
-    /// 跨帧持久化的每 32×32 块 64-bit 满质量哈希（`block_count * 8 B`，全 0 表示空块）。
-    prev_hash: GpuBuffer,
-    /// 本帧每 32×32 块的增量状态（`block_count * 4 B`：`0=SKIP, 1=UPDATE, 2=CLEAR`）。
-    block_state: GpuBuffer,
     /// 双帧上下文（索引 `0` 与 `1`）。
     contexts: [EncodeContext; FRAME_CONTEXTS],
     /// 当前活跃上下文索引（默认 0，供 `set_frame_context` 切换）。
@@ -327,14 +362,6 @@ pub struct GpuEncoder {
     last_timestamps: [u64; 8],
     /// 分阶段提交中途出错时置位，指示 `Drop` 兜底调用带锁 `wait_idle()`。
     needs_device_wait: bool,
-    /// 是否启用 32×32 块级增量编码。
-    delta_mode: bool,
-    /// 是否已经发出过至少一帧全量参考帧（`false` 时下一帧强制全量 `I-Full`）。
-    has_reference: bool,
-    /// 后台滚动刷新周期（帧数；0 表示关闭）。
-    intra_refresh_frames: u32,
-    /// 滚动刷新游标（块索引）。
-    refresh_cursor: u32,
 }
 
 impl Drop for GpuEncoder {
@@ -406,6 +433,19 @@ impl GpuEncoder {
 
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let pyramid = WaveletPyramid::new(ctx.clone(), geometry, precision)?;
+        let ref_pyramid = WaveletPyramid::new(ctx.clone(), geometry, precision)?;
+        let block_modes = GpuBuffer::new(
+            ctx.clone(),
+            block_count as u64 * 4,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            false,
+        )?;
+        let prev_nonzero = GpuBuffer::new(
+            ctx.clone(),
+            block_count as u64 * 4,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            false,
+        )?;
 
         let slot_meta = GpuBuffer::new(
             ctx.clone(),
@@ -476,26 +516,12 @@ impl GpuEncoder {
             usage | vk::BufferUsageFlags::TRANSFER_DST,
             false,
         )?;
-        let prev_hash_bytes = (block_count as u64 * 8).max(8);
-        let prev_hash = GpuBuffer::new(
-            ctx.clone(),
-            prev_hash_bytes,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            false,
-        )?;
-        let block_state_bytes = (block_count as u64 * 4).max(4);
-        let block_state = GpuBuffer::new(
-            ctx.clone(),
-            block_state_bytes,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            false,
-        )?;
 
         let shamt = geometry.block_index_shamt;
         let per_subdivision = geometry.block_count_per_subdivision;
         let blocks_aligned = geometry.blocks_aligned;
 
-        // 统计总描述符集容量：共享 DWT(后续层) + 共享 Quant + 双上下文各自 (planar3 + nv12_3 + ext3 + diff + rdo + pack)。
+        // 统计总描述符集容量：共享 DWT(后续层) + 共享 Quant + 双上下文各自 (planar3 + nv12_3 + ext3 + rdo + pack)。
         let mut shared_dwt_count = 0u32;
         for level in 0..DECOMPOSITION_LEVELS {
             for component in 0..3 {
@@ -505,26 +531,23 @@ impl GpuEncoder {
                 }
             }
         }
-        let shared_quant_count = geometry.bands.len() as u32;
+        let band_count = geometry.bands.len() as u32;
         let per_ctx_dwt = if is_420 { 9 } else { 6 };
         let total_sets = shared_dwt_count
-            + shared_quant_count
-            + FRAME_CONTEXTS as u32 * (per_ctx_dwt + 3);
+            + FRAME_CONTEXTS as u32 * (per_ctx_dwt + 2 + 2 * band_count);
 
         let mut ws = Workspace::new(ctx.clone(), total_sets)?;
         pyramid.transition_to_general_once(&mut ws)?;
+        ref_pyramid.transition_to_general_once(&mut ws)?;
         ws.fill_once(slot_meta.buffer, slot_meta_bytes, 0)?;
         ws.fill_once(slot_stats.buffer, slot_stats_bytes, 0)?;
-        ws.fill_once(prev_hash.buffer, prev_hash_bytes, 0)?;
-        ws.fill_once(block_state.buffer, block_state_bytes, 0)?;
+        ws.fill_once(block_modes.buffer, block_count as u64 * 4, 0)?;
+        ws.fill_once(prev_nonzero.buffer, block_count as u64 * 4, 0)?;
         ws.copy_once(base_code_staging.buffer, base_codes.buffer, base_code_bytes)?;
 
-        // 分配共享 DWT/Quant 描述符集并构建静态 op 列表。
+        // 分配共享 DWT 描述符集并构建静态 op 列表。
         let mut shared_dwt_sets = ws
             .allocate_sets_layout(ctx.dwt_set_layout(), shared_dwt_count)?
-            .into_iter();
-        let mut shared_quant_sets = ws
-            .allocate_sets_layout(ctx.quant_set_layout(), shared_quant_count)?
             .into_iter();
 
         let perf_stage = match std::env::var("UULAN_PERF_STAGE").as_deref() {
@@ -623,7 +646,7 @@ impl GpuEncoder {
         //    - 仅首条 Quant 前设 `barrier_before` + `wait_transfer_before`，一次性汇合 DWT (COMPUTE)
         //      与首级 DWT 前发射的共享清零/参数拷贝 (TRANSFER)。
         let mut first_quant = true;
-        for band in geometry.bands.iter().rev() {
+        for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
             let quant_resolution = effective_quant_resolution_for_precision(
                 band.level,
                 band.component,
@@ -640,14 +663,6 @@ impl GpuEncoder {
             let blocks_x32 = band.width.div_ceil(32);
             let blocks_y32 = band.height.div_ceil(32);
 
-            // `quant.comp` Push Constants（40 B）：
-            // [0..2] `bw`, `bh`（子带宽高）
-            // [2..4] `bx8`, `by8`（子带按 8×8 槽位计的行列数）
-            // [4]    `bx32`（每行 32×32 块数）
-            // [5]    `block32_start`（本子带在全帧块表中的起始块号）
-            // [6]    `quant_resolution`（f32，频带基础量化分辨率）
-            // [7]    `rdo_scale`（f32，CSF 感知失真权重 / 256）
-            // [8..10]`inv_res`（vec2，`1.0 / bw`, `1.0 / bh`）
             let mut pc = [0u32; 12];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
@@ -660,18 +675,11 @@ impl GpuEncoder {
             pc[8] = (1.0f32 / band.width as f32).to_bits();
             pc[9] = (1.0f32 / band.height as f32).to_bits();
 
-            let set = shared_quant_sets.next().expect("shared quant set");
-            ws.bind_quant_set(
-                set,
-                ctx.border_sampler(),
-                pyramid.band_views[band.component][band.level][band.band].view,
-                &[slot_meta.buffer, payload.buffer, slot_stats.buffer],
-            );
             static_ops.push(StaticOp {
                 kind: PipelineKind::Quant,
                 layout: ctx.quant_pipeline_layout(),
-                shared_set: set,
-                slot: OpSlot::Shared,
+                shared_set: vk::DescriptorSet::null(),
+                slot: OpSlot::Quant(band_idx),
                 groups: [blocks_x32 as u32, blocks_y32 as u32, 1],
                 push_constants: pc,
                 push_bytes: 40,
@@ -682,24 +690,6 @@ impl GpuEncoder {
             });
             first_quant = false;
         }
-
-        // 2.5) 32×32 块级增量判脏（`block_diff.comp`，绑定上下文 `diff_set`）：
-        //      计算满质量 q=0 块哈希并与 `prev_hash` 比对，产出 `block_state` 与 `consumed[1..=2]`。
-        let mut diff_pc = [0u32; 12];
-        diff_pc[0] = block_count as u32;
-        static_ops.push(StaticOp {
-            kind: PipelineKind::BlockDiff,
-            layout: ctx.wide_pipeline_layout(),
-            shared_set: vk::DescriptorSet::null(),
-            slot: OpSlot::Diff,
-            groups: [(block_count.div_ceil(4).max(1)) as u32, 1, 1],
-            push_constants: diff_pc,
-            push_bytes: 16,
-            barrier_before: true,
-            wait_transfer_before: false,
-            timestamp: 0,
-            perf: false,
-        });
 
         // 3) GPU RDO 三阶段（绑定当前上下文 `rdo_set`，每阶段之间均插 `COMPUTE_SHADER` 屏障）：
         //    - `rdo_analyze.comp`：`block_count` 个 64 线程 WG，读 `slot_stats` 写 `rdo_ops`/`bucket`/`consumed`；
@@ -768,6 +758,39 @@ impl GpuEncoder {
             timestamp: 0,
             perf: tag_perf(PipelineKind::Pack),
         });
+
+        // 5) TDC 闭环参考金字塔更新（仅在 `track_ref == true` 时录制执行）：
+        //    与解码端 `dequant.comp` 同源反量化，按 RDO 最终打包结果原地更新 `ref_pyramid`。
+        let mut first_upd = true;
+        for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
+            let blocks_x_32 = band.width.div_ceil(32).max(1) as u32;
+            let blocks_y_32 = band.height.div_ceil(32).max(1) as u32;
+            let mut pc = [0u32; 12];
+            pc[0] = band.width as u32;
+            pc[1] = band.height as u32;
+            pc[2] = band.block32_start;
+            pc[3] = blocks_x_32;
+            pc[4] = block_count as u32;
+            let kind = if ref_pyramid.level_is_f16(band.level) {
+                PipelineKind::UpdateRefR16f
+            } else {
+                PipelineKind::UpdateRefR32f
+            };
+            static_ops.push(StaticOp {
+                kind,
+                layout: ctx.dequant_pipeline_layout(),
+                shared_set: vk::DescriptorSet::null(),
+                slot: OpSlot::UpdateRef(band_idx),
+                groups: [blocks_x_32, blocks_y_32, 1],
+                push_constants: pc,
+                push_bytes: 20,
+                barrier_before: first_upd,
+                wait_transfer_before: false,
+                timestamp: 0,
+                perf: false,
+            });
+            first_upd = false;
+        }
 
         // 阶段时间戳标记：DWT(1) / Quant(2) / RDO(3) / Pack(4)。
         if let Some(op) = static_ops
@@ -980,7 +1003,7 @@ impl GpuEncoder {
                 0,
                 &[0, 0, bitstream_words, block_count as u32, 0, 0, 0, 0],
             );
-            // `rdo_params` 16 B（4×u32）布局：`[target_words, is_delta, refresh_start, refresh_end]`（每帧动态更新）。
+            // `rdo_params` 16 B（`[target_words, 0, 0, 0]`，每帧动态更新）。
             let rdo_params = GpuBuffer::new(
                 ctx.clone(),
                 16,
@@ -990,6 +1013,16 @@ impl GpuEncoder {
             let rdo_params_upload =
                 GpuBuffer::new(ctx.clone(), 16, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             rdo_params_upload.write_u32s(0, &[0, 0, 0, 0]);
+            // `tdc_params` 16 B（`[is_tdc_frame, refresh_start, refresh_end, hysteresis_bits]`）。
+            let tdc_params = GpuBuffer::new(
+                ctx.clone(),
+                16,
+                usage | vk::BufferUsageFlags::TRANSFER_DST,
+                false,
+            )?;
+            let tdc_params_upload =
+                GpuBuffer::new(ctx.clone(), 16, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+            tdc_params_upload.write_u32s(0, &[0, 0, 0, 0.95f32.to_bits()]);
 
             let planar_alloc = ws.allocate_sets_layout(ctx.dwt_set_layout(), 3)?;
             let dwt_planar_sets = [planar_alloc[0], planar_alloc[1], planar_alloc[2]];
@@ -1028,37 +1061,33 @@ impl GpuEncoder {
             let ext_alloc = ws.allocate_sets_layout(ctx.dwt_set_layout(), 3)?;
             let dwt_ext_sets = [ext_alloc[0], ext_alloc[1], ext_alloc[2]];
 
+            // 本上下文专用的 31 个子带 Quant 与 UpdateRef 描述符集。
+            let quant_sets = ws.allocate_sets_layout(ctx.quant_set_layout(), band_count)?;
+            let update_ref_sets = ws.allocate_sets_layout(ctx.dequant_set_layout(), band_count)?;
+            for (band_idx, band) in geometry.bands.iter().enumerate() {
+                ws.bind_quant_set(
+                    quant_sets[band_idx],
+                    ctx.border_sampler(),
+                    pyramid.band_views[band.component][band.level][band.band].view,
+                    ref_pyramid.band_views[band.component][band.level][band.band].view,
+                    &[slot_meta.buffer, payload.buffer, slot_stats.buffer],
+                    &[block_modes.buffer, prev_nonzero.buffer, tdc_params.buffer],
+                );
+                ws.bind_dequant_set(
+                    update_ref_sets[band_idx],
+                    bitstream.buffer,
+                    meta.buffer,
+                    ref_pyramid.band_views[band.component][band.level][band.band].view,
+                    tdc_params.buffer,
+                );
+            }
+
             // 11-SSBO 宽描述符集（`wide_set_layout`）绑定契约：
-            // - `diff_set`（供 `block_diff.comp` 使用）：
-            //   binding 0 = `slot_meta`, 1 = `payload`, 2 = `prev_hash`, 3 = `block_state`,
-            //   4 = `consumed`, 5 = `rdo_params`, 6..=10 = 占位；
-            // - `rdo_set`（供 `rdo_analyze` / `rdo_finalize` / `rdo_resolve` 共用）：
-            //   binding 0 = `slot_stats`, 1 = `rdo_ops`, 2 = `bucket`, 3 = `consumed`,
-            //   4 = `quant`, 5 = `rdo_params`, 6 = `block_state`, 7..=10 = 占位；
-            // - `pack_set`（供 `pack.comp` 使用）：
-            //   binding 0 = `slot_meta`, 1 = `quant`, 2 = `meta`, 3 = `bitstream`, 4 = `counter`,
-            //   5 = `pack_params`, 6 = `payload`, 7 = `slot_stats`, 8 = `base_codes`,
-            //   9 = `block_state`, 10 = `prev_hash`。
-            let wide_alloc = ws.allocate_sets_layout(ctx.wide_set_layout(), 3)?;
-            let diff_set = wide_alloc[0];
-            let rdo_set = wide_alloc[1];
-            let pack_set = wide_alloc[2];
-            ws.bind_set(
-                diff_set,
-                &[
-                    slot_meta.buffer,
-                    payload.buffer,
-                    prev_hash.buffer,
-                    block_state.buffer,
-                    consumed.buffer,
-                    rdo_params.buffer,
-                    slot_stats.buffer,
-                    base_codes.buffer,
-                    quant.buffer,
-                    block_state.buffer,
-                    prev_hash.buffer,
-                ],
-            );
+            // - `rdo_set`：binding 0..=5 原槽位，9 = `block_modes`，10 = `prev_nonzero`；
+            // - `pack_set`：binding 0..=8 原槽位，9 = `block_modes`，10 = `prev_nonzero`。
+            let wide_alloc = ws.allocate_sets_layout(ctx.wide_set_layout(), 2)?;
+            let rdo_set = wide_alloc[0];
+            let pack_set = wide_alloc[1];
             ws.bind_set(
                 rdo_set,
                 &[
@@ -1068,11 +1097,11 @@ impl GpuEncoder {
                     consumed.buffer,
                     quant.buffer,
                     rdo_params.buffer,
-                    block_state.buffer,
+                    slot_meta.buffer,
                     base_codes.buffer,
                     payload.buffer,
-                    block_state.buffer,
-                    prev_hash.buffer,
+                    block_modes.buffer,
+                    prev_nonzero.buffer,
                 ],
             );
             ws.bind_set(
@@ -1087,8 +1116,8 @@ impl GpuEncoder {
                     payload.buffer,
                     slot_stats.buffer,
                     base_codes.buffer,
-                    block_state.buffer,
-                    prev_hash.buffer,
+                    block_modes.buffer,
+                    prev_nonzero.buffer,
                 ],
             );
 
@@ -1170,10 +1199,13 @@ impl GpuEncoder {
                 pack_params_upload,
                 rdo_params,
                 rdo_params_upload,
+                tdc_params,
+                tdc_params_upload,
                 dwt_planar_sets,
                 dwt_nv12_sets,
                 dwt_ext_sets,
-                diff_set,
+                quant_sets,
+                update_ref_sets,
                 rdo_set,
                 pack_set,
                 transfer_pool,
@@ -1187,7 +1219,6 @@ impl GpuEncoder {
                 recorded_mode: None,
                 in_flight: false,
                 last_copy_bytes: 0,
-                last_is_delta: false,
                 last_timestamps: [0; 8],
                 last_gpu_time_us: 0.0,
             });
@@ -1198,6 +1229,10 @@ impl GpuEncoder {
         Ok(Self {
             ws,
             pyramid,
+            ref_pyramid,
+            block_modes,
+            prev_nonzero,
+            next_tdc: GpuTdcFrame::default(),
             slot_meta,
             slot_stats,
             payload,
@@ -1207,8 +1242,6 @@ impl GpuEncoder {
             bucket,
             consumed,
             quant,
-            prev_hash,
-            block_state,
             contexts,
             active_context: 0,
             scaler: None,
@@ -1221,63 +1254,37 @@ impl GpuEncoder {
             last_gpu_time_us: 0.0,
             last_timestamps: [0; 8],
             needs_device_wait: false,
-            delta_mode: false,
-            has_reference: false,
-            intra_refresh_frames: 0,
-            refresh_cursor: 0,
         })
     }
 
-    /// 启用或关闭 32×32 块级增量编码（`intra_refresh_frames > 0` 时开启周期滚动刷新）。
-    pub fn set_delta_mode(&mut self, enabled: bool, intra_refresh_frames: u32) {
-        if self.delta_mode != enabled {
-            self.has_reference = false;
-            self.refresh_cursor = 0;
-        }
-        self.delta_mode = enabled;
-        self.intra_refresh_frames = intra_refresh_frames;
+    /// 设置下一帧 GPU 编码使用的 TDC 控制参数（纯帧内调用方无需调用，默认关闭）。
+    pub fn set_next_tdc_frame(&mut self, tdc: GpuTdcFrame) {
+        self.next_tdc = tdc;
     }
 
-    /// 强制下一帧编码为全量关键帧（`I-Full`）并重置参考哈希基线。
-    pub fn force_keyframe(&mut self) {
-        self.has_reference = false;
-    }
-
-    /// 是否已经建立全量参考帧基线。
-    pub fn has_reference(&self) -> bool {
-        self.has_reference
-    }
-
-    /// 写入本帧的增量/滚动刷新动态参数并返回本帧是否为增量帧。
+    /// 写入本帧动态参数（目标字数、3 位帧序号与 TDC 帧控制参数）。
     fn prepare_frame_params(
         &mut self,
         ctx_idx: usize,
         target_words: u32,
         sequence: u8,
         copy_bytes: u64,
-    ) -> bool {
-        let is_delta = self.delta_mode && self.has_reference;
-        let (refresh_start, refresh_end) =
-            if is_delta && self.intra_refresh_frames > 0 && self.block_count > 0 {
-                let total = self.block_count as u32;
-                let step = total.div_ceil(self.intra_refresh_frames).max(1);
-                let start = self.refresh_cursor % total;
-                let end = (start + step) % total;
-                self.refresh_cursor = end;
-                (start, if end == start { total } else { end })
-            } else {
-                (0u32, 0u32)
-            };
+    ) {
+        let tdc = self.next_tdc;
         let fctx = &mut self.contexts[ctx_idx];
-        fctx.rdo_params_upload.write_u32s(
-            0,
-            &[target_words, is_delta as u32, refresh_start, refresh_end],
-        );
+        fctx.rdo_params_upload.write_u32s(0, &[target_words]);
         fctx.pack_params_upload
-            .write_u32s(16, &[sequence as u32, is_delta as u32]);
+            .write_u32s(16, &[sequence as u32, u32::from(tdc.is_tdc)]);
+        fctx.tdc_params_upload.write_u32s(
+            0,
+            &[
+                u32::from(tdc.is_tdc),
+                tdc.refresh_start,
+                tdc.refresh_end,
+                tdc.hysteresis.to_bits(),
+            ],
+        );
         fctx.last_copy_bytes = copy_bytes;
-        fctx.last_is_delta = is_delta;
-        is_delta
     }
 
     /// 返回关联的 [`GpuContext`]。
@@ -1326,6 +1333,63 @@ impl GpuEncoder {
         self.ensure_context_idle(ctx_idx)?;
         for component in 0..3 {
             self.contexts[ctx_idx].input_staging[component].write(0, &frame.planes[component].data);
+        }
+        self.record_upload_planar(ctx_idx)?;
+        self.submit_cpu_upload_and_compute(ctx_idx, InputMode::Planar, target_words, sequence)
+    }
+
+    /// 同步编码一帧借用的 3-plane Y/Cb/Cr 切片（支持 4:2:0 I420 与 4:4:4 I444，支持行步距，零每帧堆分配）。
+    pub fn encode_planes(
+        &mut self,
+        planes: [&[u8]; 3],
+        strides: [usize; 3],
+        target_words: u32,
+        sequence: u8,
+    ) -> Result<GpuEncoded<'_>> {
+        let ctx_idx = self.active_context;
+        self.submit_encode_planes(ctx_idx, planes, strides, target_words, sequence)?;
+        self.complete_encode(ctx_idx)
+    }
+
+    /// 异步提交一帧借用的 3-plane Y/Cb/Cr 切片到指定帧上下文。
+    pub fn submit_encode_planes(
+        &mut self,
+        ctx_idx: usize,
+        planes: [&[u8]; 3],
+        strides: [usize; 3],
+        target_words: u32,
+        sequence: u8,
+    ) -> Result<()> {
+        for component in 0..3 {
+            let w = self.components[component].width;
+            let h = self.components[component].height;
+            let stride = strides[component];
+            let min_len = if h == 0 {
+                0
+            } else {
+                stride.saturating_mul(h - 1).saturating_add(w)
+            };
+            if stride < w || planes[component].len() < min_len {
+                return Err(Error::InvalidFrame(format!(
+                    "invalid planar input for component {component}: stride={stride}, len={}, need {w}x{h}",
+                    planes[component].len()
+                )));
+            }
+        }
+        self.ensure_context_idle(ctx_idx)?;
+        {
+            let fctx = &mut self.contexts[ctx_idx];
+            for component in 0..3 {
+                let w = self.components[component].width;
+                let h = self.components[component].height;
+                write_strided(
+                    &mut fctx.input_staging[component],
+                    planes[component],
+                    w,
+                    h,
+                    strides[component],
+                );
+            }
         }
         self.record_upload_planar(ctx_idx)?;
         self.submit_cpu_upload_and_compute(ctx_idx, InputMode::Planar, target_words, sequence)
@@ -1570,7 +1634,6 @@ impl GpuEncoder {
             bitstream: &bitstream[..used_bytes],
             meta: &meta[..self.block_count],
             used_bytes,
-            delta: self.contexts[ctx_idx].last_is_delta,
         })
     }
 
@@ -1758,13 +1821,14 @@ impl GpuEncoder {
         Ok(())
     }
 
-    /// 缓存式录制静态 Compute 命令缓冲（`Planar`/`Nv12` 路径仅在首次或模式切换时重录）。
+    /// 缓存式录制静态 Compute 命令缓冲（`Planar`/`Nv12` 路径仅在首次或模式/TDC 跟踪切换时重录）。
     fn record_compute_static(&mut self, ctx_idx: usize, mode: InputMode) -> Result<()> {
-        if self.contexts[ctx_idx].recorded_mode == Some(mode) {
+        let track_ref = self.next_tdc.track_ref;
+        if self.contexts[ctx_idx].recorded_mode == Some((mode, track_ref)) {
             return Ok(());
         }
         self.record_compute_inner(ctx_idx, mode, None, None, None)?;
-        self.contexts[ctx_idx].recorded_mode = Some(mode);
+        self.contexts[ctx_idx].recorded_mode = Some((mode, track_ref));
         Ok(())
     }
 
@@ -1799,6 +1863,9 @@ impl GpuEncoder {
         let pack_params = self.contexts[ctx_idx].pack_params.buffer;
         let rdo_params_upload = self.contexts[ctx_idx].rdo_params_upload.buffer;
         let rdo_params = self.contexts[ctx_idx].rdo_params.buffer;
+        let tdc_params_upload = self.contexts[ctx_idx].tdc_params_upload.buffer;
+        let tdc_params = self.contexts[ctx_idx].tdc_params.buffer;
+        let track_ref = self.next_tdc.track_ref;
         let meta_buf = self.contexts[ctx_idx].meta.buffer;
         let meta_staging = self.contexts[ctx_idx].meta_staging.buffer;
         let counter_staging = self.contexts[ctx_idx].counter_staging.buffer;
@@ -1809,9 +1876,10 @@ impl GpuEncoder {
                 .expect("nv12 dwt sets"),
             InputMode::External => self.contexts[ctx_idx].dwt_ext_sets,
         };
-        let diff_set = self.contexts[ctx_idx].diff_set;
         let rdo_set = self.contexts[ctx_idx].rdo_set;
         let pack_set = self.contexts[ctx_idx].pack_set;
+        let quant_sets = self.contexts[ctx_idx].quant_sets.clone();
+        let update_ref_sets = self.contexts[ctx_idx].update_ref_sets.clone();
         let perf_pool = self.ws.perf_pool();
 
         // SAFETY: 调用方已确保当前帧上下文处于空闲状态（`cmd` 无在途提交）；
@@ -1835,8 +1903,25 @@ impl GpuEncoder {
             //    确保上一帧 Quant 读完旧金字塔且允许驱动丢弃旧帧压缩 AUX 状态（对齐原版）。
             let prev_frame_guard = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE);
+                .dst_access_mask(
+                    vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE,
+                );
             let (pyramid_barrier_count, pyramid_barriers) = self.pyramid.discard_barriers();
+            let (ref_barrier_count, ref_barriers) = self.ref_pyramid.preserve_barriers();
+            let mut img_barriers = [vk::ImageMemoryBarrier::default(); 4];
+            let mut img_barrier_count = 0usize;
+            for b in &pyramid_barriers[..pyramid_barrier_count] {
+                img_barriers[img_barrier_count] = *b;
+                img_barrier_count += 1;
+            }
+            if track_ref {
+                for b in &ref_barriers[..ref_barrier_count] {
+                    img_barriers[img_barrier_count] = *b;
+                    img_barrier_count += 1;
+                }
+            }
             device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -1844,7 +1929,7 @@ impl GpuEncoder {
                 vk::DependencyFlags::empty(),
                 &[prev_frame_guard],
                 &[],
-                &pyramid_barriers[..pyramid_barrier_count],
+                &img_barriers[..img_barrier_count],
             );
 
             // 外部图像队列族所有权获取屏障：与外部生产队列侧的释放屏障配对，
@@ -1921,6 +2006,12 @@ impl GpuEncoder {
                 rdo_params,
                 &[vk::BufferCopy::default().size(16)],
             );
+            device.cmd_copy_buffer(
+                cmd,
+                tdc_params_upload,
+                tdc_params,
+                &[vk::BufferCopy::default().size(16)],
+            );
 
             // 起点时间戳：只计量纯 GPU 计算阶段（DWT → Quant → RDO → Pack）。
             if let Some(qp) = query_pool {
@@ -1929,6 +2020,9 @@ impl GpuEncoder {
 
             let mut bound_kind: Option<PipelineKind> = None;
             for op in &self.static_ops {
+                if !track_ref && matches!(op.slot, OpSlot::UpdateRef(_)) {
+                    continue;
+                }
                 if op.barrier_before {
                     if op.wait_transfer_before {
                         // Quant 首条 op 前的汇合屏障：同时等待
@@ -1984,9 +2078,10 @@ impl GpuEncoder {
                 let set = match op.slot {
                     OpSlot::Shared => op.shared_set,
                     OpSlot::FirstLevelDwt(c) => dwt_sets[c],
-                    OpSlot::Diff => diff_set,
+                    OpSlot::Quant(band_idx) => quant_sets[band_idx],
                     OpSlot::Rdo => rdo_set,
                     OpSlot::Pack => pack_set,
+                    OpSlot::UpdateRef(band_idx) => update_ref_sets[band_idx],
                 };
                 if bound_kind != Some(op.kind) {
                     device.cmd_bind_pipeline(
@@ -2263,7 +2358,6 @@ impl GpuEncoder {
             )?;
         }
         self.contexts[ctx_idx].in_flight = true;
-        self.has_reference = true;
         Ok(())
     }
 
@@ -2331,7 +2425,6 @@ impl GpuEncoder {
                 .submit_compute_async(&[fctx.compute_cmd], &sync, fctx.fence)?;
         }
         self.contexts[ctx_idx].in_flight = true;
-        self.has_reference = true;
         Ok(())
     }
 

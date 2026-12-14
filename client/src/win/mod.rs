@@ -22,7 +22,7 @@ mod window;
 pub use decode_test::run as decode_test;
 pub use decoder::hevc_available;
 
-use crate::net::{now_us, AudioQueue, Client, Frame, InputSender, Stats};
+use crate::net::{now_us, AudioQueue, Client, Frame, InputSender, PyroStreamMsg, Stats};
 use crate::session::{SessionCtl, SessionEnd, SessionRequest};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -653,10 +653,13 @@ pub const WM_APP_CLIP_IMAGE: u32 = WM_APP + 13;
 /// A connection's video, handed to the render thread.
 pub struct Stream {
     pub frames: Receiver<Frame>,
+    /// Zero-reassembly streaming channel for PyroWave ALF (`Chunk` on packet arrival + `Frame` on done).
+    pub pyro_stream: Option<Receiver<PyroStreamMsg>>,
     pub video: (u32, u32),
     pub hevc: bool,
     pub pyrowave: bool,
     pub pyrowave_gpu: bool,
+    pub chroma_444: bool,
     pub fps: u32,
     pub stats: Arc<Stats>,
     pub input: Arc<InputSender>,
@@ -737,7 +740,8 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     if req.screen.is_none() {
         req.screen = window::session_screen(&req);
     }
-    let can_444 = decoder::hevc_444_available();
+    let is_pyrowave = req.settings.codec.is_pyrowave();
+    let can_444 = is_pyrowave || decoder::hevc_444_available();
     let mut params = if req.settings.chroma_444 && !can_444 {
         let mut r = req.clone();
         r.settings.chroma_444 = false;
@@ -749,7 +753,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     } else {
         req.params(false)
     };
-    if !params.hevc {
+    if !params.hevc && !params.pyrowave {
         params.chroma_444 = false;
     }
     log_crumb(&format!(
@@ -934,12 +938,16 @@ struct Current {
     skip_until_key: bool,
     /// Maps MFT input sample_time (`frame_id * 10_000`) -> FrameTiming for output correlation.
     pending: VecDeque<(i64, FrameTiming)>,
+    /// Streaming PyroWave chunks belonging to a pending mid-session `T_STREAM_SIZE` resize,
+    /// replayed into the newly created decoder once the resize frame arrives.
+    resize_chunks: Vec<(u32, Arc<[u8]>)>,
 }
 
 impl Current {
     fn flush_decoder(&mut self) {
         self.decoder.flush();
         self.pending.clear();
+        self.resize_chunks.clear();
         self.last_id = None;
     }
 
@@ -993,8 +1001,8 @@ fn render_thread(
             drop(cur.take());
             renderer.invalidate_inputs();
             log_crumb(&format!(
-                "decoder_new_start {}x{}@{} hevc={} pyrowave={} pyrowave_gpu={}",
-                s.video.0, s.video.1, s.fps, s.hevc, s.pyrowave, s.pyrowave_gpu
+                "decoder_new_start {}x{}@{} hevc={} pyrowave={} pyrowave_gpu={} chroma_444={}",
+                s.video.0, s.video.1, s.fps, s.hevc, s.pyrowave, s.pyrowave_gpu, s.chroma_444
             ));
             let decoder = if s.pyrowave {
                 decoder::Decoder::new_pyrowave(
@@ -1002,6 +1010,7 @@ fn render_thread(
                     s.video.0,
                     s.video.1,
                     s.pyrowave_gpu,
+                    s.chroma_444,
                 )
                 .map_err(|e| e.context("PyroWave 解码器初始化失败"))?
             } else {
@@ -1028,6 +1037,7 @@ fn render_thread(
                 errors: 0,
                 skip_until_key: false,
                 pending: VecDeque::with_capacity(16),
+                resize_chunks: Vec::new(),
             });
         }
         renderer.vsync = shared.vsync.load(Relaxed);
@@ -1038,21 +1048,61 @@ fn render_thread(
             c.s.stats.flag_vsync.store(renderer.vsync, Relaxed);
             c.s.stats.flag_tearing.store(renderer.tearing(), Relaxed);
 
-            match c.s.frames.recv_timeout(Duration::from_millis(8)) {
-                Ok(f) => batch.push(f),
-                Err(RecvTimeoutError::Timeout) => {
-                    if c.skip_until_key {
-                        c.s.input.request_keyframe_throttled();
+            if let Some(pyro_rx) = c.s.pyro_stream.as_ref() {
+                // #1 Zero-reassembly direct-feed: process incoming U_PYRO_BLK chunks immediately
+                // while the rest of the frame is still in flight; stop draining on the first
+                // Frame completion marker so next-frame chunks never overwrite the active frame.
+                let mut handle_chunk = |frame_id: u32, data: Arc<[u8]>| {
+                    let ps = c.s.stats.pending_size.load(Relaxed);
+                    if ps != 0 && (frame_id.wrapping_sub(ps as u32) as i32) >= 0 {
+                        c.resize_chunks.push((frame_id, data));
+                    } else {
+                        let _ = c.decoder.push_pyro_chunk(frame_id, &data);
+                    }
+                };
+                match pyro_rx.recv_timeout(Duration::from_millis(8)) {
+                    Ok(PyroStreamMsg::Frame(f)) => batch.push(f),
+                    Ok(PyroStreamMsg::Chunk { frame_id, data }) => {
+                        handle_chunk(frame_id, data);
+                        while let Ok(msg) = pyro_rx.try_recv() {
+                            match msg {
+                                PyroStreamMsg::Chunk { frame_id, data } => {
+                                    handle_chunk(frame_id, data);
+                                }
+                                PyroStreamMsg::Frame(f) => {
+                                    batch.push(f);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if c.skip_until_key {
+                            c.s.input.request_keyframe_throttled();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        cur = None; // connection closed; keep showing the last picture
+                        continue;
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    cur = None; // connection closed; keep showing the last picture
-                    continue;
+            } else {
+                match c.s.frames.recv_timeout(Duration::from_millis(8)) {
+                    Ok(f) => batch.push(f),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if c.skip_until_key {
+                            c.s.input.request_keyframe_throttled();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        cur = None; // connection closed; keep showing the last picture
+                        continue;
+                    }
                 }
-            }
-            // If we fell behind, drain queued frames to decide whether to catch up or drop.
-            while let Ok(f) = c.s.frames.try_recv() {
-                batch.push(f);
+                // If we fell behind, drain queued frames to decide whether to catch up or drop.
+                while let Ok(f) = c.s.frames.try_recv() {
+                    batch.push(f);
+                }
             }
             video = c.s.video;
             if !batch.is_empty() {
@@ -1145,6 +1195,7 @@ fn render_thread(
                             w,
                             h,
                             c.s.pyrowave_gpu,
+                            c.s.chroma_444,
                         )
                         .map_err(|e| e.context("PyroWave 解码器初始化失败"))?
                     } else {
@@ -1167,6 +1218,14 @@ fn render_thread(
                         c.s.stats
                             .pending_size
                             .compare_exchange(ps, 0, Relaxed, Relaxed);
+                    // Replay any zero-reassembly PyroWave chunks buffered for this resize frame.
+                    if !c.resize_chunks.is_empty() {
+                        for (cfid, cdata) in c.resize_chunks.drain(..) {
+                            if cfid == f.id {
+                                let _ = c.decoder.push_pyro_chunk(cfid, &cdata);
+                            }
+                        }
+                    }
                 }
                 if c.skip_until_key {
                     if !f.key {
@@ -1175,7 +1234,7 @@ fn render_thread(
                     }
                     c.skip_until_key = false;
                 }
-                if f.key && c.last_id.is_some_and(|l| f.id != l.wrapping_add(1)) {
+                if !f.streamed && f.key && c.last_id.is_some_and(|l| f.id != l.wrapping_add(1)) {
                     c.flush_decoder();
                 }
                 c.last_id = Some(f.id);
@@ -1192,9 +1251,14 @@ fn render_thread(
                 while c.pending.len() > 32 {
                     c.pending.pop_front();
                 }
-                let decoded = c.decoder.decode(&f.data, f.id);
                 let frame_bytes = f.data.len();
-                c.s.stats.recycle_frame_buf(f.data);
+                let decoded = if f.streamed {
+                    c.decoder.finish_pyro_streamed(f.id)
+                } else {
+                    let r = c.decoder.decode(&f.data, f.id);
+                    c.s.stats.recycle_frame_buf(f.data);
+                    r
+                };
                 let took = now_us().saturating_sub(decode_start);
                 if took > 50_000 {
                     log_crumb(&format!(

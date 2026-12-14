@@ -36,9 +36,6 @@ layout(std430, binding = 3) readonly buffer Consumed { uint consumed[]; } consum
 layout(std430, binding = 4) buffer Quant { uint quant[]; } quant;
 layout(std430, binding = 5) readonly buffer Params {
     uint target_words;
-    uint is_delta;
-    uint refresh_start;
-    uint refresh_end;
 } params;
 
 layout(push_constant) uniform RdoPush {
@@ -60,17 +57,10 @@ void main() {
     }
 
     // 2) 计算执行完前面所有格子后，距离目标码率预算还需额外削减的字数 `required`。
+    //    `consumed[1]` 为 TDC 帧显式 CLEAR 块预留字数，先从 target_words 扣除。
     //    若 <= 0 说明前面已满足目标码率，当前及更粗桶均无需裁切。
-    uint target_words = params.target_words;
-    if (params.is_delta != 0u) {
-        uint dirty = consumed.consumed[1];
-        uint clear_words = consumed.consumed[2] * 2u;
-        uint avail = target_words > clear_words ? (target_words - clear_words) : 0u;
-        // 增量帧按脏块比例 × 1.5 动态缩放预算：小变化大幅压低体积，同时局部运动画质更清晰。
-        uint scaled = uint(float(avail) * (float(dirty) / float(max(pc.block_count, 1u))) * 1.5);
-        uint floor_words = dirty * 24u;
-        target_words = min(avail, max(scaled, floor_words));
-    }
+    uint clear_words = consumed.consumed[1];
+    uint target_words = (params.target_words > clear_words) ? (params.target_words - clear_words) : 0u;
     uint consumed_words = consumed.consumed[0];
     int required = int(consumed_words) - int(target_words) - int(prefix_prev);
     if (required <= 0) {

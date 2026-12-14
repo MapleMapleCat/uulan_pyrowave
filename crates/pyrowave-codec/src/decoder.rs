@@ -38,7 +38,7 @@ use rayon::ThreadPool;
 
 use crate::accel::{Acceleration, Precision};
 use crate::bitstream::{
-    BlockHeader, SequenceHeader, BLOCK_HEADER_SIZE, BLOCK_OFFSET_EMPTY, BLOCK_OFFSET_SKIP,
+    BlockHeader, SequenceHeader, BLOCK_HEADER_SIZE, BLOCK_OFFSET_EMPTY,
 };
 use crate::dwt::{inverse_component_to_plane_into, Band, DwtScratch, WaveletComponent};
 use crate::error::{Error, Result};
@@ -169,20 +169,20 @@ pub struct Decoder {
     sequence: Option<u8>,
     /// 当前 sequence 预期的非空块数。
     total_blocks: u32,
+    /// 当前 sequence 是否为 TDC 帧（来自 `SequenceHeader.tdc`）。
+    current_is_tdc: bool,
+    /// 解码器是否已成功解码过至少一帧全量关键帧（拥有有效参考金字塔）。
+    has_valid_ref: bool,
     /// 当前 sequence 已收到包的连续字节池（按 4 字节对齐拼接，复用容量、零每块堆分配）。
     payload_buf: Vec<u8>,
-    /// 全局 32x32 块在 `payload_buf` 中的起始字节偏移；`BLOCK_OFFSET_EMPTY` 清零，`BLOCK_OFFSET_SKIP` 保留上一帧。
+    /// 全局 32x32 块在 `payload_buf` 中的起始字节偏移；`BLOCK_OFFSET_EMPTY` 表示空块/缺失块。
     block_offsets: Vec<u32>,
     /// 全局 32x32 块的字节长度（供 CPU 路径切片）。
     block_lens: Vec<u32>,
-    /// 当前 sequence 每个 32x32 块的接收状态：`0 = 未收到`，`1 = UPDATE`，`2 = CLEAR`。
+    /// 当前 sequence 每个 32x32 块的接收状态：`0 = 未收到`，`1 = 已收到`。
     block_seen: Vec<u8>,
-    /// 已收到的唯一块数（含 `UPDATE` 与 `CLEAR`）。
+    /// 已收到的唯一块数。
     received: usize,
-    /// 当前 sequence 是否为 32×32 块级增量帧（`code = 1`）。
-    current_is_delta: bool,
-    /// 是否已经成功解码过至少一帧全量帧（建立有效的小波金字塔参考基线）。
-    has_reference: bool,
     /// 当前 sequence 是否已经解码过，防止重复出帧。
     decoded_for_sequence: bool,
     /// CPU 路径在 `take_frame_async` 中暂存的已解码结果（最多 2 个上下文）。
@@ -244,13 +244,13 @@ impl Decoder {
             options,
             sequence: None,
             total_blocks: 0,
+            current_is_tdc: false,
+            has_valid_ref: false,
             payload_buf: Vec::with_capacity(256 * 1024),
             block_offsets: vec![BLOCK_OFFSET_EMPTY; block_count],
             block_lens: vec![0u32; block_count],
             block_seen: vec![0u8; block_count],
             received: 0,
-            current_is_delta: false,
-            has_reference: false,
             decoded_for_sequence: false,
             cpu_async_slots: [None, None],
             cpu: None,
@@ -375,35 +375,35 @@ impl Decoder {
         self.total_blocks
     }
 
-    /// 当前 sequence 是否为 32×32 块级增量帧。
-    pub fn is_delta(&self) -> bool {
-        self.current_is_delta
+    /// 当前 sequence 是否为 TDC 帧（`code = 1`）。
+    pub fn current_frame_is_tdc(&self) -> bool {
+        self.current_is_tdc
     }
 
-    /// 是否已建立全量参考帧基线。
-    pub fn has_reference(&self) -> bool {
-        self.has_reference
+    /// 解码器当前是否持有有效的参考金字塔（已解码过至少一帧关键帧）。
+    pub fn has_valid_reference(&self) -> bool {
+        self.has_valid_ref
     }
 
-    /// 清空所有收包数据与 sequence 状态（保留底层缓冲容量，零每帧重分配）。
+    /// 清空所有收包数据、sequence 状态与参考有效性标记（保留底层缓冲容量，零每帧重分配）。
     pub fn reset(&mut self) {
         self.sequence = None;
         self.total_blocks = 0;
+        self.current_is_tdc = false;
+        self.has_valid_ref = false;
         self.payload_buf.clear();
         self.block_offsets.fill(BLOCK_OFFSET_EMPTY);
         self.block_lens.fill(0);
         self.block_seen.fill(0);
         self.received = 0;
-        self.current_is_delta = false;
-        self.has_reference = false;
         self.decoded_for_sequence = false;
     }
 
     #[inline]
     fn mark_decoded(&mut self) {
         self.decoded_for_sequence = true;
-        if !self.current_is_delta {
-            self.has_reference = true;
+        if !self.current_is_tdc {
+            self.has_valid_ref = true;
         }
     }
 
@@ -461,25 +461,26 @@ impl Decoder {
         if self.decoded_for_sequence || self.sequence.is_none() {
             return false;
         }
-        // 增量帧必须在已有全量帧参考基线的前提下才能解码。
-        if self.current_is_delta && !self.has_reference {
+        // TDC 帧必须建立在已解码的全量关键帧参考之上，否则等待关键帧。
+        if self.current_is_tdc && !self.has_valid_ref {
             return false;
         }
-        // 已收齐（total_blocks 为 0 时表示空帧/静止增量帧，也视为到齐）。
+        // 已收齐（total_blocks 为 0 时表示空帧/全 Skip 帧，也视为到齐）。
         if self.received >= self.total_blocks as usize {
             return true;
         }
-        // 增量帧不允许 partial decode（必须收齐所有增量块以避免金字塔状态漂移）。
-        if !allow_partial || self.current_is_delta {
+        if !allow_partial {
             return false;
         }
-        // 最粗层的块在全局索引最前面；缺一个都不允许 partial。
-        let critical = self.geometry.critical_block_count();
-        if self.block_offsets[..critical]
-            .iter()
-            .any(|&off| off == BLOCK_OFFSET_EMPTY || off == BLOCK_OFFSET_SKIP)
-        {
-            return false;
+        // 关键帧要求最粗层（level 4）完整；TDC 帧中未变化的 level 4 块允许合法 Skip，不强制全部出现。
+        if !self.current_is_tdc {
+            let critical = self.geometry.critical_block_count();
+            if self.block_offsets[..critical]
+                .iter()
+                .any(|&off| off == BLOCK_OFFSET_EMPTY)
+            {
+                return false;
+            }
         }
         // 必须严格超过 90%，避免刚收到一两个包就出糊帧。
         (self.received as f32) > self.total_blocks as f32 * 0.9
@@ -521,6 +522,7 @@ impl Decoder {
                 .lock()
                 .map_err(|_| Error::Gpu("GPU decoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_frame_tdc(self.current_is_tdc);
                 gpu.decode_packed_into(&self.payload_buf, &self.block_offsets, dst_planes)?;
                 drop(guard);
                 self.mark_decoded();
@@ -566,6 +568,7 @@ impl Decoder {
                 .lock()
                 .map_err(|_| Error::Gpu("GPU decoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_frame_tdc(self.current_is_tdc);
                 gpu.decode_packed_with(&self.payload_buf, &self.block_offsets, f)?;
                 drop(guard);
                 self.mark_decoded();
@@ -609,6 +612,7 @@ impl Decoder {
                 .lock()
                 .map_err(|_| Error::Gpu("GPU decoder lock poisoned".into()))?;
             if let Some(gpu) = guard.as_mut() {
+                gpu.set_next_frame_tdc(self.current_is_tdc);
                 gpu.decode_packed_async(context, &self.payload_buf, &self.block_offsets)?;
                 drop(guard);
                 self.mark_decoded();
@@ -681,6 +685,7 @@ impl Decoder {
         let gpu = guard
             .as_mut()
             .ok_or_else(|| Error::Gpu("take_frame_gpu requires Vulkan backend".into()))?;
+        gpu.set_next_frame_tdc(self.current_is_tdc);
         gpu.decode_packed_gpu(
             &self.payload_buf,
             &self.block_offsets,
@@ -713,6 +718,7 @@ impl Decoder {
         let gpu = guard
             .as_mut()
             .ok_or_else(|| Error::Gpu("take_frame_gpu_nv12 requires Vulkan backend".into()))?;
+        gpu.set_next_frame_tdc(self.current_is_tdc);
         gpu.decode_packed_gpu_nv12(
             &self.payload_buf,
             &self.block_offsets,
@@ -745,6 +751,7 @@ impl Decoder {
         let gpu = guard
             .as_mut()
             .ok_or_else(|| Error::Gpu("take_frame_gpu_rgba requires Vulkan backend".into()))?;
+        gpu.set_next_frame_tdc(self.current_is_tdc);
         gpu.decode_packed_gpu_rgba(
             &self.payload_buf,
             &self.block_offsets,
@@ -777,20 +784,9 @@ impl Decoder {
             status.stale = true;
             return Ok(());
         }
-        // 同一个 sequence 的重复头只更新预期块数与增量标记。
+        // 同一个 sequence 的重复头只更新预期块数与 TDC 帧标志。
         self.total_blocks = header.total_blocks;
-        if header.delta && !self.current_is_delta {
-            self.current_is_delta = true;
-            if self.received == 0 {
-                self.block_offsets.fill(BLOCK_OFFSET_SKIP);
-            } else {
-                for (off, &seen) in self.block_offsets.iter_mut().zip(self.block_seen.iter()) {
-                    if seen == 0 {
-                        *off = BLOCK_OFFSET_SKIP;
-                    }
-                }
-            }
-        }
+        self.current_is_tdc = header.tdc;
         Ok(())
     }
 
@@ -805,15 +801,6 @@ impl Decoder {
         // 重复块直接丢弃；发送端可以用重复包做粗纠错。
         if self.block_seen[index] != 0 {
             status.duplicate_blocks += 1;
-            return;
-        }
-        // 增量帧显式清零块（ballot == 0, payload_words == 2，仅 8 B 块头，无系数载荷）。
-        if header.ballot == 0 && header.payload_words == 2 {
-            self.block_seen[index] = 2;
-            self.block_offsets[index] = BLOCK_OFFSET_EMPTY;
-            self.block_lens[index] = 0;
-            self.received += 1;
-            status.new_blocks += 1;
             return;
         }
         // 按 4 字节对齐直接追加进连续字节池，零每块堆分配。
@@ -870,9 +857,9 @@ impl Decoder {
         self.block_lens.fill(0);
         self.block_seen.fill(0);
         self.received = 0;
-        self.current_is_delta = false;
         self.decoded_for_sequence = false;
         self.total_blocks = 0;
+        self.current_is_tdc = false;
     }
 
     /// 解码当前 sequence：GPU 直接解析/反量化并逆 DWT，或回落至 CPU 路径。
@@ -887,6 +874,7 @@ impl Decoder {
                 let mut y = vec![0u8; self.geometry.components[0].width * self.geometry.components[0].height];
                 let mut cb = vec![0u8; self.geometry.components[1].width * self.geometry.components[1].height];
                 let mut cr = vec![0u8; self.geometry.components[2].width * self.geometry.components[2].height];
+                gpu.set_next_frame_tdc(self.current_is_tdc);
                 gpu.decode_packed_into(
                     &self.payload_buf,
                     &self.block_offsets,
@@ -956,13 +944,14 @@ impl Decoder {
         let ws = self
             .cpu
             .get_or_insert_with(|| CpuDecodeWorkspace::new(&self.geometry));
-        // 阶段 1：所有子带并行解包位平面与符号位，中点反量化写入 `ws.components`（缺块自动清零）。
+        // 阶段 1：所有子带并行解包位平面与符号位，中点反量化写入 `ws.components`（关键帧缺块清零，TDC 帧缺块保留）。
         decode_all_bands_into(
             &self.geometry,
             &self.payload_buf,
             &self.block_offsets,
             &self.block_lens,
             self.options.strict,
+            self.current_is_tdc,
             &mut ws.components,
             &mut ws.band_strip_dirty,
         )?;
@@ -1011,6 +1000,7 @@ impl Decoder {
             &self.block_offsets,
             &self.block_lens,
             self.options.strict,
+            self.current_is_tdc,
             &mut components,
             &mut strip_dirty,
         )?;
@@ -1036,12 +1026,14 @@ impl Decoder {
 ///
 /// 先将三路分量的全部子带（`LL`/`HL`/`LH`/`HH`）与其专属的 `band_strip_dirty` 切片打包为互不重叠的
 /// 目标列表 `targets`，再交由 Rayon 在子带粒度并行调用 [`decode_band_into`]（大子带内部会进一步按 32 行条带并行）。
+#[allow(clippy::too_many_arguments)]
 fn decode_all_bands_into(
     geometry: &Geometry,
     payload_buf: &[u8],
     block_offsets: &[u32],
     block_lens: &[u32],
     strict: bool,
+    is_tdc_frame: bool,
     components: &mut [WaveletComponent; 3],
     band_strip_dirty: &mut [Vec<u8>],
 ) -> Result<()> {
@@ -1091,6 +1083,7 @@ fn decode_all_bands_into(
             block_offsets,
             block_lens,
             strict,
+            is_tdc_frame,
             band_layout,
             band,
             dirty,
@@ -1100,13 +1093,9 @@ fn decode_all_bands_into(
 
 /// 解码一个子带的所有已到达 32x32 块：按 32 行条带并行融合 Dirty-Strip 跳过与反量化。
 ///
-/// Dirty-Strip 四态转换（保证上一帧系数绝不泄漏，同时避免高频空条带无谓 `memset`）：
-/// - `dirty == 0` 且本条带无块：保持 0，零内存触碰直接返回；
-/// - `dirty == 1` 且本条带无块：整条带填 `0.0` 并清标记为 `0`；
-/// - `dirty == 1` 且本条带有块：先填 `0.0` 清除上一帧残留（含本帧缺失的块），再散写已到达块；
-/// - `dirty == 0` 且本条带有块：条带原本全零，置 `dirty = 1` 后直接散写非零系数即可。
-///
-/// 当子带元素数 `>= 16384` 且行数超过 32 时，启用 Rayon 按条带并行；否则串行避免调度开销。
+/// - **关键帧（`is_tdc_frame == false`）**：沿用 Dirty-Strip 四态转换，未收到的块清零；
+/// - **TDC 帧（`is_tdc_frame == true`）**：未收到的块原地保留上一帧系数，不整条带清零；
+///   收到的块按 `BlockHeader::is_tdc` 执行局部覆写/CLEAR（先清本 32×32 块）或残差累加（`+=`）。
 #[allow(clippy::too_many_arguments)]
 fn decode_band_into(
     geometry: &Geometry,
@@ -1114,6 +1103,7 @@ fn decode_band_into(
     block_offsets: &[u32],
     block_lens: &[u32],
     strict: bool,
+    is_tdc_frame: bool,
     band_layout: &BandLayout,
     band: &mut Band,
     strip_dirty: &mut [u8],
@@ -1129,58 +1119,30 @@ fn decode_band_into(
         let row_offsets = &block_offsets[row_block_base..row_block_base + blocks_x_32];
         let strip_h = (band_height - by * 32).min(32);
 
-        if row_offsets.contains(&BLOCK_OFFSET_SKIP) {
-            // 增量帧路径：不可整条带清零，逐块决定保留上一帧 / 块级清零 / 块级覆写。
-            for (bx, &off) in row_offsets.iter().enumerate() {
-                if off == BLOCK_OFFSET_SKIP {
-                    continue;
-                }
-                let origin_x = bx * 32;
-                let block_w = (band_width - origin_x).min(32);
-                for y in 0..strip_h {
-                    let row = y * band_width + origin_x;
-                    strip[row..row + block_w].fill(0.0);
-                }
-                if off == BLOCK_OFFSET_EMPTY {
-                    continue;
-                }
-                *dirty = 1;
-                let global_index = row_block_base + bx;
-                let len = block_lens[global_index] as usize;
-                let packet = &payload_buf[off as usize..off as usize + len];
-                if let Err(err) = decode_block32_into_strip(
-                    geometry,
-                    packet,
-                    global_index,
-                    strip,
-                    band_width,
-                    strip_h,
-                    origin_x,
-                ) {
-                    if strict {
-                        return Err(err);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
         let has_any = row_offsets.iter().any(|&off| off != BLOCK_OFFSET_EMPTY);
 
-        if !has_any {
-            // 上一帧本条带本来就全零 → 直接零内存触碰跳过；否则清零并标干净。
+        if is_tdc_frame {
+            // TDC 帧：未收到的块原地保留，整条带无块直接零触碰返回。
+            if !has_any {
+                return Ok(());
+            }
+            *dirty = 1;
+        } else {
+            if !has_any {
+                // 关键帧且上一帧本条带本来就全零 → 直接零内存触碰跳过；否则清零并标干净。
+                if *dirty != 0 {
+                    strip.fill(0.0);
+                    *dirty = 0;
+                }
+                return Ok(());
+            }
+
+            // 仅当上一帧脏过时才清零；若本来就是干净全零条带，直接反量化覆盖非零系数即可。
             if *dirty != 0 {
                 strip.fill(0.0);
-                *dirty = 0;
             }
-            return Ok(());
+            *dirty = 1;
         }
-
-        // 仅当上一帧脏过时才清零；若本来就是干净全零条带，直接反量化覆盖非零系数即可。
-        if *dirty != 0 {
-            strip.fill(0.0);
-        }
-        *dirty = 1;
 
         for (bx, &off) in row_offsets.iter().enumerate() {
             if off == BLOCK_OFFSET_EMPTY {
@@ -1197,10 +1159,11 @@ fn decode_band_into(
                 band_width,
                 strip_h,
                 bx * 32,
+                is_tdc_frame,
             ) {
                 Ok(()) => {}
                 Err(err) => {
-                    // 严格模式立即中止；非严格模式下损坏块等价于丢包（条带中保持全零系数）。
+                    // 严格模式立即中止；非严格模式下损坏块等价于丢包（关键帧清零 / TDC 帧保留）。
                     if strict {
                         return Err(err);
                     }
@@ -1250,6 +1213,7 @@ struct BlockDescriptor {
 /// 3. **第三遍（符号读取与中点反量化写回）**：按 LSB-first 紧密位流取出每个非零系数的符号位，
 ///    计算 `±(magnitude + 0.5) * block_scale * decode_quant_scale(qscale >> 4)` 并按 4x2 布局散写至 `strip`；
 ///    完全位于子带内部的 32x32 块走无每像素越界检查的快路径，边缘块逐系数裁剪写回。
+#[allow(clippy::too_many_arguments)]
 fn decode_block32_into_strip(
     geometry: &Geometry,
     packet: &[u8],
@@ -1258,6 +1222,7 @@ fn decode_block32_into_strip(
     band_width: usize,
     strip_height: usize,
     origin_x: usize,
+    is_tdc_frame: bool,
 ) -> Result<()> {
     let header = BlockHeader::from_bytes(packet)?;
     if header.extended {
@@ -1274,6 +1239,18 @@ fn decode_block32_into_strip(
     }
     let data = &packet[..payload_words * 4];
     let ballot = header.ballot;
+    let accumulate = is_tdc_frame && header.is_tdc;
+
+    // TDC 帧中的非 TDC 块（Intra 覆写或 CLEAR）需先清零本 32×32 区域的旧参考系数。
+    if is_tdc_frame && !accumulate {
+        let x_end = (origin_x + 32).min(band_width);
+        for y in 0..strip_height {
+            strip[y * band_width + origin_x..y * band_width + x_end].fill(0.0);
+        }
+    }
+    if ballot == 0 {
+        return Ok(());
+    }
     let num_active = ballot.count_ones() as usize;
     let control_start = BLOCK_HEADER_SIZE;
     let qscale_start = control_start + 2 * num_active;
@@ -1433,7 +1410,11 @@ fn decode_block32_into_strip(
                     } else {
                         row1 + (k >> 1)
                     };
-                    strip[dst] = val;
+                    if accumulate {
+                        strip[dst] += val;
+                    } else {
+                        strip[dst] = val;
+                    }
                 }
             }
         } else {
@@ -1467,7 +1448,13 @@ fn decode_block32_into_strip(
                         continue;
                     }
                     let signed = (magnitude as f32 + 0.5) * scale;
-                    strip[y * band_width + x] = if negative { -signed } else { signed };
+                    let val = if negative { -signed } else { signed };
+                    let dst = y * band_width + x;
+                    if accumulate {
+                        strip[dst] += val;
+                    } else {
+                        strip[dst] = val;
+                    }
                 }
             }
         }
@@ -1586,61 +1573,61 @@ mod tests {
         }
     }
 
-    /// 构造带高对比度棋盘格（左上角）与局部纹理块（右下角）的测试帧，用于检验局部增量与 CLEAR 防残影。
-    fn patterned_frame(info: VideoInfo, checker_tl: bool, patch_br: bool) -> YcbcrFrame {
-        let w = info.width as usize;
-        let h = info.height as usize;
-        let mut y = Plane::new(w, h);
-        for yy in 0..h {
-            for xx in 0..w {
-                let mut v = 128u8;
-                if checker_tl && xx >= 16 && xx < 112 && yy >= 16 && yy < 112 {
-                    v = if ((xx / 4) ^ (yy / 4)) & 1 == 0 { 235 } else { 20 };
-                } else if patch_br && xx >= w - 112 && xx < w - 16 && yy >= h - 112 && yy < h - 16 {
-                    v = (((xx * 7 + yy * 13) % 200) + 28) as u8;
+    /// 验证 CPU TDC 闭环编码与解码：
+    /// 1) 首帧为全量关键帧（`tdc=false`），后续帧为 TDC 帧（`tdc=true`）并显著渐进提升低码率高频画质；
+    /// 2) 切到纯灰帧时经由 CLEAR 块彻底清除高频纹理不残留鬼影；
+    /// 3) 新解码器在收到关键帧前拒绝解码 TDC 帧，收到 `force_keyframe()` 后恢复正常解码。
+    #[test]
+    fn cpu_tdc_progressive_refinement_clear_and_keyframe_recovery() {
+        let info = VideoInfo::new(256, 256, ChromaSubsampling::Chroma420);
+        // 构造含高对比 2px 棋盘/条纹的高频静帧，在严苛码率下首帧必被 RDO 截断。
+        let mut y_sharp = vec![32u8; 256 * 256];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                if (x / 2 + y / 4) % 2 == 0 && (y % 8 < 4) {
+                    y_sharp[y * 256 + x] = 228;
                 }
-                y.data[yy * w + xx] = v;
             }
         }
-        let (cw, ch) = info.chroma_dimensions();
-        let mut cb = Plane::new(cw as usize, ch as usize);
-        let mut cr = Plane::new(cw as usize, ch as usize);
-        cb.data.fill(128);
-        cr.data.fill(128);
-        YcbcrFrame::new(info, [y, cb, cr]).unwrap()
-    }
+        let sharp = YcbcrFrame::new(
+            info,
+            [
+                Plane::with_data(256, 256, y_sharp).unwrap(),
+                Plane::with_data(128, 128, vec![128u8; 128 * 128]).unwrap(),
+                Plane::with_data(128, 128, vec![128u8; 128 * 128]).unwrap(),
+            ],
+        )
+        .unwrap();
+        let flat = YcbcrFrame::new(
+            info,
+            [
+                Plane::with_data(256, 256, vec![128u8; 256 * 256]).unwrap(),
+                Plane::with_data(128, 128, vec![128u8; 128 * 128]).unwrap(),
+                Plane::with_data(128, 128, vec![128u8; 128 * 128]).unwrap(),
+            ],
+        )
+        .unwrap();
 
-    fn psnr_u8(a: &[u8], b: &[u8]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        let mse: f64 = a
-            .iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| {
-                let d = x as f64 - y as f64;
-                d * d
-            })
-            .sum::<f64>()
-            / a.len() as f64;
-        if mse <= 1e-12 {
-            99.0
-        } else {
-            10.0 * (255.0 * 255.0 / mse).log10()
-        }
-    }
-
-    fn run_delta_sequence_check(accel: Acceleration) {
-        let info = VideoInfo::new(640, 384, ChromaSubsampling::Chroma420);
-        let f0 = patterned_frame(info, true, false);
-        let f1 = f0.clone(); // 完全静止
-        let f2 = patterned_frame(info, true, true); // 仅右下角局部变化
-        let f3 = patterned_frame(info, false, true); // 左上角高对比度棋盘格被擦成纯灰 -> 触发 CLEAR
+        let mse_y = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| {
+                    let d = x as f64 - y as f64;
+                    d * d
+                })
+                .sum::<f64>()
+                / a.len() as f64
+        };
 
         let mut enc = Encoder::with_options(
             info,
             crate::encoder::EncoderOptions {
-                acceleration: accel,
-                delta_blocks: true,
-                intra_refresh_frames: 0,
+                acceleration: Acceleration::Cpu,
+                tdc: crate::encoder::TdcConfig {
+                    enabled: true,
+                    refresh_period: 30,
+                    energy_hysteresis: 0.95,
+                },
                 ..Default::default()
             },
         )
@@ -1648,119 +1635,68 @@ mod tests {
         let mut dec = Decoder::with_options(
             info,
             DecoderOptions {
-                acceleration: accel,
+                acceleration: Acceleration::Cpu,
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let budget = 1 << 18; // 256 KiB
-        let mut bs0 = Vec::new();
-        let mut bs1 = Vec::new();
-        let mut bs2 = Vec::new();
-        let mut bs3 = Vec::new();
-        let mut bs4 = Vec::new();
+        let budget = 2048; // 严苛预算：迫使首帧大量截断高频系数
+        let mut bs = Vec::new();
+        let h0 = enc.encode_into(&sharp, budget, &mut bs).unwrap();
+        assert!(!h0.tdc, "first frame must be keyframe");
+        dec.push_packet(&bs).unwrap();
+        let f0 = dec.take_frame(false).unwrap().unwrap();
+        assert!(dec.has_valid_reference());
+        let mse0 = mse_y(&sharp.planes[0].data, &f0.planes[0].data);
 
-        let h0 = enc.encode_into(&f0, budget, &mut bs0).unwrap();
-        let h1 = enc.encode_into(&f1, budget, &mut bs1).unwrap();
-        let h2 = enc.encode_into(&f2, budget, &mut bs2).unwrap();
-        let h3 = enc.encode_into(&f3, budget, &mut bs3).unwrap();
-        enc.force_keyframe();
-        let h4 = enc.encode_into(&f3, budget, &mut bs4).unwrap();
-
-        eprintln!(
-            "[{:?}] full0={}B({} blk) static1={}B({} blk) partial2={}B({} blk) clear3={}B({} blk) key4={}B({} blk)",
-            accel,
-            bs0.len(),
-            h0.total_blocks,
-            bs1.len(),
-            h1.total_blocks,
-            bs2.len(),
-            h2.total_blocks,
-            bs3.len(),
-            h3.total_blocks,
-            bs4.len(),
-            h4.total_blocks
-        );
-
-        assert!(!h0.delta, "首帧必须是全量关键帧");
+        // 连续 6 帧静止编码：TDC 残差持续把上一帧量化误差补回。
+        let mut last_tdc_bs = Vec::new();
+        let mut mse_last = mse0;
+        for _ in 0..6 {
+            let h = enc.encode_into(&sharp, budget, &mut bs).unwrap();
+            assert!(h.tdc, "subsequent frames must be TDC");
+            last_tdc_bs.clear();
+            last_tdc_bs.extend_from_slice(&bs);
+            dec.push_packet(&bs).unwrap();
+            let f = dec.take_frame(false).unwrap().unwrap();
+            mse_last = mse_y(&sharp.planes[0].data, &f.planes[0].data);
+        }
         assert!(
-            h1.delta && h1.total_blocks == 0 && bs1.len() == 8,
-            "静止帧应仅占 8 B，实际 {} B (blocks={})",
-            bs1.len(),
-            h1.total_blocks
+            mse_last < mse0 * 0.25,
+            "TDC should dramatically refine static high-frequency content: mse0={mse0:.2}, mse_last={mse_last:.2}"
         );
-        assert!(h2.delta, "局部变化帧应为增量帧");
-        assert!(h3.delta, "擦除棋盘格帧应为增量帧");
-        assert!(!h4.delta, "force_keyframe 后应发全量关键帧");
 
-        // 无参考帧时收到增量帧必须拒绝出帧。
-        let mut no_ref_dec = Decoder::with_options(
+        // 切到纯灰帧：必须触发 Intra/CLEAR 彻底清除旧高频纹理（无残影）。
+        let h_flat = enc.encode_into(&flat, 8192, &mut bs).unwrap();
+        assert!(h_flat.tdc);
+        dec.push_packet(&bs).unwrap();
+        let f_flat = dec.take_frame(false).unwrap().unwrap();
+        let mse_flat = mse_y(&flat.planes[0].data, &f_flat.planes[0].data);
+        assert!(
+            mse_flat < 4.0,
+            "transition to flat frame should clear previous texture without ghosting: mse_flat={mse_flat:.2}"
+        );
+
+        // 新解码器在收到关键帧前必须拒绝解码 TDC 帧，收到 force_keyframe 后恢复解码。
+        let mut late_dec = Decoder::with_options(
             info,
             DecoderOptions {
-                acceleration: accel,
+                acceleration: Acceleration::Cpu,
                 ..Default::default()
             },
         )
         .unwrap();
-        no_ref_dec.push_packet(&bs2).unwrap();
-        assert!(!no_ref_dec.frame_ready(true), "无参考帧基线时增量帧不得就绪");
+        late_dec.push_packet(&last_tdc_bs).unwrap();
+        assert!(!late_dec.has_valid_reference());
+        assert!(!late_dec.frame_ready(true));
 
-        // 依次解码 F0 -> F1 -> F2 -> F3 并校验重建质量与无残影。
-        dec.push_packet(&bs0).unwrap();
-        let d0 = dec.take_frame(false).unwrap().unwrap();
-        assert!(psnr_u8(&d0.planes[0].data, &f0.planes[0].data) > 40.0);
-
-        dec.push_packet(&bs1).unwrap();
-        let d1 = dec.take_frame(false).unwrap().unwrap();
-        assert_eq!(d1.planes[0].data, d0.planes[0].data, "静止空增量帧应与上一帧逐像素一致");
-
-        dec.push_packet(&bs2).unwrap();
-        let d2 = dec.take_frame(false).unwrap().unwrap();
-        let p2 = psnr_u8(&d2.planes[0].data, &f2.planes[0].data);
-        assert!(p2 > 40.0, "局部增量帧 PSNR 过低: {p2:.2} dB");
-
-        dec.push_packet(&bs3).unwrap();
-        let d3 = dec.take_frame(false).unwrap().unwrap();
-        let p3 = psnr_u8(&d3.planes[0].data, &f3.planes[0].data);
-        assert!(p3 > 42.0, "CLEAR 擦除棋盘格后 PSNR 过低（可能存在残影）: {p3:.2} dB");
-        // 严格检查左上角原棋盘格区域内部无残影（均接近 128）。
-        let w = info.width as usize;
-        let mut max_ghost_err = 0i32;
-        for yy in 24..104 {
-            for xx in 24..104 {
-                let err = (d3.planes[0].data[yy * w + xx] as i32 - 128).abs();
-                max_ghost_err = max_ghost_err.max(err);
-            }
-        }
-        assert!(max_ghost_err <= 4, "左上角擦除区存在棋盘格残影，最大误差={max_ghost_err}");
-
-        // force_keyframe 后新解码器可直接解码。
-        no_ref_dec.push_packet(&bs4).unwrap();
-        let d4 = no_ref_dec.take_frame(false).unwrap().unwrap();
-        assert!(psnr_u8(&d4.planes[0].data, &f3.planes[0].data) > 42.0);
-    }
-
-    #[test]
-    fn delta_blocks_roundtrip_cpu() {
-        run_delta_sequence_check(Acceleration::Cpu);
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn delta_blocks_roundtrip_vulkan() {
-        let info = VideoInfo::new(128, 128, ChromaSubsampling::Chroma420);
-        if Encoder::with_options(
-            info,
-            crate::encoder::EncoderOptions {
-                acceleration: Acceleration::Vulkan,
-                ..Default::default()
-            },
-        )
-        .is_err()
-        {
-            return; // 无 Vulkan 设备环境跳过
-        }
-        run_delta_sequence_check(Acceleration::Vulkan);
+        enc.force_keyframe();
+        let h_kf = enc.encode_into(&sharp, 16384, &mut bs).unwrap();
+        assert!(!h_kf.tdc, "force_keyframe must emit keyframe");
+        late_dec.push_packet(&bs).unwrap();
+        assert!(late_dec.frame_ready(false));
+        let _ = late_dec.take_frame(false).unwrap().unwrap();
+        assert!(late_dec.has_valid_reference());
     }
 }

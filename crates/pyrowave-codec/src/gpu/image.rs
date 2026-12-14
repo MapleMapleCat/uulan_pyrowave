@@ -412,6 +412,34 @@ impl WaveletPyramid {
         Ok(())
     }
 
+    /// 返回指定分解层级在当前精度档位下是否存为 `R16_SFLOAT`（`false` 表示 `R32_SFLOAT`）。
+    #[inline]
+    pub(crate) fn level_is_f16(&self, level: usize) -> bool {
+        self.precision == Precision::Fp16
+            || (self.precision == Precision::Mixed && level < WAVELET_FP16_LEVELS)
+    }
+
+    /// 构造保留上一帧内容的 `GENERAL → GENERAL` 跨帧内存屏障（用于 TDC 参考金字塔与解码端原地累加）。
+    pub(crate) fn preserve_barriers(&self) -> (usize, [vk::ImageMemoryBarrier<'static>; 2]) {
+        let make = |img: &GpuImage| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img.image)
+                .subresource_range(img.full_range())
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+        };
+        let b0 = make(&self.high_res);
+        if let Some(low) = self.low_res.as_ref() {
+            (2, [b0, make(low)])
+        } else {
+            (1, [b0, vk::ImageMemoryBarrier::default()])
+        }
+    }
+
     /// 构造每帧复写金字塔前的 `UNDEFINED → GENERAL` 丢弃屏障（返回有效条目数 `1` 或 `2` 与固定数组）。
     ///
     /// 设计意图：每帧会全量重写金字塔系数，将 `old_layout` 设为 `UNDEFINED` 可告知驱动

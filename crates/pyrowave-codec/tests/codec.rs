@@ -1506,6 +1506,140 @@ fn upload_single_image_on_ctx(
     }
 }
 
+/// 测试辅助：将单个 `ExternalImage`（处于 `GENERAL` 布局）经 staging buffer 回读到主机内存。
+#[cfg(feature = "vulkan")]
+fn download_single_image_on_ctx(
+    ctx: &uulan_pyrowave::gpu::GpuContext,
+    img: &uulan_pyrowave::gpu::ExternalImage,
+    bpp: usize,
+) -> Vec<u8> {
+    use ash::vk;
+    let device = ctx.device();
+    let queue_family = ctx.queue_family();
+    let total = img.width as usize * img.height as usize * bpp;
+    let pool = unsafe {
+        device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
+                None,
+            )
+            .unwrap()
+    };
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0]
+    };
+    let mem_props = unsafe {
+        ctx.instance()
+            .get_physical_device_memory_properties(ctx.physical_device())
+    };
+    let buf = unsafe {
+        device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(total as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .unwrap()
+    };
+    let req = unsafe { device.get_buffer_memory_requirements(buf) };
+    let mem_idx = (0..mem_props.memory_type_count)
+        .find(|&i| {
+            req.memory_type_bits & (1 << i) != 0
+                && mem_props.memory_types[i as usize].property_flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+        })
+        .unwrap();
+    let mem = unsafe {
+        device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_idx),
+                None,
+            )
+            .unwrap()
+    };
+    let mut out = vec![0u8; total];
+    unsafe {
+        device.bind_buffer_memory(buf, mem, 0).unwrap();
+        device
+            .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_src = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.image)
+            .subresource_range(range)
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_src,
+        );
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: img.width,
+                height: img.height,
+                depth: 1,
+            })];
+        device.cmd_copy_image_to_buffer(
+            cmd,
+            img.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            buf,
+            &region,
+        );
+        device.end_command_buffer(cmd).unwrap();
+        let cbs = [cmd];
+        let submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        let fence = device
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
+        ctx.queue_submit_compute(&[submit], fence).unwrap();
+        device.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+        let ptr = device
+            .map_memory(mem, 0, total as u64, vk::MemoryMapFlags::empty())
+            .unwrap() as *const u8;
+        std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), total);
+        device.unmap_memory(mem);
+        device.destroy_fence(fence, None);
+        device.destroy_command_pool(pool, None);
+        device.destroy_buffer(buf, None);
+        device.free_memory(mem, None);
+    }
+    out
+}
+
 /// 测试辅助：在外部 Vulkan 上下文中将解码端写出的三平面 `ExternalImage`（处于 `GENERAL` 布局）
 /// 经 staging buffer 回读到宿主内存，组装为 `YcbcrFrame` 供画质校验。
 #[cfg(feature = "vulkan")]
@@ -1839,4 +1973,597 @@ fn vulkan_all_precision_tiers_roundtrip_and_cross_decode() {
             );
         }
     }
+}
+
+/// Vulkan TDC 全闭环测试：验证 Mixed 与 Fp32 精度下的
+/// - GPU 编 → GPU 解 静态高频渐进精化；
+/// - GPU 编 → CPU 解 / CPU 编 → GPU 解 三路交叉互解零漂移；
+/// - 切到纯灰帧 CLEAR 无残影；
+/// - `force_keyframe()` 强制关键帧重置。
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_tdc_cross_decode_and_progressive_refinement() {
+    use uulan_pyrowave::{Acceleration, DecoderOptions, EncoderOptions, Precision, TdcConfig};
+
+    let info = VideoInfo::new(640, 360, ChromaSubsampling::Chroma420);
+    // 含高对比 2px 文本笔画风格的高频帧，低预算下首帧必然截断。
+    let mut y_sharp = vec![28u8; 640 * 360];
+    for y in 0..360usize {
+        for x in 0..640usize {
+            if (x / 2 + y / 4) % 2 == 0 && (y % 10 < 5) && x >= 40 && x < 600 {
+                y_sharp[y * 640 + x] = 232;
+            }
+        }
+    }
+    let sharp = YcbcrFrame::new(
+        info,
+        [
+            Plane::with_data(640, 360, y_sharp.clone()).unwrap(),
+            Plane::with_data(320, 180, vec![128u8; 320 * 180]).unwrap(),
+            Plane::with_data(320, 180, vec![128u8; 320 * 180]).unwrap(),
+        ],
+    )
+    .unwrap();
+    // 局部运动帧（在静态高频背景上移动一个高亮块）。
+    let mut y_move = y_sharp;
+    for y in 120..200 {
+        for x in 200..300 {
+            y_move[y * 640 + x] = 240;
+        }
+    }
+    let moved = YcbcrFrame::new(
+        info,
+        [
+            Plane::with_data(640, 360, y_move).unwrap(),
+            Plane::with_data(320, 180, vec![128u8; 320 * 180]).unwrap(),
+            Plane::with_data(320, 180, vec![128u8; 320 * 180]).unwrap(),
+        ],
+    )
+    .unwrap();
+    let flat = YcbcrFrame::new(
+        info,
+        [
+            Plane::with_data(640, 360, vec![128u8; 640 * 360]).unwrap(),
+            Plane::with_data(320, 180, vec![128u8; 320 * 180]).unwrap(),
+            Plane::with_data(320, 180, vec![128u8; 320 * 180]).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    for &precision in &[Precision::Mixed, Precision::Fp32] {
+        let mut gpu_enc = match Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: Acceleration::Vulkan,
+                precision,
+                tdc: TdcConfig {
+                    enabled: true,
+                    refresh_period: 30,
+                    energy_hysteresis: 0.95,
+                },
+                ..Default::default()
+            },
+        ) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let mut gpu_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Vulkan,
+                precision,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cpu_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Cpu,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let budget = 8 * 1024;
+        let mut bs = Vec::new();
+        let h0 = gpu_enc.encode_into(&sharp, budget, &mut bs).unwrap();
+        assert!(!h0.tdc, "{precision:?}: frame 0 must be keyframe");
+        gpu_dec.push_packet(&bs).unwrap();
+        let g0 = gpu_dec.take_frame(false).unwrap().unwrap();
+        cpu_dec.push_packet(&bs).unwrap();
+        let c0 = cpu_dec.take_frame(false).unwrap().unwrap();
+        let psnr0 = psnr(&sharp, &g0.to_ycbcr_frame());
+        assert!(
+            (psnr0 - psnr(&sharp, &c0.to_ycbcr_frame())).abs() < 0.08,
+            "{precision:?} frame 0 GPU vs CPU decode diverged"
+        );
+
+        // 连续 6 帧静止高频帧：验证渐进精化 + GPU/CPU 交叉互解零漂移。
+        let mut psnr_refined = psnr0;
+        for step in 1..=6 {
+            let h = gpu_enc.encode_into(&sharp, budget, &mut bs).unwrap();
+            assert!(h.tdc, "{precision:?}: frame {step} must be TDC");
+            gpu_dec.push_packet(&bs).unwrap();
+            let g = gpu_dec.take_frame(false).unwrap().unwrap();
+            cpu_dec.push_packet(&bs).unwrap();
+            let c = cpu_dec.take_frame(false).unwrap().unwrap();
+            let gp = psnr(&sharp, &g.to_ycbcr_frame());
+            let cp = psnr(&sharp, &c.to_ycbcr_frame());
+            assert!(
+                (gp - cp).abs() < 0.15,
+                "{precision:?} step {step}: GPU({gp:.2}) vs CPU({cp:.2}) cross-decode drifted"
+            );
+            psnr_refined = gp;
+        }
+        assert!(
+            psnr_refined > psnr0 + 4.0,
+            "{precision:?}: GPU TDC did not refine static content: f0={psnr0:.2}, f6={psnr_refined:.2}"
+        );
+
+        // 局部运动帧。
+        let hm = gpu_enc.encode_into(&moved, 24 * 1024, &mut bs).unwrap();
+        assert!(hm.tdc);
+        gpu_dec.push_packet(&bs).unwrap();
+        let gm = gpu_dec.take_frame(false).unwrap().unwrap();
+        cpu_dec.push_packet(&bs).unwrap();
+        let cm = cpu_dec.take_frame(false).unwrap().unwrap();
+        assert!(
+            (psnr(&moved, &gm.to_ycbcr_frame()) - psnr(&moved, &cm.to_ycbcr_frame())).abs() < 0.15
+        );
+
+        // 切到纯灰帧：验证 GPU CLEAR 块彻底清零旧高频纹理。
+        let hf = gpu_enc.encode_into(&flat, 24 * 1024, &mut bs).unwrap();
+        assert!(hf.tdc);
+        gpu_dec.push_packet(&bs).unwrap();
+        let gf = gpu_dec.take_frame(false).unwrap().unwrap();
+        let flat_psnr = psnr(&flat, &gf.to_ycbcr_frame());
+        assert!(
+            flat_psnr > 42.0,
+            "{precision:?}: CLEAR to flat frame left ghosting (PSNR={flat_psnr:.2} dB)"
+        );
+
+        // force_keyframe 必须发出关键帧且可被全新 GPU 解码器独立解码。
+        gpu_enc.force_keyframe();
+        let hkf = gpu_enc.encode_into(&sharp, 32 * 1024, &mut bs).unwrap();
+        assert!(!hkf.tdc);
+        let mut fresh_gpu_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Vulkan,
+                precision,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fresh_gpu_dec.push_packet(&bs).unwrap();
+        let _ = fresh_gpu_dec.take_frame(false).unwrap().unwrap();
+        assert!(fresh_gpu_dec.has_valid_reference());
+    }
+
+    // 反向交叉验证：CPU TDC 编码 → GPU 解码。
+    let mut cpu_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            tdc: TdcConfig::enabled(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut bs = Vec::new();
+    for src in [&sharp, &sharp, &sharp, &moved, &flat] {
+        cpu_enc.encode_into(src, 16 * 1024, &mut bs).unwrap();
+        gpu_dec.push_packet(&bs).unwrap();
+        let g = gpu_dec.take_frame(false).unwrap().unwrap();
+        cpu_dec.push_packet(&bs).unwrap();
+        let c = cpu_dec.take_frame(false).unwrap().unwrap();
+        let gp = psnr(src, &g.to_ycbcr_frame());
+        let cp = psnr(src, &c.to_ycbcr_frame());
+        let close = (gp.is_infinite() && cp.is_infinite()) || (gp - cp).abs() < 0.15;
+        assert!(
+            close,
+            "CPU->GPU TDC cross-decode diverged: GPU={gp:.2} vs CPU={cp:.2}"
+        );
+    }
+}
+
+/// Vulkan TDC 双帧上下文交错流水线测试（ctx 0 / ctx 1 交替编码与异步解码）。
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_tdc_dual_context_pipelined() {
+    use uulan_pyrowave::{Acceleration, DecoderOptions, EncoderOptions, Precision, TdcConfig};
+
+    let info = VideoInfo::new(640, 360, ChromaSubsampling::Chroma420);
+    let frame = make_frame(info);
+    let mut enc = match Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            tdc: TdcConfig::enabled(),
+            ..Default::default()
+        },
+    ) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut y = vec![0u8; 640 * 360];
+    let mut cb = vec![0u8; 320 * 180];
+    let mut cr = vec![0u8; 320 * 180];
+    let mut bs = Vec::new();
+
+    let mut psnr0 = 0.0f32;
+    let mut psnr_last = 0.0f32;
+    for i in 0..8usize {
+        let ctx = i & 1;
+        enc.set_frame_context(ctx).unwrap();
+        let hdr = enc.encode_into(&frame, 24 * 1024, &mut bs).unwrap();
+        assert_eq!(hdr.tdc, i > 0);
+        dec.push_packet(&bs).unwrap();
+        assert!(dec.take_frame_async(false, ctx).unwrap().is_some());
+        dec.complete_frame_into(ctx, [&mut y, &mut cb, &mut cr])
+            .unwrap();
+        let recon = YcbcrFrame::new(
+            info,
+            [
+                Plane::with_data(640, 360, y.clone()).unwrap(),
+                Plane::with_data(320, 180, cb.clone()).unwrap(),
+                Plane::with_data(320, 180, cr.clone()).unwrap(),
+            ],
+        )
+        .unwrap();
+        let p = psnr(&frame, &recon);
+        if i == 0 {
+            psnr0 = p;
+        }
+        psnr_last = p;
+        assert!(p > 22.0, "dual-context TDC frame {i} PSNR too low: {p:.2} dB");
+    }
+    assert!(
+        psnr_last > psnr0 + 4.0,
+        "dual-context TDC did not refine: f0={psnr0:.2} dB, f7={psnr_last:.2} dB"
+    );
+}
+
+/// 借用 3-plane 切片（含行步距）`encode_planes_into` 在 CPU 与 Vulkan 4:4:4 下的往返与互通测试。
+#[test]
+fn encode_planes_into_444_cpu_and_vulkan() {
+    use uulan_pyrowave::{Acceleration, DecoderOptions, EncoderOptions};
+
+    let info = VideoInfo::new(256, 192, ChromaSubsampling::Chroma444);
+    let frame = make_frame(info);
+    let (w, h) = (info.width as usize, info.height as usize);
+    let stride = w + 16;
+    let mut padded = [
+        vec![0xAAu8; stride * h],
+        vec![0x55u8; stride * h],
+        vec![0x33u8; stride * h],
+    ];
+    for c in 0..3 {
+        for y in 0..h {
+            padded[c][y * stride..y * stride + w]
+                .copy_from_slice(&frame.planes[c].data[y * w..(y + 1) * w]);
+        }
+    }
+
+    let mut cpu_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cpu_bs = Vec::new();
+    let hdr = cpu_enc
+        .encode_planes_into(
+            [&padded[0], &padded[1], &padded[2]],
+            [stride, stride, stride],
+            64 * 1024,
+            &mut cpu_bs,
+        )
+        .unwrap();
+    assert_eq!(hdr.chroma, ChromaSubsampling::Chroma444);
+
+    let mut cpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cpu_dec.push_packet(&cpu_bs).unwrap();
+    let decoded_cpu = cpu_dec.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+    let p_cpu = psnr(&frame, &decoded_cpu);
+    assert!(p_cpu > 35.0, "CPU 4:4:4 encode_planes_into PSNR too low: {p_cpu:.2} dB");
+
+    #[cfg(feature = "vulkan")]
+    {
+        if let Ok(mut gpu_enc) = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: Acceleration::Vulkan,
+                ..Default::default()
+            },
+        ) {
+            let mut gpu_bs = Vec::new();
+            let ghdr = gpu_enc
+                .encode_planes_into(
+                    [&padded[0], &padded[1], &padded[2]],
+                    [stride, stride, stride],
+                    64 * 1024,
+                    &mut gpu_bs,
+                )
+                .unwrap();
+            assert_eq!(ghdr.chroma, ChromaSubsampling::Chroma444);
+
+            let mut gpu_dec = Decoder::with_options(
+                info,
+                DecoderOptions {
+                    acceleration: Acceleration::Vulkan,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            gpu_dec.push_packet(&gpu_bs).unwrap();
+            let decoded_gpu = gpu_dec.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+            let p_gpu = psnr(&frame, &decoded_gpu);
+            assert!(p_gpu > 35.0, "Vulkan 4:4:4 encode_planes_into PSNR too low: {p_gpu:.2} dB");
+
+            // Cross-decode GPU 4:4:4 bitstream on CPU decoder.
+            cpu_dec.reset();
+            cpu_dec.push_packet(&gpu_bs).unwrap();
+            let cross = cpu_dec.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+            let p_cross = psnr(&frame, &cross);
+            let max_diff = (0..3)
+                .flat_map(|c| {
+                    decoded_gpu.planes[c]
+                        .data
+                        .iter()
+                        .zip(&cross.planes[c].data)
+                        .map(|(&a, &b)| a.abs_diff(b))
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1 && (p_gpu - p_cross).abs() < 0.5,
+                "GPU->CPU 4:4:4 cross-decode diverged: GPU={p_gpu:.2} vs CPU={p_cross:.2}, max_diff={max_diff}"
+            );
+        }
+    }
+}
+
+/// Vulkan 4:4:4 零拷贝全链路（BGRA8 → GpuScaler 4:4:4 → DWT/Quant/RDO/Pack → iDWT → ycbcr_to_rgba RGBA8）：
+/// 使用 1 像素红/蓝竖条纹验证 4:4:4 完整保留每像素色度锐度（4:2:0 会将其平均混成灰紫）。
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_444_gpu_scaler_bgra_to_rgba_preserves_full_chroma() {
+    use uulan_pyrowave::gpu::{
+        vk, ColorSpace, ExternalImage, ExternalImageDesc, ExternalQueueRef, GpuContext, GpuSyncOp,
+        ScaledEncodeInfo,
+    };
+    use uulan_pyrowave::{Acceleration, DecoderOptions, EncoderOptions, YcbcrRange};
+
+    let ctx = match GpuContext::shared() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    if !ctx.info().external_memory {
+        return;
+    }
+    #[cfg(windows)]
+    let mem_type = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
+    #[cfg(unix)]
+    let mem_type = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+
+    let (w, h) = (256u32, 192u32);
+    let mut info = VideoInfo::new(w, h, ChromaSubsampling::Chroma444);
+    info.ycbcr_range = YcbcrRange::Limited;
+
+    // 1px 红/蓝交替竖条纹：偶数 x 为纯红 (R=230,G=30,B=30)，奇数 x 为纯蓝 (R=30,G=30,B=230)。
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let i = (y * w as usize + x) * 4;
+            if x % 2 == 0 {
+                bgra[i] = 30;
+                bgra[i + 1] = 30;
+                bgra[i + 2] = 230;
+                bgra[i + 3] = 255;
+            } else {
+                bgra[i] = 230;
+                bgra[i + 1] = 30;
+                bgra[i + 2] = 30;
+                bgra[i + 3] = 255;
+            }
+        }
+    }
+
+    let in_desc = ExternalImageDesc::bgra8(
+        w,
+        h,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    );
+    let in_img = ExternalImage::create_exportable(ctx.clone(), &in_desc, mem_type).unwrap();
+    upload_single_image_on_ctx(&ctx, &in_img, &bgra, 4);
+    let in_view = in_img
+        .create_plane_view(vk::ImageAspectFlags::COLOR, vk::ImageUsageFlags::SAMPLED)
+        .unwrap();
+
+    let out_desc = ExternalImageDesc::rgba8(
+        w,
+        h,
+        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+    );
+    let out_img = ExternalImage::create_exportable(ctx.clone(), &out_desc, mem_type).unwrap();
+    let out_view = out_img
+        .create_plane_view(vk::ImageAspectFlags::COLOR, vk::ImageUsageFlags::STORAGE)
+        .unwrap();
+
+    let mut enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Vulkan,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Vulkan,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let scale_info = ScaledEncodeInfo {
+        input_color_space: ColorSpace::SrgbNonlinear,
+        output_color_space: ColorSpace::SrgbNonlinear,
+        ycbcr_range: YcbcrRange::Limited,
+        ycbcr_range_bit_depth: 8,
+        ycbcr_chroma_midpoint: 128.0 / 255.0,
+        skip_dither: true,
+        ..Default::default()
+    };
+    let mut bs = Vec::new();
+    let hdr = enc
+        .encode_gpu_scaled_into(&in_view, &scale_info, None, None, 256 << 10, &mut bs)
+        .unwrap();
+    assert_eq!(hdr.chroma, ChromaSubsampling::Chroma444);
+
+    dec.push_packet(&bs).unwrap();
+    let acquire = GpuSyncOp {
+        images: vec![ExternalQueueRef {
+            image: out_img.image,
+            queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            layout: vk::ImageLayout::GENERAL,
+        }],
+        sync: None,
+    };
+    assert!(dec
+        .take_frame_gpu_rgba(false, &out_view, Some(&acquire), None)
+        .unwrap()
+        .is_some());
+
+    // 将外部 RGBA8 图像回读到主机内存校验中心区域红/蓝 1px 条纹分离度。
+    let rgba = download_single_image_on_ctx(&ctx, &out_img, 4);
+    let y = (h / 2) as usize;
+    let x_red = (w / 2) as usize & !1;
+    let x_blue = x_red + 1;
+    let r_px = &rgba[(y * w as usize + x_red) * 4..][..4];
+    let b_px = &rgba[(y * w as usize + x_blue) * 4..][..4];
+    assert!(
+        r_px[0] > 200 && r_px[2] < 60,
+        "4:4:4 red stripe corrupted: rgba={r_px:?}"
+    );
+    assert!(
+        b_px[2] > 200 && b_px[0] < 60,
+        "4:4:4 blue stripe corrupted: rgba={b_px:?}"
+    );
+}
+
+/// Vulkan 4:4:4 TDC 渐进细化与 CPU/GPU 互解测试。
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_tdc_444_cross_decode_and_progressive_refinement() {
+    use uulan_pyrowave::{Acceleration, DecoderOptions, EncoderOptions, Precision, TdcConfig};
+
+    let info = VideoInfo::new(320, 180, ChromaSubsampling::Chroma444);
+    let frame = make_frame(info);
+    let mut enc = match Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            tdc: TdcConfig::enabled(),
+            ..Default::default()
+        },
+    ) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut gpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut bs = Vec::new();
+    let mut p0 = 0.0f32;
+    let mut p_last = 0.0f32;
+    for i in 0..6usize {
+        let hdr = enc.encode_into(&frame, 18 * 1024, &mut bs).unwrap();
+        assert_eq!(hdr.chroma, ChromaSubsampling::Chroma444);
+        assert_eq!(hdr.tdc, i > 0);
+        gpu_dec.push_packet(&bs).unwrap();
+        let g = gpu_dec.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+        cpu_dec.push_packet(&bs).unwrap();
+        let c = cpu_dec.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+        let pg = psnr(&frame, &g);
+        let pc = psnr(&frame, &c);
+        let max_diff = (0..3)
+            .flat_map(|comp| {
+                g.planes[comp]
+                    .data
+                    .iter()
+                    .zip(&c.planes[comp].data)
+                    .map(|(&a, &b)| a.abs_diff(b))
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1 && (pg - pc).abs() < 0.5,
+            "4:4:4 TDC frame {i} GPU/CPU cross-decode diverged: GPU={pg:.2} vs CPU={pc:.2}, max_diff={max_diff}"
+        );
+        if i == 0 {
+            p0 = pg;
+        }
+        p_last = pg;
+    }
+    assert!(
+        p_last > p0 + 3.0,
+        "4:4:4 TDC did not refine: f0={p0:.2} dB, f5={p_last:.2} dB"
+    );
 }

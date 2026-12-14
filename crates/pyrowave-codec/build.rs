@@ -68,6 +68,35 @@ fn main() {
                     status.code()
                 );
             }
+        } else if stem == "dequant" {
+            // `dequant.comp` 按存储图像格式（r16f/r32f）与角色（解码端 dequant / 编码端 update_ref）
+            // 编译 4 份 SPIR-V，既避免依赖 shaderStorageImageReadWithoutFormat，又保证编解码重建逐位同构。
+            for (out_name, fmt, upd) in [
+                ("dequant_r16f", "r16f", "0"),
+                ("dequant_r32f", "r32f", "0"),
+                ("update_ref_r16f", "r16f", "1"),
+                ("update_ref_r32f", "r32f", "1"),
+            ] {
+                let spv = out_dir.join(format!("{out_name}.spv"));
+                let status = Command::new(&glslc)
+                    .arg("-fshader-stage=compute")
+                    .arg("-O")
+                    .arg("--target-env=vulkan1.2")
+                    .arg(format!("-I{}", shader_dir.display()))
+                    .arg(format!("-DCOEFF_FMT={fmt}"))
+                    .arg(format!("-DUPDATE_REF={upd}"))
+                    .arg("-o")
+                    .arg(&spv)
+                    .arg(&source)
+                    .status()
+                    .unwrap_or_else(|e| panic!("运行 glslc 失败: {e}"));
+                assert!(
+                    status.success(),
+                    "glslc 编译 {} ({out_name}) 失败（退出码 {:?}）",
+                    source.display(),
+                    status.code()
+                );
+            }
         } else {
             // 其余着色器（quant/dequant/rdo_*/pack/orig_pack/scaler）精度固定，
             // 仅需编译单份 SPIR-V；变体参数在运行时通过 specialization constants 注入。

@@ -870,13 +870,11 @@ impl MainView {
 
         let size = settings.resolution.estimate(native);
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
-        let chroma_444 = hevc && settings.chroma_444;
+        let pyrowave = settings.codec.is_pyrowave();
+        let chroma_444 = (hevc || pyrowave) && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
-        if size.0 as u64 * size.1 as u64 > 2560 * 1600
-            && !hevc
-            && !settings.codec.is_pyrowave()
-        {
+        if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc && !pyrowave {
             hints.push("提示：4K 建议用 HEVC。Mac 的 H.264 编码 4K 一帧约 23 ms，HEVC 约 10 ms。");
         }
         if settings.codec == CodecPref::PyroWave {
@@ -892,8 +890,8 @@ impl MainView {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
         }
         if settings.chroma_444 && settings.codec == CodecPref::H264 {
-            hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
-        } else if settings.chroma_444 && hevc_ok == Some(false) {
+            hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC) 与 PyroWave，当前选择了 H.264，连接时会自动回退 4:2:0。");
+        } else if settings.chroma_444 && !pyrowave && hevc_ok == Some(false) {
             hints.push(
                 "这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。",
             );
@@ -978,8 +976,10 @@ impl MainView {
                     size.1,
                     settings.fps,
                     match (settings.codec, hevc, chroma_444) {
-                        (CodecPref::PyroWave, _, _) => "PyroWave (CPU)",
-                        (CodecPref::PyroWaveGpu, _, _) => "PyroWave (GPU)",
+                        (CodecPref::PyroWave, _, true) => "PyroWave (CPU) 4:4:4",
+                        (CodecPref::PyroWave, _, false) => "PyroWave (CPU)",
+                        (CodecPref::PyroWaveGpu, _, true) => "PyroWave (GPU) 4:4:4",
+                        (CodecPref::PyroWaveGpu, _, false) => "PyroWave (GPU)",
                         (_, true, true) => "HEVC 4:4:4",
                         (_, true, false) => "HEVC",
                         (_, false, _) => "H.264",
@@ -1716,16 +1716,16 @@ impl MainView {
                 }
             }),
         );
-        let chroma_no_hevc = s.hevc == Some(false);
-        let chroma_h264 = st.codec == CodecPref::H264;
         let chroma_pyrowave = st.codec.is_pyrowave();
-        let chroma_disabled = busy || chroma_no_hevc || chroma_h264 || chroma_pyrowave;
-        let chroma_tip = if chroma_no_hevc {
+        let chroma_no_hevc = !chroma_pyrowave && s.hevc == Some(false);
+        let chroma_h264 = st.codec == CodecPref::H264;
+        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
+        let chroma_tip = if chroma_pyrowave {
+            "开启后局域网小字与代码边缘更锐利；PyroWave 使用全分辨率 4:4:4 小波编解码"
+        } else if chroma_no_hevc {
             "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
         } else if chroma_h264 {
-            "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"
-        } else if chroma_pyrowave {
-            "PyroWave 当前只编码 4:2:0，不支持 4:4:4"
+            "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 与 PyroWave 支持 4:4:4"
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
@@ -1792,7 +1792,7 @@ impl MainView {
                             "4:4:4 清晰文字（办公/代码）",
                             Some(chroma_tip.into()),
                             Switch::new("chroma_444")
-                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264 && !chroma_pyrowave)
+                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264)
                                 .small()
                                 .disabled(chroma_disabled)
                                 .on_click(cx.listener(|this, c: &bool, _, cx| {

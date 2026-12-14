@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 pub use ash::vk;
 pub use context::{DeviceFilter, GpuContext, GpuInfo};
 pub use decode::GpuDecoder;
-pub use encode::{GpuBlockMeta, GpuEncoded, GpuEncoder, FRAME_CONTEXTS};
+pub use encode::{GpuBlockMeta, GpuEncoded, GpuEncoder, GpuTdcFrame, FRAME_CONTEXTS};
 pub use interop::{
     ExternalImage, ExternalImageDesc, ExternalMemoryHandle, ExternalPlaneView, ExternalQueueRef,
     ExternalSemaphoreHandle, ExternalSync, GpuSyncOp, GpuSyncPoint,

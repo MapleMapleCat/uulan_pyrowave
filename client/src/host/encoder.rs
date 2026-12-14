@@ -134,25 +134,41 @@ impl FramePace {
     }
 }
 
-fn pyrowave_target_bytes(w: u32, h: u32, kbps: u64, eff_interval_us: u64) -> usize {
+fn pyrowave_target_bytes_for_blocks(
+    block_count: u64,
+    kbps: u64,
+    eff_interval_us: u64,
+) -> usize {
     let raw_bytes =
         ((kbps as u128) * 1_000 / 8).saturating_mul(eff_interval_us as u128) / 1_000_000;
     // Match GpuEncoder::bitstream_capacity and GpuDecoder::payload_capacity (block_count * 2560,
     // min 1 MiB) and UDP's u16::MAX fragment ceiling (~76 MiB): this is the uncompressed-level
     // physical ceiling beyond which PyroWave emits zero extra bits, while imposing no artificial
     // bitrate cap (low or high).
-    let aligned_w = ((w as u64) + 63) & !63;
-    let aligned_h = ((h as u64) + 63) & !63;
-    let blocks_x = aligned_w / 32;
-    let blocks_y = aligned_h / 32;
-    let luma_blocks = blocks_x.saturating_mul(blocks_y);
-    let chroma_blocks = blocks_x.div_ceil(2).saturating_mul(blocks_y.div_ceil(2)) * 2;
-    let block_count = luma_blocks.saturating_add(chroma_blocks);
     let codec_cap = block_count.saturating_mul(2560).max(1 << 20);
     let udp_cap = (u16::MAX as u64).saturating_mul(crate::proto::MAX_PAYLOAD as u64);
     let max_frame_bytes = codec_cap.min(udp_cap) as u128;
     // Minimum 8 bytes for PyroWave's SequenceHeader.
     raw_bytes.clamp(8, max_frame_bytes) as usize
+}
+
+#[cfg(test)]
+fn pyrowave_target_bytes(
+    w: u32,
+    h: u32,
+    chroma_444: bool,
+    kbps: u64,
+    eff_interval_us: u64,
+) -> usize {
+    let chroma = if chroma_444 {
+        ChromaSubsampling::Chroma444
+    } else {
+        ChromaSubsampling::Chroma420
+    };
+    let block_count = uulan_pyrowave::Geometry::new(VideoInfo::new(w, h, chroma))
+        .map(|g| g.block_count as u64)
+        .unwrap_or(1);
+    pyrowave_target_bytes_for_blocks(block_count, kbps, eff_interval_us)
 }
 
 const PYRO_GPU_RING: usize = 4;
@@ -167,6 +183,12 @@ enum PyroJob {
     },
     Cpu {
         nv12: Vec<u8>,
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    },
+    CpuI444 {
+        i444: Vec<u8>,
         capture_us: u64,
         enc_in_us: u64,
         cap_wait_us: u32,
@@ -189,6 +211,7 @@ struct PyroShared {
     fps: AtomicU32,
     kbps: AtomicU32,
     force_key: AtomicBool,
+    tdc_enabled: AtomicBool,
     next_id: Arc<AtomicU32>,
     out: Output,
     stats: Arc<EncStats>,
@@ -206,8 +229,8 @@ struct PyroGpuProducer {
 ///
 /// When D3D11 ↔ Vulkan interop is available, `submit_gpu` copies/blits directly into a 4-slot
 /// shared BGRA8 texture ring and signals a shared `ID3D11Fence` (zero CPU readback, zero capture
-/// stall), letting Vulkan perform RGB→YCbCr 4:2:0 + DWT + Quant + RDO + Pack in one submission.
-/// Otherwise `submit_nv12` feeds the same async worker thread with recycled CPU NV12 buffers.
+/// stall), letting Vulkan perform RGB→YCbCr 4:2:0/4:4:4 + DWT + Quant + RDO + Pack in one submission.
+/// Otherwise `submit_nv12` / `submit_i444` feed the same async worker thread with recycled CPU buffers.
 struct PyroWaveEncoder {
     shared: Arc<PyroShared>,
     gpu: Option<PyroGpuProducer>,
@@ -297,12 +320,56 @@ impl PyroWaveEncoder {
             .unwrap_or_else(|| Vec::with_capacity(need));
         buf.clear();
         buf.extend_from_slice(&nv12[..need]);
-        if let Some(PyroJob::Cpu { nv12: old, .. }) = mb.pending.replace(PyroJob::Cpu {
+        if let Some(old) = match mb.pending.replace(PyroJob::Cpu {
             nv12: buf,
             capture_us,
             enc_in_us,
             cap_wait_us,
         }) {
+            Some(PyroJob::Cpu { nv12, .. }) => Some(nv12),
+            Some(PyroJob::CpuI444 { i444, .. }) => Some(i444),
+            _ => None,
+        } {
+            mb.recycle_buf = Some(old);
+        }
+        self.shared.cv_worker.notify_one();
+        Ok(())
+    }
+
+    fn submit_i444(
+        &self,
+        i444: &[u8],
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let need = w * h * 3;
+        if i444.len() < need {
+            bail!(
+                "PyroWave 4:4:4: I444 buffer is {} bytes, need {}",
+                i444.len(),
+                need
+            );
+        }
+        let mut mb = self.shared.mailbox.lock().unwrap();
+        Self::check_err(&mut mb)?;
+        let mut buf = mb
+            .recycle_buf
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(need));
+        buf.clear();
+        buf.extend_from_slice(&i444[..need]);
+        if let Some(old) = match mb.pending.replace(PyroJob::CpuI444 {
+            i444: buf,
+            capture_us,
+            enc_in_us,
+            cap_wait_us,
+        }) {
+            Some(PyroJob::Cpu { nv12, .. }) => Some(nv12),
+            Some(PyroJob::CpuI444 { i444, .. }) => Some(i444),
+            _ => None,
+        } {
             mb.recycle_buf = Some(old);
         }
         self.shared.cv_worker.notify_one();
@@ -378,13 +445,15 @@ impl PyroWorker {
 
             let fps = self.shared.fps.load(Relaxed).max(1);
             let kbps = self.shared.kbps.load(Relaxed) as u64;
-            let force_key = self.shared.force_key.swap(false, Relaxed);
-            if force_key {
+            let want_tdc = self.shared.tdc_enabled.load(Relaxed);
+            self.codec.set_tdc_enabled(want_tdc);
+            if self.shared.force_key.swap(false, Relaxed) {
                 self.codec.force_keyframe();
             }
             let started = Instant::now();
             let eff_interval_us = self.pace.next_interval_us(started, fps);
-            let target_bytes = pyrowave_target_bytes(self.width, self.height, kbps, eff_interval_us);
+            let block_count = self.codec.geometry().block_count as u64;
+            let target_bytes = pyrowave_target_bytes_for_blocks(block_count, kbps, eff_interval_us);
             let mut data = Vec::new();
 
             let (res, capture_us, enc_in_us, cap_wait_us, recycled_buf) = match job {
@@ -395,61 +464,29 @@ impl PyroWorker {
                     enc_in_us,
                     cap_wait_us,
                 } => {
-                    // 静止重复帧（Desktop Duplication 确认画面 0 变化）且无需强制关键帧：
-                    // 直接输出 8 B 空增量帧，跳过 GPU 编码并把静止重组/带宽降至 ~0。
-                    if cap_wait_us == u32::MAX && !force_key {
-                        if let Some(hdr) = self.codec.emit_empty_delta(&mut data) {
-                            (Ok(hdr), capture_us, enc_in_us, cap_wait_us, None)
-                        } else {
-                            data.reserve(target_bytes.min(1024 * 1024));
-                            let vk_slot = &self.vk_slots.as_ref().expect("vk_slots")[slot];
-                            let fence = self.fence.as_ref().expect("fence");
-                            let acquire = vk_slot.sync_op(Some(fence.vk_point(fence_val)));
-                            let release = vk_slot.sync_op(None);
-                            let scale_info = ScaledEncodeInfo {
-                                ycbcr_range: YcbcrRange::Limited,
-                                ycbcr_range_bit_depth: 8,
-                                ycbcr_chroma_midpoint: 128.0 / 255.0,
-                                ..Default::default()
-                            };
-                            let r = self
-                                .codec
-                                .encode_gpu_scaled_into(
-                                    &vk_slot.view,
-                                    &scale_info,
-                                    Some(&acquire),
-                                    Some(&release),
-                                    target_bytes,
-                                    &mut data,
-                                )
-                                .context("PyroWave GPU zero-copy encode");
-                            (r, capture_us, enc_in_us, cap_wait_us, None)
-                        }
-                    } else {
-                        data.reserve(target_bytes.min(1024 * 1024));
-                        let vk_slot = &self.vk_slots.as_ref().expect("vk_slots")[slot];
-                        let fence = self.fence.as_ref().expect("fence");
-                        let acquire = vk_slot.sync_op(Some(fence.vk_point(fence_val)));
-                        let release = vk_slot.sync_op(None);
-                        let scale_info = ScaledEncodeInfo {
-                            ycbcr_range: YcbcrRange::Limited,
-                            ycbcr_range_bit_depth: 8,
-                            ycbcr_chroma_midpoint: 128.0 / 255.0,
-                            ..Default::default()
-                        };
-                        let r = self
-                            .codec
-                            .encode_gpu_scaled_into(
-                                &vk_slot.view,
-                                &scale_info,
-                                Some(&acquire),
-                                Some(&release),
-                                target_bytes,
-                                &mut data,
-                            )
-                            .context("PyroWave GPU zero-copy encode");
-                        (r, capture_us, enc_in_us, cap_wait_us, None)
-                    }
+                    data.reserve(target_bytes.min(1024 * 1024));
+                    let vk_slot = &self.vk_slots.as_ref().expect("vk_slots")[slot];
+                    let fence = self.fence.as_ref().expect("fence");
+                    let acquire = vk_slot.sync_op(Some(fence.vk_point(fence_val)));
+                    let release = vk_slot.sync_op(None);
+                    let scale_info = ScaledEncodeInfo {
+                        ycbcr_range: YcbcrRange::Limited,
+                        ycbcr_range_bit_depth: 8,
+                        ycbcr_chroma_midpoint: 128.0 / 255.0,
+                        ..Default::default()
+                    };
+                    let r = self
+                        .codec
+                        .encode_gpu_scaled_into(
+                            &vk_slot.view,
+                            &scale_info,
+                            Some(&acquire),
+                            Some(&release),
+                            target_bytes,
+                            &mut data,
+                        )
+                        .context("PyroWave GPU zero-copy encode");
+                    (r, capture_us, enc_in_us, cap_wait_us, None)
                 }
                 PyroJob::Cpu {
                     nv12,
@@ -457,45 +494,47 @@ impl PyroWorker {
                     enc_in_us,
                     cap_wait_us,
                 } => {
-                    if cap_wait_us == u32::MAX && !force_key {
-                        if let Some(hdr) = self.codec.emit_empty_delta(&mut data) {
-                            (Ok(hdr), capture_us, enc_in_us, cap_wait_us, Some(nv12))
-                        } else {
-                            data.reserve(target_bytes.min(1024 * 1024));
-                            let r = self
-                                .codec
-                                .encode_nv12_into(
-                                    &nv12[..luma_len],
-                                    w,
-                                    &nv12[luma_len..],
-                                    w,
-                                    target_bytes,
-                                    &mut data,
-                                )
-                                .context("PyroWave encode");
-                            (r, capture_us, enc_in_us, cap_wait_us, Some(nv12))
-                        }
-                    } else {
-                        data.reserve(target_bytes.min(1024 * 1024));
-                        let r = self
-                            .codec
-                            .encode_nv12_into(
-                                &nv12[..luma_len],
-                                w,
-                                &nv12[luma_len..],
-                                w,
-                                target_bytes,
-                                &mut data,
-                            )
-                            .context("PyroWave encode");
-                        (r, capture_us, enc_in_us, cap_wait_us, Some(nv12))
-                    }
+                    data.reserve(target_bytes.min(1024 * 1024));
+                    let r = self
+                        .codec
+                        .encode_nv12_into(
+                            &nv12[..luma_len],
+                            w,
+                            &nv12[luma_len..],
+                            w,
+                            target_bytes,
+                            &mut data,
+                        )
+                        .context("PyroWave encode");
+                    (r, capture_us, enc_in_us, cap_wait_us, Some(nv12))
+                }
+                PyroJob::CpuI444 {
+                    i444,
+                    capture_us,
+                    enc_in_us,
+                    cap_wait_us,
+                } => {
+                    data.reserve(target_bytes.min(1024 * 1024));
+                    let r = self
+                        .codec
+                        .encode_planes_into(
+                            [
+                                &i444[..luma_len],
+                                &i444[luma_len..luma_len * 2],
+                                &i444[luma_len * 2..luma_len * 3],
+                            ],
+                            [w, w, w],
+                            target_bytes,
+                            &mut data,
+                        )
+                        .context("PyroWave 4:4:4 encode");
+                    (r, capture_us, enc_in_us, cap_wait_us, Some(i444))
                 }
             };
 
             match res {
                 Ok(hdr) => {
-                    let key = !hdr.delta;
+                    let key = !hdr.tdc;
                     let enc_done_us = now_us();
                     let encode_us = enc_done_us.saturating_sub(enc_in_us);
                     let id = self.shared.next_id.fetch_add(1, Relaxed);
@@ -878,6 +917,7 @@ impl Encoder {
                 h,
                 fps,
                 kbps,
+                want_444,
                 want_pyrowave_gpu,
                 next_id,
                 out,
@@ -1037,12 +1077,18 @@ impl Encoder {
         h: u32,
         fps: u32,
         kbps: u32,
+        want_444: bool,
         want_gpu: bool,
         next_id: Arc<AtomicU32>,
         out: Output,
         stats: Arc<EncStats>,
     ) -> Result<Encoder> {
-        let mut info = VideoInfo::new(w, h, ChromaSubsampling::Chroma420);
+        let chroma = if want_444 {
+            ChromaSubsampling::Chroma444
+        } else {
+            ChromaSubsampling::Chroma420
+        };
+        let mut info = VideoInfo::new(w, h, chroma);
         info.ycbcr_range = YcbcrRange::Limited;
         // GPU 选项优先使用 Vulkan（无 Vulkan 时回退 CPU）；CPU 选项或 UULAN_PYROWAVE_CPU=1 强制 CPU。
         let acceleration = if !want_gpu || env_on("UULAN_PYROWAVE_CPU") {
@@ -1055,15 +1101,12 @@ impl Encoder {
         } else {
             None
         };
-        let delta_blocks = !env_on("UULAN_PYROWAVE_NO_DELTA");
         let codec = PyroWaveCodec::with_options(
             info,
             EncoderOptions {
                 acceleration,
                 precision: Precision::from_env(),
                 device_luid,
-                delta_blocks,
-                intra_refresh_frames: if delta_blocks { 240 } else { 0 },
                 ..Default::default()
             },
         )
@@ -1117,17 +1160,18 @@ impl Encoder {
         }
 
         let zc = gpu_producer.is_some();
+        let tag = if want_444 { "PyroWave 4:4:4" } else { "PyroWave" };
         let name = if gpu {
             let suffix = if zc { ", zero-copy" } else { "" };
             match codec.gpu_name() {
-                Some(device) => format!("PyroWave (Vulkan, {device}{suffix})"),
-                None => format!("PyroWave (Vulkan{suffix})"),
+                Some(device) => format!("{tag} (Vulkan, {device}{suffix})"),
+                None => format!("{tag} (Vulkan{suffix})"),
             }
         } else {
             if let Some(error) = codec.gpu_error() {
                 super::log(format!("pyrowave: Vulkan 不可用，回退 CPU: {error}"));
             }
-            "PyroWave (CPU)".to_string()
+            format!("{tag} (CPU)")
         };
         super::log(format!("encoder: {name} {w}x{h}@{fps}"));
 
@@ -1145,6 +1189,7 @@ impl Encoder {
             fps: AtomicU32::new(fps.max(1)),
             kbps: AtomicU32::new(kbps),
             force_key: AtomicBool::new(true),
+            tdc_enabled: AtomicBool::new(false),
             next_id,
             out,
             stats,
@@ -1174,7 +1219,7 @@ impl Encoder {
             width: w,
             height: h,
             hevc: false,
-            chroma_444: false,
+            chroma_444: want_444,
             software: !gpu,
             pyrowave: true,
             pyrowave_gpu: gpu,
@@ -1351,6 +1396,18 @@ impl Encoder {
         }
     }
 
+    pub fn set_pyrowave_tdc(&self, enabled: bool) {
+        if let Backend::PyroWave(p) = &self.backend {
+            let allow = !std::env::var("UULAN_PYROWAVE_TDC").is_ok_and(|v| v == "0");
+            let effective = enabled && allow;
+            let prev = p.shared.tdc_enabled.swap(effective, Relaxed);
+            if prev != effective {
+                p.shared.force_key.store(true, Relaxed);
+                super::log(format!("pyrowave: TDC {}", if effective { "enabled" } else { "disabled" }));
+            }
+        }
+    }
+
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         match &self.backend {
             Backend::Nvenc(n) => n.set_rate(fps, kbps),
@@ -1426,7 +1483,7 @@ impl Encoder {
         }
     }
 
-    /// Encodes an NV12 picture in memory (the software encoder or PyroWave fallback; see `software`).
+    /// Encodes an NV12 picture in memory (the software encoder or PyroWave 4:2:0 fallback; see `software`).
     pub fn submit_nv12(
         &self,
         nv12: &[u8],
@@ -1438,6 +1495,20 @@ impl Encoder {
             Backend::Soft(s) => unsafe { s.encode(nv12, capture_us, enc_in_us, cap_wait_us) },
             Backend::PyroWave(p) => p.submit_nv12(nv12, capture_us, enc_in_us, cap_wait_us),
             _ => bail!("the hardware encoder takes GPU textures"),
+        }
+    }
+
+    /// Encodes a planar YCbCr 4:4:4 (`[Y, Cb, Cr]`) picture in memory (PyroWave 4:4:4 CPU/fallback).
+    pub fn submit_i444(
+        &self,
+        i444: &[u8],
+        capture_us: u64,
+        enc_in_us: u64,
+        cap_wait_us: u32,
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::PyroWave(p) => p.submit_i444(i444, capture_us, enc_in_us, cap_wait_us),
+            _ => bail!("submit_i444 requires PyroWave encoder"),
         }
     }
 
@@ -1858,7 +1929,7 @@ mod pyrowave_pace_tests {
         }
         assert!(iv >= 16_000 && iv <= 16_666, "expected ~16.7 ms, got {iv} us");
         // Budget at 100 Mbps and 16.7 ms is ~208 KB (capped safely below decoder capacity).
-        let bytes = pyrowave_target_bytes(1920, 1080, 100_000, iv);
+        let bytes = pyrowave_target_bytes(1920, 1080, false, 100_000, iv);
         assert!(bytes >= 200_000 && bytes <= 215_000, "got {bytes} B");
         // Very long idle pause (2 s) is clamped and smoothed, never blowing up single-frame size.
         t += Duration::from_secs(2);
@@ -1871,12 +1942,15 @@ mod pyrowave_pace_tests {
         }
         assert!(iv <= 9_600, "expected fast downward tracking to <= 9.6 ms, got {iv} us");
         // High-bitrate 4K frame is no longer artificially capped at 900 KiB.
-        let high = pyrowave_target_bytes(3840, 2160, 2_000_000, 16_667);
+        let high = pyrowave_target_bytes(3840, 2160, false, 2_000_000, 16_667);
         assert!(high > 3_500_000, "expected unlocked >3.5 MB frame, got {high} B");
         // Extremely low bitrate only respects the 8-byte SequenceHeader floor.
-        assert_eq!(pyrowave_target_bytes(1920, 1080, 1, 8_333), 8);
-        // Extremely huge bitrate does not overflow and stays within codec/UDP physical buffer cap.
-        let huge = pyrowave_target_bytes(2560, 1440, u32::MAX as u64, 16_667);
-        assert!(huge > 5_000_000 && huge <= 20_000_000, "got {huge} B");
+        assert_eq!(pyrowave_target_bytes(1920, 1080, false, 1, 8_333), 8);
+        // Extremely huge bitrate does not overflow and stays within codec/UDP physical buffer cap;
+        // 4:4:4 has twice the total block count of 4:2:0 so its physical cap is strictly higher.
+        let huge_420 = pyrowave_target_bytes(2560, 1440, false, u32::MAX as u64, 16_667);
+        let huge_444 = pyrowave_target_bytes(2560, 1440, true, u32::MAX as u64, 16_667);
+        assert!(huge_420 > 5_000_000 && huge_420 <= 25_000_000, "got {huge_420} B");
+        assert!(huge_444 > huge_420 && huge_444 <= 50_000_000, "got {huge_444} B");
     }
 }

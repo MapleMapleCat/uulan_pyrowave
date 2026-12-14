@@ -740,7 +740,13 @@ fn file_items(st: &State) -> Vec<Entry> {
 }
 
 fn chroma_444_entry(st: &State) -> Entry {
-    if !st.hevc_444_available {
+    if st.settings.codec.is_pyrowave() {
+        Entry::cmd(
+            "4:4:4 清晰文字（办公/代码）",
+            Cmd::Chroma444,
+            st.settings.chroma_444,
+        )
+    } else if !st.hevc_444_available {
         Entry::cmd(
             "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）",
             Cmd::Chroma444,
@@ -749,14 +755,7 @@ fn chroma_444_entry(st: &State) -> Entry {
         .disabled()
     } else if st.settings.codec == CodecPref::H264 {
         Entry::cmd(
-            "4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）",
-            Cmd::Chroma444,
-            false,
-        )
-        .disabled()
-    } else if st.settings.codec.is_pyrowave() {
-        Entry::cmd(
-            "4:4:4 清晰文字（办公/代码）（PyroWave 暂不支持 4:4:4）",
+            "4:4:4 清晰文字（办公/代码）（仅 H.265 / PyroWave 支持 4:4:4）",
             Cmd::Chroma444,
             false,
         )
@@ -870,10 +869,11 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             let mut more = Vec::new();
             if let Some(i) = st.stream {
                 let codec = if i.pyrowave {
-                    if i.pyrowave_gpu {
-                        "PyroWave (GPU)"
-                    } else {
-                        "PyroWave (CPU)"
+                    match (i.pyrowave_gpu, i.chroma_444) {
+                        (true, true) => "PyroWave (GPU) 4:4:4",
+                        (true, false) => "PyroWave (GPU)",
+                        (false, true) => "PyroWave (CPU) 4:4:4",
+                        (false, false) => "PyroWave (CPU)",
                     }
                 } else {
                     match (i.hevc, i.chroma_444) {
@@ -1657,7 +1657,7 @@ mod tests {
         assert!(matches!(
             item_h264,
             Entry::Item { label, checked: false, enabled: false, .. }
-                if label == "4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）"
+                if label == "4:4:4 清晰文字（办公/代码）（仅 H.265 / PyroWave 支持 4:4:4）"
         ));
 
         // Disabled with explanatory suffix when hevc_444_available is false.
@@ -1729,8 +1729,12 @@ mod tests {
         st_gpu.hevc = false;
         st_gpu.pyrowave = true;
         st_gpu.pyrowave_gpu = true;
+        st_gpu.chroma_444 = true;
 
-        let q = menu(MenuKind::Quality, &state(Viewer::Windows, &s, Some(&st_gpu)));
+        let mut win_st = state(Viewer::Windows, &s, Some(&st_gpu));
+        // PyroWave 4:4:4 does not depend on HEVC 4:4:4 hardware decoding.
+        win_st.hevc_444_available = false;
+        let q = menu(MenuKind::Quality, &win_st);
         let codecs = q
             .iter()
             .find_map(|e| match e {
@@ -1774,13 +1778,13 @@ mod tests {
         assert!(matches!(
             chroma_item,
             Entry::Item {
-                checked: false,
-                enabled: false,
+                checked: true,
+                enabled: true,
                 ..
             }
         ));
 
-        let full = menu(MenuKind::Full, &state(Viewer::Windows, &s, Some(&st_gpu)));
+        let full = menu(MenuKind::Full, &win_st);
         let more = full
             .iter()
             .find_map(|e| match e {
@@ -1790,7 +1794,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &more[0],
-            Entry::Item { cmd: None, label, .. } if label.contains("PyroWave (GPU)")
+            Entry::Item { cmd: None, label, .. } if label.contains("PyroWave (GPU) 4:4:4")
         ));
 
         // On Mac viewer, PyroWave GPU is disabled with a Windows note.

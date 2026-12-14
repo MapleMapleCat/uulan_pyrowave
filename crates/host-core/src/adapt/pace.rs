@@ -9,6 +9,11 @@ use crate::udp::DEFAULT_PACE_MBPS;
 
 pub const MIN_MBPS: u32 = 100;
 pub const MAX_MBPS: u32 = 900;
+/// Starting and maximum pacing rates for intra-only PyroWave streams: fast enough to avoid
+/// artificially stretching every intra frame on 1G/2.5G/10G/loopback LANs, while still stepping
+/// down automatically when a slower hop (Wi-Fi / shallow switch buffer) exhibits burst loss.
+pub const PYROWAVE_START_MBPS: u32 = 2_500;
+pub const PYROWAVE_MAX_MBPS: u32 = 10_000;
 
 #[derive(Debug)]
 pub struct PaceController {
@@ -29,10 +34,15 @@ impl Default for PaceController {
 impl PaceController {
     /// `max_mbps`: upper bound (a host option can lower it, and the starting rate with it).
     pub fn new(max_mbps: u32) -> Self {
+        Self::new_with_start(DEFAULT_PACE_MBPS as u32, max_mbps)
+    }
+
+    /// Creates a pace controller with explicit starting and upper-bound rates (Mbit/s).
+    pub fn new_with_start(start_mbps: u32, max_mbps: u32) -> Self {
         let max_mbps = max_mbps.max(MIN_MBPS);
         PaceController {
             max_mbps,
-            mbps: (DEFAULT_PACE_MBPS as u32).min(max_mbps),
+            mbps: start_mbps.clamp(MIN_MBPS, max_mbps),
             clean_secs: 0,
             hold_until_us: 0,
             probe_hold_until_us: 0,
@@ -70,7 +80,11 @@ impl PaceController {
             if now_us < self.hold_until_us {
                 return None;
             }
-            let new = (self.mbps * 7 / 10).max(MIN_MBPS);
+            let new = if self.mbps > MAX_MBPS {
+                (self.mbps / 2).max(MAX_MBPS)
+            } else {
+                (self.mbps * 7 / 10).max(MIN_MBPS)
+            };
             if new == self.mbps {
                 return None;
             }
@@ -132,5 +146,25 @@ mod tests {
         assert_eq!(p.mbps(), 600);
         assert_eq!(p.tick(2000, 100, 100, 100, true, 1), None);
         assert_eq!(p.tick(2000, 100, 1000, 100, false, 1), None);
+    }
+
+    #[test]
+    fn pyrowave_starts_high_steps_down_quickly_and_ramps_above_gigabit() {
+        let mut p = PaceController::new_with_start(PYROWAVE_START_MBPS, PYROWAVE_MAX_MBPS);
+        assert_eq!(p.mbps(), 2_500);
+        let mut t = 10_000_000;
+        // 3 clean seconds ramp up +15% toward PYROWAVE_MAX_MBPS.
+        for _ in 0..2 {
+            assert_eq!(p.tick(2000, 0, 2000, 0, true, t), None);
+            t += 1_000_000;
+        }
+        assert_eq!(p.tick(2000, 0, 2000, 0, true, t), Some(2_875));
+        // Burst loss above MAX_MBPS halves down toward MAX_MBPS first, then cuts 30% below it.
+        t += 1_000_000;
+        assert_eq!(p.tick(2000, 100, 2000, 100, true, t), Some(1_437));
+        t += 2_000_000;
+        assert_eq!(p.tick(2000, 100, 2000, 100, true, t), Some(900));
+        t += 2_000_000;
+        assert_eq!(p.tick(2000, 100, 2000, 100, true, t), Some(630));
     }
 }

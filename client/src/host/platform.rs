@@ -158,6 +158,7 @@ impl HostSession for WinSession {
             link: self.link.clone(),
             stop: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
+            pyro_tdc: AtomicBool::new(false),
             fps: AtomicU32::new(30),
             kbps: AtomicU32::new(10_000),
             rate_changed: AtomicBool::new(false),
@@ -423,6 +424,7 @@ struct VideoCtl {
     link: Arc<SessionLink>,
     stop: AtomicBool,
     keyframe: AtomicBool,
+    pyro_tdc: AtomicBool,
     fps: AtomicU32,
     kbps: AtomicU32,
     rate_changed: AtomicBool,
@@ -472,6 +474,10 @@ impl Video for WinVideo {
 
     fn request_keyframe(&self) {
         self.0.keyframe.store(true, Relaxed);
+    }
+
+    fn set_pyrowave_tdc(&self, enabled: bool) {
+        self.0.pyro_tdc.store(enabled, Relaxed);
     }
 
     fn take_stats(&self) -> VideoStats {
@@ -627,8 +633,8 @@ impl Setup<'_> {
                 Some((fps, kbps)) => (fps, effective_kbps_for(kbps, base, size, self.spec.pyrowave)),
                 None => (self.spec.rates)(base, size),
             };
-            let mut want_444 = !self.spec.pyrowave && self.spec.hevc && self.spec.chroma_444;
-            if want_444 && !cap.can_output(DXGI_FORMAT_AYUV, size) {
+            let mut want_444 = (self.spec.pyrowave || self.spec.hevc) && self.spec.chroma_444;
+            if want_444 && !self.spec.pyrowave && !cap.can_output(DXGI_FORMAT_AYUV, size) {
                 log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
                 want_444 = false;
             }
@@ -836,7 +842,7 @@ fn video_loop(
             } else {
                 r.size
             };
-            let want_444 = !pyrowave && chroma_444 && cap.can_output(DXGI_FORMAT_AYUV, target_size);
+            let want_444 = chroma_444 && (pyrowave || cap.can_output(DXGI_FORMAT_AYUV, target_size));
             if chroma_444 && !want_444 {
                 log("4:4:4: the GPU can't convert the desktop to AYUV at this size, switching to 4:2:0");
             }
@@ -883,8 +889,19 @@ fn video_loop(
         if ctl.rate_changed.swap(false, Relaxed) {
             enc.set_rate(fps, ctl.kbps.load(Relaxed));
         }
+        let pyro_tdc = ctl.pyro_tdc.load(Relaxed);
+        if enc.pyrowave {
+            enc.set_pyrowave_tdc(pyro_tdc);
+        }
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let can_repeat = fps > HIDDEN_FPS && cap.has_image();
+        // Pure intra PyroWave doesn't benefit from idle repeats; with TDC enabled, send up to 6
+        // refinement repeats after desktop updates stop so static text converges to sharp quality,
+        // then stay idle to save GPU/LAN power.
+        let can_repeat = if enc.pyrowave {
+            pyro_tdc && fps > HIDDEN_FPS && cap.has_image() && pacer.consecutive_repeats < 6
+        } else {
+            fps > HIDDEN_FPS && cap.has_image()
+        };
         let timeout = pacer.acquire_timeout(Instant::now(), interval, pending.is_some(), can_repeat);
         let got = cap.acquire(timeout)?;
         ctl.desktop.fetch_add(std::mem::take(&mut cap.updates), Relaxed);
@@ -1038,6 +1055,12 @@ fn video_loop(
                                 continue;
                             }
                         }
+                        None if enc.pyrowave && enc.chroma_444 => enc.submit_i444(
+                            cap.convert_cpu_i444(cur.0, cur.1)?,
+                            t,
+                            enc_in_us,
+                            cap_wait_us,
+                        )?,
                         None => enc.submit_nv12(
                             cap.convert_cpu(cur.0, cur.1)?,
                             t,
