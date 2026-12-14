@@ -67,6 +67,14 @@ void uulan_net_privacy(const UulanNet *h, bool on);
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY
 /// (a = state, data = what to tell the user).
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
+/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
+/// scale in percent) instead of this viewer's screen.
+void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
+/// Picks 超级屏 size `index` of the shared list (again: off); the note to show (free with
+/// uulan_free_string).
+char *uulan_net_super_screen_pick(const UulanNet *h, uint32_t index);
+/// The index of the 超级屏 size that is on, or -1.
+int32_t uulan_net_super_screen_current(const UulanNet *h);
 /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if already shown).
 void uulan_net_sync_privacy_image(const UulanNet *h);
 /// Saves or clears (NULL/0) the viewer's privacy-screen picture; returns NULL on success or error
@@ -93,6 +101,8 @@ bool uulan_files_cancel_recv(uint64_t viewer);
 /// Viewer, off the main thread: registers local copied files on viewer `viewer`'s ClipShelf and
 /// returns clip JSON {id, label, files, total, tops} (or NULL on empty/error). Free with uulan_free_string.
 char *uulan_viewer_offer_files(uint64_t viewer, const char *paths_json);
+/// A picture copied here (PNG bytes): clip JSON with "image": true, or NULL when too big.
+char *uulan_viewer_offer_image(uint64_t viewer, const uint8_t *png, size_t len);
 /// Clears viewer `viewer`'s ClipShelf.
 void uulan_viewer_clear_files(uint64_t viewer);
 /// Opens (or replaces) viewer `viewer`'s file connection directly (for standalone sessions / selftest).
@@ -108,17 +118,75 @@ char *uulan_files_list_dir(uint64_t viewer, const char *path, bool hidden);
 /// Mac's Downloads; false if the file connection is gone. Errors come later, as toasts.
 bool uulan_files_download(uint64_t viewer, const char *paths_json);
 
-/// Host, off the main thread: files were copied on this Mac (`paths_json`: JSON array of paths).
-/// Keeps them for the viewer and returns the Clipboard message payload that announces them
-/// (*len bytes; free with uulan_free_bytes).
-uint8_t *uulan_host_offer_files(const char *paths_json, size_t *len);
 void uulan_free_bytes(uint8_t *p, size_t len);
-/// Clears the host's ClipShelf.
-void uulan_host_clear_files(void);
-/// Host: accepts an incoming file connection socket for `token` (takes ownership of `fd`).
-bool uulan_host_file_accept(int32_t fd, uint32_t token);
-/// Host: ends the file connection for `token` and clears the host's ClipShelf.
-void uulan_host_session_end(uint32_t token);
+
+/// Keys (crates/core/src/keymap.rs): a key on this Mac's keyboard (its virtual key code) -> PC
+/// Set-1 scancode (0xE0xx = extended), 0 if none.
+uint16_t uulan_key_from_mac(uint16_t keycode);
+
+// ---- clipboard policy (Rust, client/src/mac/clip.rs; crates/core/src/clip_watch.rs): what a
+// copy here announces, and 微信输入法's pictures put back. One handle per ClipboardSync.
+
+/// `files`: files and pictures copied here are announced.
+uint64_t uulan_clip_new(bool files);
+void uulan_clip_free(uint64_t h);
+/// Files or a picture copied here were announced last.
+bool uulan_clip_announced(uint64_t h);
+void uulan_clip_reset(uint64_t h);
+/// The pasteboard changed here. `kind`: 0 something else, 1 files (`data` a JSON array of paths),
+/// 2 a picture (PNG), 3 text (UTF-8). Returns 0 nothing, 1 send the text, 2 announce the files,
+/// 3 announce the picture, 4 put the picture back, 5 withdraw what was announced; with 1-4 `out`
+/// gets the text / JSON paths / PNG (free with uulan_free_bytes).
+uint8_t uulan_clip_changed(uint64_t h, uint8_t kind, const uint8_t *data, size_t len, uint8_t **out, size_t *out_len);
+/// What the other side copied was put on the pasteboard here: 1 files, 2 the picture (`png`), 3 text.
+void uulan_clip_remote(uint64_t h, uint8_t kind, const uint8_t *png, size_t len);
+
+// ---- host: the engine (Rust, client/src/mac/host.rs) behind the Swift adapters
+// (UulanMac/HostAdapters.swift). `id` is the session's, from ls_hs_open. Any thread.
+
+/// The engine's clock in microseconds: Swift converts its timestamps to it.
+uint64_t uulan_hs_now_us(void);
+/// While ls_hs_video_start runs, once the display's size is known: out[6] = base w, h, stream w,
+/// h, fps, kbps. False if the session is gone.
+bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, uint32_t *out);
+/// One encoded access unit (timestamps in uulan_hs_now_us time, 0 unknown).
+void uulan_hs_frame(uint64_t id, const uint8_t *data, size_t len, bool key, uint64_t capture_us,
+                    uint64_t encode_done_us, uint32_t frame_id);
+/// Interleaved s16 PCM, `samples` values in all.
+void uulan_hs_audio(uint64_t id, const int16_t *pcm, size_t samples, uint8_t channels, uint32_t rate,
+                    uint64_t capture_us);
+/// How long the video waiting to be sent takes at the pacing rate.
+uint64_t uulan_hs_backlog_us(uint64_t id);
+/// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it
+/// is 4:4:4 (the viewer hears the new size first).
+void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);
+/// A message to the viewer on the control connection (pointer shapes).
+void uulan_hs_send(uint64_t id, uint8_t type, const uint8_t *data, size_t len);
+/// A keyframe for the viewer (throttled).
+void uulan_hs_keyframe(uint64_t id);
+/// Ends the session: `why` for the log, `for_viewer` shown there; `retry`: offer to reconnect.
+void uulan_hs_fail(uint64_t id, const char *why, const char *for_viewer, bool retry);
+/// Copied on this Mac: text; files (JSON array of paths, [] = withdraw); a picture (PNG); or
+/// "the files copied before are no longer copied".
+void uulan_hs_copied_text(uint64_t id, const char *text);
+void uulan_hs_copied_files(uint64_t id, const char *paths_json);
+void uulan_hs_copied_image(uint64_t id, const uint8_t *png, size_t len);
+void uulan_hs_copied_clear(uint64_t id);
+/// ⌃⌥P typed at this Mac while the privacy screen is up.
+void uulan_hs_privacy_hotkey(uint64_t id);
+
+/// Self-test: the host on `port` (NULL, or the error: free with uulan_free_string), off, the
+/// current viewer disconnected, whether a session is up; files the viewer copies kept for
+/// uulan_hs_test_take_clips (JSON [{"token", "clip"}]) instead of going on the pasteboard; files
+/// "copied" on this Mac during the session.
+char *uulan_hs_test_start(uint16_t port, const char *password, const char *telemetry_log);
+void uulan_hs_test_stop(void);
+void uulan_hs_test_disconnect(void);
+bool uulan_hs_test_has_session(void);
+void uulan_hs_test_watch_clips(bool on);
+char *uulan_hs_test_take_clips(void);
+void uulan_hs_test_copy_files(const char *paths_json);
+
 /// Host, off the main thread: lists the files in viewer's `clip` over host's file connection.
 /// JSON {"entries": [{rel, dir, size, modified_ms}]} or {"error": "..."}.
 char *uulan_host_files_list(uint32_t token, uint32_t clip);

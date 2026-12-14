@@ -59,6 +59,18 @@ char *uulan_mobile_config_load(void);
 /// Saves config.json from UTF-8 JSON (partial fields fall back to defaults via serde(default)).
 bool uulan_mobile_config_save(const char *json);
 
+/// Keys (uulan_core::keymap): a platform's key code -> PC Set-1 scancode (0xE0xx = extended),
+/// 0 if none. A USB HID keyboard usage (iOS UIKeyboardHIDUsage):
+uint16_t uulan_key_from_hid(uint16_t usage);
+/// A macOS virtual key code:
+uint16_t uulan_key_from_mac(uint16_t keycode);
+/// A character typed on a soft keyboard (US layout); `shift` (may be NULL) says if it needs Shift:
+uint16_t uulan_key_for_char(uint32_t ch, bool *shift);
+
+/// 超级屏's sizes as JSON [{index, label, width, height, scale}] (0 x 0: this viewer's own screen).
+/// Free with uulan_free_string.
+char *uulan_mobile_super_screens(void);
+
 /// Returns key combos for `host_os` (0=Mac, 1=Windows) as JSON array:
 /// [{index, label, keys, scancodes: [u16...]}]. Free with uulan_free_string.
 char *uulan_mobile_combos(uint8_t host_os);
@@ -117,6 +129,14 @@ void uulan_net_visible(const UulanNet *h, bool visible);
 void uulan_net_privacy(const UulanNet *h, bool on); // older apps: the black cover or off
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY.
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
+/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
+/// scale in percent) instead of this viewer's screen.
+void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
+/// Picks 超级屏 size `index` of uulan_mobile_super_screens (picked again: off). Returns the note to
+/// show (free with uulan_free_string).
+char *uulan_net_super_screen_pick(const UulanNet *h, uint32_t index);
+/// The index of the 超级屏 size that is on, or -1.
+int32_t uulan_net_super_screen_current(const UulanNet *h);
 /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if already shown).
 void uulan_net_sync_privacy_image(const UulanNet *h);
 /// Saves or clears (NULL/0) the viewer's privacy-screen picture; returns NULL on success or error
@@ -143,6 +163,7 @@ bool uulan_files_cancel_all(uint64_t viewer);
 char *uulan_files_transfer_status(uint64_t viewer);
 
 char *uulan_viewer_offer_files(uint64_t viewer, const char *paths_json);
+char *uulan_viewer_offer_image(uint64_t viewer, const uint8_t *png, size_t len);
 void uulan_viewer_clear_files(uint64_t viewer);
 bool uulan_viewer_file_connect(uint64_t viewer, const char *host, uint16_t port, uint32_t token, char **err);
 void uulan_viewer_file_close(uint64_t viewer);

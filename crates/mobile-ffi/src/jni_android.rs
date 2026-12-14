@@ -22,7 +22,7 @@ use crate::{
     files_fetch_impl, files_list_clip_impl, files_list_dir_impl, files_send_impl, files_transfer_status_impl,
     mobile_build_params_impl, mobile_config_load_impl, mobile_config_save_impl, mobile_discover_impl,
     mobile_init_impl, net_clipboard_files_impl, net_close_impl, net_connect_impl, net_info_impl, net_start_impl,
-    net_stats_impl, viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl,
+    net_stats_impl, viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl, viewer_offer_image_impl,
     NetSession,
 };
 use uulan_core::files::ClipFiles;
@@ -173,6 +173,22 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_configSave(
 ) -> jboolean {
     let s = jstr_to_string(&mut env, &json);
     mobile_config_save_impl(&s) as jboolean
+}
+
+/// An Android KEYCODE_* -> PC Set-1 scancode, 0 if none (uulan_core::keymap).
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_keyFromAndroid(_env: JNIEnv, _class: JClass, key_code: jint) -> jint {
+    uulan_core::keymap::from_android(key_code).map_or(0, jint::from)
+}
+
+/// A character typed on a soft keyboard -> its scancode, with 0x10000 set when it needs Shift;
+/// 0 if none.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_keyForChar(_env: JNIEnv, _class: JClass, ch: jint) -> jint {
+    match char::from_u32(ch as u32).and_then(uulan_core::keymap::for_char) {
+        Some((sc, shift)) => jint::from(sc) | if shift { 0x10000 } else { 0 },
+        None => 0,
+    }
 }
 
 #[no_mangle]
@@ -560,6 +576,29 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacyMode
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass) -> jni::sys::jstring {
+    new_jstring(&mut env, &crate::super_screens_json())
+}
+
+/// Picks 超级屏 size `index` (again: off); returns the note to show.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netSuperScreen<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    handle: jlong,
+    index: jint,
+) -> jni::sys::jstring {
+    let note = session(handle).map_or("", |s| crate::super_screen_pick(&s, index.max(0) as usize));
+    new_jstring(&mut env, note)
+}
+
+/// The index of the 超级屏 size that is on, or -1.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netSuperScreenCurrent(_env: JNIEnv, _class: JClass, handle: jlong) -> jint {
+    session(handle).map_or(-1, |s| crate::super_screen_current(&s))
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netSyncPrivacyImage(
     _env: JNIEnv,
     _class: JClass,
@@ -777,6 +816,20 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_viewerOfferFiles<'a>(
 ) -> jni::sys::jstring {
     let s = jstr_to_string(&mut env, &paths_json);
     match viewer_offer_files_impl(viewer as u64, &s) {
+        Some(out) => new_jstring(&mut env, &out),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_viewerOfferImage<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    viewer: jlong,
+    png: jni::objects::JByteArray<'a>,
+) -> jni::sys::jstring {
+    let Ok(bytes) = env.convert_byte_array(&png) else { return std::ptr::null_mut() };
+    match viewer_offer_image_impl(viewer as u64, &bytes) {
         Some(out) => new_jstring(&mut env, &out),
         None => std::ptr::null_mut(),
     }
