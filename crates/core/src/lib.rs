@@ -4,7 +4,9 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod alf;
+pub mod clip_watch;
 pub mod config;
+pub mod keymap;
 pub mod discovery;
 pub mod fec;
 pub mod files;
@@ -17,6 +19,7 @@ pub mod session;
 pub mod session_ui;
 pub mod udp_offload;
 pub mod update;
+pub mod wetype;
 
 use std::sync::OnceLock;
 

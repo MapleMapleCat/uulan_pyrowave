@@ -1,25 +1,30 @@
 import AppKit
+import CUulan
 import Foundation
 import UulanAppleCore
 
 /// Two-way clipboard sync: plain text and file announcements both ways. Polls NSPasteboard
 /// (macOS has no change notification) and strictly guards against loopback via `changeCount`
-/// and `ownFiles`.
+/// and `ownFiles`. What a copy here announces, and 微信输入法's pictures put back, is decided in
+/// Rust (crates/core/src/clip_watch.rs, the same as on Windows): this reads and writes.
 final class ClipboardSync {
     private let pb: NSPasteboard
     private let send: (String) -> Void
     private let sendFiles: (([String]) -> Void)?
+    /// A picture was copied here (its PNG): announced like files (needs the file connection).
+    private let sendImage: ((Data) -> Void)?
     private let onWithdrawLocalFiles: (() -> Void)?
     private let onLocalOverwrite: (() -> Void)?
     private var timer: Timer?
     private var lastChange = 0
     /// The change count of files offered from the other side (staged for the session), or -1.
     private var ownFiles = -1
-    /// Whether the most recent local copy we announced was a file list.
-    private var announcedLocalFiles = false
+    /// The policy's handle (uulan_clip_*).
+    private let watch: UInt64
+    /// The change count of the last files that were 微信输入法's doing: looked at once.
+    private var weTypeChange = -1
     private let stopLock = NSLock()
     private var stopped = false
-    static let maxBytes = 1 << 20 - 64
 
     private var isStopped: Bool {
         stopLock.lock()
@@ -31,14 +36,21 @@ final class ClipboardSync {
         pasteboard: NSPasteboard = .general,
         send: @escaping (String) -> Void,
         sendFiles: (([String]) -> Void)? = nil,
+        sendImage: ((Data) -> Void)? = nil,
         onWithdrawLocalFiles: (() -> Void)? = nil,
         onLocalOverwrite: (() -> Void)? = nil
     ) {
         self.pb = pasteboard
         self.send = send
         self.sendFiles = sendFiles
+        self.sendImage = sendImage
         self.onWithdrawLocalFiles = onWithdrawLocalFiles
         self.onLocalOverwrite = onLocalOverwrite
+        self.watch = uulan_clip_new(sendFiles != nil)
+    }
+
+    deinit {
+        uulan_clip_free(watch)
     }
 
     private func onMain(_ f: @escaping () -> Void) {
@@ -68,14 +80,59 @@ final class ClipboardSync {
     }
 
     private func announceExistingFilesIfAny(skipChangeCount: Int) {
-        guard let sendFiles,
+        guard sendFiles != nil,
               lastChange != ownFiles,
               lastChange != skipChangeCount,
-              let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty
+              lastChange != weTypeChange,
+              let urls = copiedFiles()
         else { return }
-        announcedLocalFiles = true
-        sendFiles(urls.map(\.path))
+        filesCopied(urls)
+    }
+
+    private func copiedFiles() -> [URL]? {
+        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return urls?.isEmpty == false ? urls : nil
+    }
+
+    private func filesCopied(_ urls: [URL]) {
+        guard let json = try? JSONSerialization.data(withJSONObject: urls.map(\.path)) else { return }
+        let change = lastChange
+        let code = changed(1, json)
+        // Not files after all, but 微信输入法's picture: not looked at again.
+        if code != 2 && code != 5 { weTypeChange = change }
+    }
+
+    /// Asks the policy about a copy here, and does what it says.
+    @discardableResult
+    private func changed(_ kind: UInt8, _ data: Data) -> UInt8 {
+        var out: UnsafeMutablePointer<UInt8>?
+        var outLen = 0
+        let code = data.withUnsafeBytes { b in
+            uulan_clip_changed(watch, kind, b.bindMemory(to: UInt8.self).baseAddress, b.count, &out, &outLen)
+        }
+        var body: Data?
+        if let out {
+            body = Data(bytes: out, count: outLen)
+            uulan_free_bytes(out, outLen)
+        }
+        switch code {
+        case 1:
+            if let body { send(String(decoding: body, as: UTF8.self)) }
+        case 2:
+            if let body, let paths = (try? JSONSerialization.jsonObject(with: body)) as? [String] { sendFiles?(paths) }
+        case 3:
+            if let body { sendImage?(body) }
+        case 4:
+            if let png = body {
+                writePicture(png, tiff: NSBitmapImageRep(data: png)?.tiffRepresentation)
+                log("clipboard: 微信输入法 made the picture a file: put back (\(png.count) bytes)")
+            }
+        case 5:
+            onWithdrawLocalFiles?()
+        default:
+            break
+        }
+        return code
     }
 
     func stop() {
@@ -91,7 +148,7 @@ final class ClipboardSync {
                 self.pb.clearContents()
             }
             self.ownFiles = -1
-            self.announcedLocalFiles = false
+            uulan_clip_reset(self.watch)
         }
     }
 
@@ -116,26 +173,65 @@ final class ClipboardSync {
         if cc == ownFiles { return }
         ownFiles = -1
         onLocalOverwrite?()
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            if let sendFiles {
-                announcedLocalFiles = true
-                sendFiles(urls.map(\.path))
-            } else if announcedLocalFiles {
-                announcedLocalFiles = false
-                onWithdrawLocalFiles?()
+        if let urls = copiedFiles() {
+            filesCopied(urls)
+        } else if sendImage != nil, Self.imageFirst(pb), let png = Self.pngData(pb) {
+            changed(2, png)
+        } else if let s = pb.string(forType: .string) {
+            changed(3, Data(s.utf8))
+        } else {
+            changed(0, Data())
+        }
+    }
+
+    private static let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
+
+    /// A picture, not text with a picture beside it (a table copied from Numbers or Excel comes
+    /// with an image of itself): the copying app put an image type before any text.
+    static func imageFirst(_ pb: NSPasteboard) -> Bool {
+        guard let types = pb.types else { return false }
+        guard let img = types.firstIndex(where: { imageTypes.contains($0) }) else { return false }
+        let text = types.firstIndex(where: { $0 == .string || $0 == .rtf || $0 == .html })
+        return text.map { img < $0 } ?? true
+    }
+
+    /// The copied picture as PNG.
+    static func pngData(_ pb: NSPasteboard) -> Data? {
+        if let d = pb.data(forType: .png), !d.isEmpty { return d }
+        guard let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    /// A picture copied on the other side (its PNG file, fetched): onto the pasteboard as PNG and
+    /// TIFF (what older apps read). False when it can't be read.
+    @discardableResult
+    func applyImage(pngPath: String) -> Bool {
+        guard let png = FileManager.default.contents(atPath: pngPath) else { return false }
+        return applyImage(png: png)
+    }
+
+    /// `applyImage(pngPath:)` with the PNG's bytes.
+    @discardableResult
+    func applyImage(png: Data) -> Bool {
+        guard !png.isEmpty else { return false }
+        let tiff = NSBitmapImageRep(data: png)?.tiffRepresentation
+        onMain { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.writePicture(png, tiff: tiff)
+            png.withUnsafeBytes { b in
+                uulan_clip_remote(self.watch, 2, b.bindMemory(to: UInt8.self).baseAddress, b.count)
             }
-            return
         }
-        if let s = pb.string(forType: .string), !s.isEmpty, s.utf8.count <= ClipboardSync.maxBytes {
-            announcedLocalFiles = false
-            send(s)
-            return
-        }
-        if announcedLocalFiles {
-            announcedLocalFiles = false
-            onWithdrawLocalFiles?()
-        }
+        return true
+    }
+
+    private func writePicture(_ png: Data, tiff: Data?) {
+        pb.clearContents()
+        pb.declareTypes(tiff == nil ? [.png] : [.png, .tiff], owner: nil)
+        pb.setData(png, forType: .png)
+        if let tiff { pb.setData(tiff, forType: .tiff) }
+        lastChange = pb.changeCount
+        ownFiles = -1
     }
 
     /// Text that arrived from the other side.
@@ -144,9 +240,9 @@ final class ClipboardSync {
             guard let self else { return }
             self.pb.clearContents()
             self.pb.setString(text, forType: .string)
+            uulan_clip_remote(self.watch, 3, nil, 0)
             self.lastChange = self.pb.changeCount
             self.ownFiles = -1
-            self.announcedLocalFiles = false
         }
     }
 
@@ -154,9 +250,9 @@ final class ClipboardSync {
     /// files offered from the other side, taken off the pasteboard again when the session ends.
     func markOwn(stagedFiles: Bool = false) {
         lastChange = pb.changeCount
+        uulan_clip_remote(watch, 1, nil, 0)
         if stagedFiles {
             ownFiles = lastChange
-            announcedLocalFiles = false
         }
     }
 }

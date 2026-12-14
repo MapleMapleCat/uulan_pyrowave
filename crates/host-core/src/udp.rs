@@ -1,16 +1,18 @@
-//! UDP side of the Windows host: video/audio out, mouse/NACK/ping/telemetry in.
-//! A port of host/Sources/UulanMac/UdpServer.swift; only packets carrying the current
-//! session token *and* coming from the TCP-authenticated peer IP are accepted.
+//! The host's UDP side, written once: video/audio out (paced, with a NACK history), mouse, NACK,
+//! ping and telemetry in. Only packets carrying the current session token *and* coming from the
+//! TCP-authenticated peer IP are accepted.
 
-use super::adapt::Report;
-use crate::net::now_us;
-use crate::proto::*;
+use crate::log;
+use crate::stats::{StageSampler, StageSummary};
+use crate::telemetry::ClientTelemetry;
 use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use uulan_core::net::now_us;
+use uulan_core::proto::*;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use uulan_core::alf::{packetize_pyrowave, AlfPlan};
@@ -29,6 +31,8 @@ pub struct Handlers {
     pub mouse_rel: Box<dyn Fn(i16, i16) + Send + Sync>,
     /// The client's UDP endpoint is known (first UdpHello, or it changed): it needs a keyframe.
     pub ready: Box<dyn Fn() + Send + Sync>,
+    /// A telemetry report (sessions that granted F_TELEMETRY).
+    pub telemetry: Box<dyn Fn(ClientTelemetry) + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -41,6 +45,8 @@ struct Peer {
     /// Capability flags advertised by viewer in `U_HELLO` (`U_HELLO_F_*`).
     client_caps: u8,
     last_mouse_seq: u32,
+    /// When the last packet of this session arrived (now_us).
+    last_rx_us: u64,
     handlers: Option<Arc<Handlers>>,
 }
 
@@ -48,10 +54,10 @@ struct VideoJob {
     data: Vec<u8>,
     key: bool,
     capture_us: u64,
+    encode_done_us: u64,
     frame_id: u32,
     token: u32,
     encode_us: u32,
-    enc_done_us: u64,
     cap_wait_us: u32,
 }
 
@@ -69,6 +75,7 @@ struct Queues {
     wake: bool,
 }
 
+/// Cumulative counters (for logs and tests).
 #[derive(Default)]
 pub struct Stats {
     pub frames: AtomicU64,
@@ -78,6 +85,29 @@ pub struct Stats {
     pub retx_deduped: AtomicU64,
     pub send_errors: AtomicU64,
     pub cap_to_tx_sum_us: AtomicU64,
+}
+
+/// What the sender did since the last `take_interval` (the metrics tick).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IntervalStats {
+    pub frames: u64,
+    pub bytes: u64,
+    pub retransmits: u64,
+    pub send_errors: u64,
+    /// Encoder done -> first packet out.
+    pub send_queue: StageSummary,
+    /// First packet -> last packet of a frame (pacing).
+    pub tx_pace: StageSummary,
+    /// Capture -> first packet out.
+    pub cap_to_tx: StageSummary,
+}
+
+#[derive(Default)]
+struct Samplers {
+    send_queue: StageSampler,
+    tx_pace: StageSampler,
+    cap_to_tx: StageSampler,
+    base: [u64; 4],
 }
 
 pub struct Udp {
@@ -92,25 +122,49 @@ pub struct Udp {
     /// Highest `last_frame_id` reported delivered by the viewer (`U_HELLO` / `U_TELEMETRY`).
     client_delivered: AtomicU64,
     audio_seq: AtomicU64,
+    /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
+    small: AtomicBool,
+    /// `close`d: the threads end (tests; a real host keeps its socket for the process).
+    closed: AtomicBool,
     pub stats: Stats,
-    /// Viewer telemetry for the session's rate control: (token, report).
-    telemetry: Mutex<VecDeque<(u32, Report)>>,
+    samplers: Mutex<Samplers>,
 }
 
 /// A NACK for a fragment resent less than this long ago is a duplicate (several NACKs queued in
 /// the viewer's Wi-Fi radio during a stall arrive together): don't send it again.
 const RTX_DEDUPE_US: u64 = 5_000;
 
+/// SO_EXCLUSIVEADDRUSE: nobody else gets this port while we have it, not even with SO_REUSEADDR
+/// (which uulan up to 0.5.0 sets). On Windows SO_REUSEADDR lets two sockets hold the same UDP
+/// port, and all packets then go to one of them (the older): a second host must fail to bind,
+/// not stream into nothing.
+#[cfg(windows)]
+fn exclusive(s: &socket2::Socket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+    let on = 1i32.to_ne_bytes();
+    if unsafe { setsockopt(SOCKET(s.as_raw_socket() as usize), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&on)) } != 0 {
+        log(format!("udp: SO_EXCLUSIVEADDRUSE: {}", std::io::Error::last_os_error()));
+    }
+}
+
+/// Elsewhere SO_REUSEADDR only lets a restarted host bind again at once.
+#[cfg(not(windows))]
+fn exclusive(s: &socket2::Socket) {
+    let _ = s.set_reuse_address(true);
+}
+
 impl Udp {
     pub fn bind(port: u16) -> Result<Arc<Udp>> {
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        let _ = s.set_reuse_address(true);
+        exclusive(&s);
         let _ = s.set_send_buffer_size(4 << 20);
         let _ = s.set_recv_buffer_size(1 << 20);
         let _ = s.set_tos(0xB8);
         s.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())
             .with_context(|| format!("UDP 端口 {port} 已被占用：另一个 uulan（或别的程序）正在用它，退出它后再打开「允许被控」"))?;
         let sock: UdpSocket = s.into();
+        let port = sock.local_addr().map(|a| a.port()).unwrap_or(port);
         Ok(Arc::new(Udp {
             sock,
             port,
@@ -122,14 +176,23 @@ impl Udp {
             rtt_us: AtomicU64::new(0),
             client_delivered: AtomicU64::new(0),
             audio_seq: AtomicU64::new(0),
+            small: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             stats: Stats::default(),
-            telemetry: Mutex::new(VecDeque::new()),
+            samplers: Mutex::new(Samplers::default()),
         }))
     }
 
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
-        std::thread::Builder::new().name("host-udp-rx".into()).spawn(move || me.recv_loop()).unwrap();
+        std::thread::Builder::new()
+            .name("host-udp-rx".into())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                raise_priority();
+                me.recv_loop()
+            })
+            .unwrap();
         let me = self.clone();
         std::thread::Builder::new()
             .name("host-udp-tx".into())
@@ -138,6 +201,16 @@ impl Udp {
                 Sender::new(me).run()
             })
             .unwrap();
+    }
+
+    /// Ends the receive and send threads.
+    pub fn close(&self) {
+        self.closed.store(true, Relaxed);
+        self.wake();
+        // Unblock recv_from with a datagram to ourselves.
+        if let Ok(s) = UdpSocket::bind(("127.0.0.1", 0)) {
+            let _ = s.send_to(&[0], ("127.0.0.1", self.port));
+        }
     }
 
     pub fn begin_session(
@@ -158,10 +231,20 @@ impl Udp {
                 pyrowave,
                 client_caps: 0,
                 last_mouse_seq: 0,
+                last_rx_us: now_us(),
                 handlers: Some(Arc::new(h)),
             };
         }
+        self.small.store(false, Relaxed);
         self.reset_queues();
+    }
+
+    /// T_SMALL_PACKETS of session `token`: for the frames from here on (one already sent keeps
+    /// its fragments, so it can still be repaired).
+    pub fn set_small_packets(&self, token: u32, on: bool) {
+        if self.peer.read().unwrap().token == token {
+            self.small.store(on, Relaxed);
+        }
     }
 
     pub fn end_session(&self, token: u32) {
@@ -175,14 +258,35 @@ impl Udp {
         self.reset_queues();
     }
 
-    /// Telemetry reports received for this session since the last call.
-    pub fn take_telemetry(&self, token: u32) -> Vec<Report> {
-        let mut t = self.telemetry.lock().unwrap();
-        t.drain(..).filter(|(tok, _)| *tok == token).map(|(_, r)| r).collect()
+    /// How long the viewer of session `token` has sent nothing (None: not the current session).
+    pub fn client_silence_us(&self, token: u32) -> Option<u64> {
+        let p = self.peer.read().unwrap();
+        (p.token == token && token != 0).then(|| now_us().saturating_sub(p.last_rx_us))
+    }
+
+    /// Sender statistics since the last call.
+    pub fn take_interval(&self) -> IntervalStats {
+        let mut s = self.samplers.lock().unwrap();
+        let now = [
+            self.stats.frames.load(Relaxed),
+            self.stats.bytes.load(Relaxed),
+            self.stats.retransmits.load(Relaxed),
+            self.stats.send_errors.load(Relaxed),
+        ];
+        let d: Vec<u64> = now.iter().zip(s.base.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+        s.base = now;
+        IntervalStats {
+            frames: d[0],
+            bytes: d[1],
+            retransmits: d[2],
+            send_errors: d[3],
+            send_queue: s.send_queue.take(),
+            tx_pace: s.tx_pace.take(),
+            cap_to_tx: s.cap_to_tx.take(),
+        }
     }
 
     fn reset_queues(&self) {
-        self.telemetry.lock().unwrap().clear();
         self.rtt_us.store(0, Relaxed);
         self.client_delivered.store(0, Relaxed);
         let mut q = self.q.lock().unwrap();
@@ -197,6 +301,9 @@ impl Udp {
         self.cv.notify_one();
     }
 
+    pub fn pace_mbps(&self) -> u64 {
+        self.pace_mbps.load(Relaxed)
+    }
     pub fn set_pace_mbps(&self, mbps: u64) {
         self.pace_mbps.store(mbps.max(20), Relaxed);
     }
@@ -208,16 +315,39 @@ impl Udp {
     }
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
-    #[allow(clippy::too_many_arguments)]
+    /// `encode_done_us`: when the encoder finished it (0: unknown).
     pub fn send_frame(
         &self,
         data: Vec<u8>,
         key: bool,
         capture_us: u64,
+        encode_done_us: u64,
+        frame_id: u32,
+        token: u32,
+    ) {
+        self.send_frame_timed(
+            data,
+            key,
+            capture_us,
+            encode_done_us,
+            frame_id,
+            token,
+            0,
+            u32::MAX,
+        );
+    }
+
+    /// Like [`send_frame`], additionally carrying per-frame host timings for `HB_F_TIMING`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_frame_timed(
+        &self,
+        data: Vec<u8>,
+        key: bool,
+        capture_us: u64,
+        encode_done_us: u64,
         frame_id: u32,
         token: u32,
         encode_us: u32,
-        enc_done_us: u64,
         cap_wait_us: u32,
     ) {
         self.backlog.fetch_add(data.len() as i64, Relaxed);
@@ -226,10 +356,10 @@ impl Udp {
             data,
             key,
             capture_us,
+            encode_done_us,
             frame_id,
             token,
             encode_us,
-            enc_done_us,
             cap_wait_us,
         });
         q.wake = true;
@@ -262,7 +392,15 @@ impl Udp {
         let mut buf = [0u8; 2048];
         loop {
             // Windows reports ICMP "port unreachable" from an earlier send as an error here: ignore.
-            let Ok((n, from)) = self.sock.recv_from(&mut buf) else { continue };
+            let Ok((n, from)) = self.sock.recv_from(&mut buf) else {
+                if self.closed.load(Relaxed) {
+                    return;
+                }
+                continue;
+            };
+            if self.closed.load(Relaxed) {
+                return;
+            }
             let recv_us = now_us();
             if n >= 8 {
                 self.handle(&buf[..n], from, recv_us);
@@ -275,10 +413,11 @@ impl Udp {
         let (Some(MAGIC), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
         let SocketAddr::V4(from4) = from else { return };
         let (cur, telem, handlers) = {
-            let pr = self.peer.read().unwrap();
+            let mut pr = self.peer.write().unwrap();
             if pr.token == 0 || tok != pr.token || pr.allowed != Some(*from4.ip()) {
                 return;
             }
+            pr.last_rx_us = recv_us;
             (pr.token, pr.telemetry, pr.handlers.clone())
         };
         match ty {
@@ -297,7 +436,7 @@ impl Udp {
                     (new, cc)
                 };
                 if is_new {
-                    super::log(format!(
+                    log(format!(
                         "client UDP endpoint {from} (fec={}, pyro_alf={})",
                         flags & U_HELLO_F_FEC != 0,
                         flags & U_HELLO_F_PYROWAVE_ALF != 0
@@ -313,7 +452,7 @@ impl Udp {
                     }
                 } else {
                     if caps_changed {
-                        super::log(format!(
+                        log(format!(
                             "client UDP caps updated (fec={}, pyro_alf={})",
                             flags & U_HELLO_F_FEC != 0,
                             flags & U_HELLO_F_PYROWAVE_ALF != 0
@@ -366,28 +505,25 @@ impl Udp {
                 let _ = self.sock.send_to(&w.0, from);
             }
             U_TELEMETRY if telem => {
-                if p.len() >= 20 {
-                    let last_fid = u32::from_le_bytes(p[16..20].try_into().unwrap());
-                    if last_fid > 0 {
-                        self.client_delivered.fetch_max(last_fid as u64, Relaxed);
+                if let Some(t) = ClientTelemetry::parse(&p[8..]) {
+                    if t.last_frame_id > 0 {
+                        self.client_delivered
+                            .fetch_max(t.last_frame_id as u64, Relaxed);
                     }
-                }
-                if let Some(rep) = Report::parse(&p[8..]) {
-                    if rep.rtt_min_us > 0 {
-                        self.rtt_us.store(rep.rtt_min_us as u64, Relaxed);
+                    if t.rtt_min_us > 0 {
+                        self.rtt_us.store(t.rtt_min_us as u64, Relaxed);
                     }
                     {
                         let mut q = self.q.lock().unwrap();
                         if q.fec_telem.len() >= 16 {
                             q.fec_telem.remove(0);
                         }
-                        q.fec_telem.push((rep.expected, rep.missing, cur));
+                        q.fec_telem
+                            .push((t.pkts_expected, t.pkts_missing_orig, cur));
                     }
-                    let mut t = self.telemetry.lock().unwrap();
-                    if t.len() >= 32 {
-                        t.pop_front();
+                    if let Some(h) = handlers {
+                        (h.telemetry)(t);
                     }
-                    t.push_back((cur, rep));
                 }
             }
             U_MTU_ACK => {
@@ -426,7 +562,7 @@ impl Udp {
         for attempt in 0..4 {
             match self.sock.send_to(pkt, to) {
                 Ok(_) => return SendResult::Ok,
-                Err(e) if attempt < 3 && e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if attempt < 3 && send_buffer_full(&e) => {
                     std::thread::sleep(Duration::from_micros(50))
                 }
                 Err(e) if is_msg_too_long(&e) => return SendResult::MsgTooLong,
@@ -445,18 +581,42 @@ enum SendResult {
     Error,
 }
 
-fn raise_priority() {
+/// The socket's send buffer is full for now (macOS says ENOBUFS when Wi-Fi is busy): worth a
+/// few short retries rather than a lost packet that reads as loss.
+fn send_buffer_full(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ENOBUFS) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::WouldBlock
+}
+
+/// The send thread paces sub-millisecond: it must not wait behind encoder or UI threads.
+#[cfg(windows)]
+pub fn raise_priority() {
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
 
+/// macOS: the user-interactive QoS class, as the host's UDP threads always had there.
+#[cfg(target_os = "macos")]
+pub fn raise_priority() {
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn raise_priority() {}
+
 /// Packetization layout of one cached access unit.
 enum FrameLayout {
     /// Standard byte-sliced `U_VIDEO` fragments.
     Video {
         chunk_size: usize,
+        small: bool,
         has_fec: bool,
     },
     /// PyroWave v1 block-aligned ALF `U_PYRO_BLK` packets.
@@ -490,7 +650,11 @@ impl Entry {
 
     fn exceeds_active_mtu(&self, active_udp_payload: usize) -> bool {
         match &self.layout {
-            FrameLayout::Video { chunk_size, has_fec } => {
+            FrameLayout::Video {
+                chunk_size,
+                has_fec,
+                ..
+            } => {
                 let hdr = if *has_fec { FEC_HEADER } else { VIDEO_HEADER };
                 hdr + *chunk_size > active_udp_payload
             }
@@ -533,7 +697,7 @@ impl Sender {
     fn new(udp: Arc<Udp>) -> Self {
         let uso = uulan_core::udp_offload::UdpUso::probe(&udp.sock);
         if uso.is_supported() {
-            super::log(format!(
+            log(format!(
                 "host UDP: USO enabled (up to {USO_MAX_SEGS} segs / {USO_TARGET_BATCH_BYTES} B per batch)"
             ));
         }
@@ -569,13 +733,17 @@ impl Sender {
     fn on_data_emsgsize(&mut self, failed_udp_len: usize) {
         if let Some(old) = self.pmtud.on_send_emsgsize(failed_udp_len, Instant::now()) {
             self.set_df(false);
-            super::log(format!(
+            log(format!(
                 "host UDP: PMTUD EMSGSIZE at {old} B, falling back to {BASE_UDP_PAYLOAD} B"
             ));
         }
     }
 
     fn poll_pmtud(&mut self) {
+        if self.udp.small.load(Relaxed) {
+            self.set_df(false);
+            return;
+        }
         let rtt = self.udp.rtt_us.load(Relaxed);
         if rtt > 0 {
             self.pmtud.set_rtt_us(rtt);
@@ -617,7 +785,7 @@ impl Sender {
         }
         let cur_active = self.pmtud.active_udp_payload();
         if cur_active < prev_active {
-            super::log(format!(
+            log(format!(
                 "host UDP: PMTUD validation failed at {prev_active} B, falling back to {cur_active} B"
             ));
         }
@@ -625,7 +793,7 @@ impl Sender {
     }
 
     fn run(mut self) {
-        loop {
+        while !self.udp.closed.load(Relaxed) {
             let mut video = None;
             let mut has_high;
             let mut mtu_acks = Vec::new();
@@ -701,7 +869,7 @@ impl Sender {
                         continue;
                     }
                     if let Some(new_udp) = self.pmtud.on_ack(probe_id, udp_len as usize, now) {
-                        super::log(format!(
+                        log(format!(
                             "host UDP: PMTUD active payload {new_udp} B (video {} B, IPv4 MTU {} B)",
                             new_udp - VIDEO_HEADER,
                             new_udp + 28
@@ -731,8 +899,9 @@ impl Sender {
         }
     }
 
-    /// Absolute byte-based schedule with 48 KB of burst credit; sleeps on multi-ms waits and
-    /// yields before spinning on short sub-ms tails so `host-udp-tx` doesn't preempt `host-video`.
+    /// Absolute byte-based schedule with 48 KB of burst credit. Windows sleeps on multi-ms waits
+    /// and yields before spinning on short sub-ms tails so `host-udp-tx` doesn't preempt
+    /// `host-video`; macOS sleeps up to 2 ms because its timers are fine enough.
     fn charge(&mut self, wire: usize, allow_wait: bool) {
         let now = Instant::now();
         let burst = Duration::from_nanos(49_152 * 8_000 / self.mbps);
@@ -747,6 +916,7 @@ impl Sender {
             return;
         }
         let wait = next - now;
+        #[cfg(windows)]
         if wait >= Duration::from_micros(250) {
             if wait > Duration::from_micros(1_200) {
                 std::thread::sleep(wait - Duration::from_micros(600));
@@ -759,15 +929,24 @@ impl Sender {
                 }
             }
         }
+        #[cfg(not(windows))]
+        if wait >= Duration::from_micros(80) {
+            std::thread::sleep(wait.min(Duration::from_millis(2)));
+        }
     }
 
     fn write_fragment(dst: &mut [u8], e: &Entry, idx: usize) -> usize {
         match &e.layout {
-            FrameLayout::Video { chunk_size, has_fec } => {
+            FrameLayout::Video {
+                chunk_size,
+                small,
+                has_fec,
+            } => {
                 let start = idx * *chunk_size;
                 let end = (start + *chunk_size).min(e.data.len());
                 let n = end.saturating_sub(start);
                 let flags = (if e.key { VID_F_KEY } else { 0 })
+                    | (if *small { VIDEO_F_SMALL } else { 0 })
                     | (if *has_fec { VID_F_FEC } else { 0 });
                 dst[0..2].copy_from_slice(&MAGIC.to_le_bytes());
                 dst[2] = U_VIDEO;
@@ -897,7 +1076,7 @@ impl Sender {
                         return SendResult::MsgTooLong;
                     }
                     Err(e) => {
-                        super::log(format!("host UDP: USO fallback to send_to ({e})"));
+                        log(format!("host UDP: USO fallback to send_to ({e})"));
                         break;
                     }
                 }
@@ -962,7 +1141,7 @@ impl Sender {
                 now_inst,
             ) {
                 self.set_df(false);
-                super::log(format!(
+                log(format!(
                     "host UDP: PMTUD blackhole suspected at {old} B, falling back to {BASE_UDP_PAYLOAD} B"
                 ));
             }
@@ -1031,15 +1210,24 @@ impl Sender {
             return;
         };
         let now_inst = Instant::now();
-        let active_udp = self.pmtud.active_udp_payload();
+        let small = self.udp.small.load(Relaxed);
+        let active_udp = if small {
+            VIDEO_HEADER + SMALL_PAYLOAD
+        } else {
+            self.pmtud.active_udp_payload()
+        };
         let client_fec = (client_caps & U_HELLO_F_FEC) != 0;
         let client_pyro_alf = (client_caps & U_HELLO_F_PYROWAVE_ALF) != 0;
 
         // P1b: PyroWave block-aligned ALF when both ends support it and bitstream fits cleanly.
         let alf_plan = if pyrowave && client_pyro_alf {
-            let max_pyro_payload = active_udp
-                .saturating_sub(PYRO_BLK_HEADER)
-                .max(MAX_PAYLOAD.saturating_sub(8));
+            let max_pyro_payload = if small {
+                SMALL_PAYLOAD.saturating_sub(8)
+            } else {
+                active_udp
+                    .saturating_sub(PYRO_BLK_HEADER)
+                    .max(MAX_PAYLOAD.saturating_sub(8))
+            };
             packetize_pyrowave(&job.data, max_pyro_payload)
         } else {
             None
@@ -1056,7 +1244,11 @@ impl Sender {
                 cnt,
             )
         } else {
-            let est_chunk = self.pmtud.active_video_payload();
+            let est_chunk = if small {
+                SMALL_PAYLOAD
+            } else {
+                self.pmtud.active_video_payload()
+            };
             let est_count = job.data.len().div_ceil(est_chunk).max(1);
             let want_fec = client_fec
                 && est_count >= 2
@@ -1064,8 +1256,11 @@ impl Sender {
                     .fec
                     .parity_for_group(est_count.min(FEC_MAX_DATA_SHARDS), job.key, now_inst)
                     > 0;
-            // Reserve 8 extra bytes when FEC is active so U_FEC (32 B header) never exceeds MTU.
-            let chunk_size = if want_fec {
+            // Reserve 8 extra bytes when FEC is active so U_FEC (32 B header) never exceeds MTU;
+            // under T_SMALL_PACKETS keep SMALL_PAYLOAD (32 + 1176 = 1208 B, still fits 1280 MTU).
+            let chunk_size = if small {
+                SMALL_PAYLOAD
+            } else if want_fec {
                 active_udp
                     .saturating_sub(FEC_HEADER)
                     .max(MAX_PAYLOAD.saturating_sub(8))
@@ -1080,6 +1275,7 @@ impl Sender {
             (
                 FrameLayout::Video {
                     chunk_size,
+                    small,
                     has_fec: want_fec && cnt >= 2,
                 },
                 cnt,
@@ -1087,9 +1283,14 @@ impl Sender {
         };
 
         let tx_start = now_us();
-        let tx_queue_us = tx_start
-            .saturating_sub(job.enc_done_us)
-            .min(u32::MAX as u64) as u32;
+        let encode_done_us = job.encode_done_us;
+        let tx_queue_us = if encode_done_us != 0 {
+            tx_start
+                .saturating_sub(encode_done_us)
+                .min(u32::MAX as u64) as u32
+        } else {
+            0
+        };
         let encode_us = job.encode_us;
         let cap_wait_us = job.cap_wait_us;
         let e = Rc::new(Entry {
@@ -1188,6 +1389,7 @@ impl Sender {
             FrameLayout::Video {
                 chunk_size,
                 has_fec,
+                ..
             } => {
                 let chunk_size = *chunk_size;
                 let has_fec = *has_fec;
@@ -1304,13 +1506,22 @@ impl Sender {
             self.udp.backlog.fetch_sub(unsent, Relaxed);
         }
         self.last_frame_id = e.frame_id;
-        let tx_pace_us = now_us()
+        let tx_done = now_us();
+        let tx_pace_us = tx_done
             .saturating_sub(tx_start)
             .min(u32::MAX as u64) as u32;
         // The viewer then knows the whole frame is sent and NACKs a lost last fragment at once,
         // not a frame interval later when the next frame shows up. When F_TELEMETRY is active,
         // also attach this frame's host-side timings (encode, tx_queue, tx_pace, cap_wait).
         self.heartbeat_with_timing(encode_us, tx_queue_us, tx_pace_us, cap_wait_us);
+        {
+            let mut sm = self.udp.samplers.lock().unwrap();
+            if encode_done_us != 0 {
+                sm.send_queue.record(tx_start.saturating_sub(encode_done_us));
+            }
+            sm.tx_pace.record(tx_done.saturating_sub(tx_start));
+            sm.cap_to_tx.record(tx_start.saturating_sub(e.capture_us));
+        }
         let s = &self.udp.stats;
         s.frames.fetch_add(1, Relaxed);
         s.bytes.fetch_add(total as u64, Relaxed);
@@ -1377,6 +1588,7 @@ mod tests {
                 mouse_move: Box::new(|_, _| {}),
                 mouse_rel: Box::new(|_, _| {}),
                 ready: Box::new(|| {}),
+                telemetry: Box::new(|_| {}),
             },
         );
         host.start();
@@ -1428,7 +1640,7 @@ mod tests {
 
         // Send a 64 KiB frame and verify the fragments use the enlarged chunk size (> 1376 B).
         let frame_bytes: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
-        host.send_frame(frame_bytes.clone(), true, 1_000, 1, token, 100, 1_000, 0);
+        host.send_frame_timed(frame_bytes.clone(), true, 1_000, 1_000, 1, token, 100, 0);
 
         let mut frags: HashMap<u16, Vec<u8>> = HashMap::new();
         let mut expected_count = 0u16;
@@ -1482,6 +1694,7 @@ mod tests {
                 mouse_move: Box::new(|_, _| {}),
                 mouse_rel: Box::new(|_, _| {}),
                 ready: Box::new(|| {}),
+                telemetry: Box::new(|_| {}),
             },
         );
         host.start();
@@ -1500,7 +1713,7 @@ mod tests {
 
         // Send frame 1, then send a NACK on frame 1 so FecController immediately ramps up FEC.
         let warmup = vec![0x11u8; 8_000];
-        host.send_frame(warmup, true, 1_000, 1, token, 100, 1_000, 0);
+        host.send_frame_timed(warmup, true, 1_000, 1_000, 1, token, 100, 0);
         std::thread::sleep(Duration::from_millis(20));
         let mut nack = Writer::with_capacity(18);
         nack.udp_header(U_NACK, 0, token).u32(1).u16(2).u16(0).u16(1);
@@ -1509,7 +1722,7 @@ mod tests {
 
         // Now send frame 2 (~30 KiB) -> host must emit U_VIDEO (VID_F_FEC) + U_FEC parity shards.
         let frame2: Vec<u8> = (0..30_123).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-        host.send_frame(frame2.clone(), false, 2_000, 2, token, 100, 2_000, 0);
+        host.send_frame_timed(frame2.clone(), false, 2_000, 2_000, 2, token, 100, 0);
 
         let mut data_frags: HashMap<u16, Vec<u8>> = HashMap::new();
         let mut parities: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -1691,6 +1904,7 @@ mod tests {
                 mouse_move: Box::new(|_, _| {}),
                 mouse_rel: Box::new(|_, _| {}),
                 ready: Box::new(|| {}),
+                telemetry: Box::new(|_| {}),
             },
         );
         host.start();
@@ -1708,7 +1922,7 @@ mod tests {
         client.send_to(&hello.0, host_addr).unwrap();
         std::thread::sleep(Duration::from_millis(20));
 
-        host.send_frame(bitstream, true, 1_000, 1, token, 100, 1_000, 0);
+        host.send_frame_timed(bitstream, true, 1_000, 1_000, 1, token, 100, 0);
 
         let mut pkts: HashMap<u16, (u8, u16, Vec<u8>)> = HashMap::new();
         let mut rx_counts: HashMap<u16, usize> = HashMap::new();

@@ -8,6 +8,12 @@ pub const MAX_PAYLOAD: usize = 1376;
 pub const VIDEO_HEADER: usize = 24;
 /// Baseline UDP datagram payload size (24 B video header + 1376 B video payload = 1400 B).
 pub const BASE_UDP_PAYLOAD: usize = VIDEO_HEADER + MAX_PAYLOAD;
+/// Video bytes per fragment once the viewer asked for small packets (T_SMALL_PACKETS): 1200 bytes
+/// of UDP payload, which fits a path with an MTU of 1280.
+pub const SMALL_PAYLOAD: usize = 1176;
+/// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each.
+pub const VIDEO_F_KEY: u8 = 1 << 0;
+pub const VIDEO_F_SMALL: u8 = 1 << 1;
 /// Maximum UDP datagram payload probed/accepted via DPLPMTUD (16384 B IPv4 MTU - 28 B IPv4/UDP).
 /// Covers standard 1500 Ethernet/Wi-Fi, 4088/9000 Jumbo Frames, and 16K Thunderbolt/loopback.
 pub const PMTUD_MAX_UDP_PAYLOAD: usize = 16_356;
@@ -76,6 +82,11 @@ pub const PRIVACY_IMAGE_CHUNK: usize = 256 * 1024;
 /// Host -> client: chroma subsampling changed mid-session (u8 0 = 4:2:0, 1 = 4:4:4), e.g. when the
 /// host falls back from 4:4:4 to 4:2:0. Older viewers ignore it.
 pub const T_CHROMA: u8 = 0x26;
+/// Client -> host: u8 1 = send video in small packets (SMALL_PAYLOAD, VIDEO_F_SMALL) from the next
+/// frame on, 0 = full-size ones again. The viewer asks when full-size packets never get through but
+/// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
+/// ignore it.
+pub const T_SMALL_PACKETS: u8 = 0x27;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 
@@ -102,6 +113,11 @@ pub const CLIP_TEXT: u8 = 0;
 /// Bidirectional (H -> C under F_FILE_CLIP; C -> H under F_FILE_CLIP_BIDIR): files on the
 /// sender's clipboard (ids for FILE_LIST / FILE_GET), see files::ClipFiles. Empty tops = withdraw.
 pub const CLIP_FILES: u8 = 1;
+/// Both ways, under F_FILE_CLIP_BIDIR: a picture (a screenshot, "Copy image") on the sender's
+/// clipboard, as a PNG kept like copied files: the same payload as CLIP_FILES with one entry,
+/// fetched over the file connection right away and put on the receiver's clipboard as a picture.
+/// Older peers ignore the format.
+pub const CLIP_IMAGE: u8 = 2;
 
 // Telemetry / StreamTargets schema & flag bits
 /// 2 = schema 1 + u32 pkts_expected_big, u32 pkts_missing_big (frames > BIG_FRAME_PKTS fragments).
@@ -111,6 +127,15 @@ pub const STREAM_TARGETS_SCHEMA: u8 = 1;
 pub const TELEM_F_CLOCK_VALID: u8 = 1 << 0;
 pub const TELEM_F_VSYNC: u8 = 1 << 1;
 pub const TELEM_F_TEARING: u8 = 1 << 2;
+/// StreamTargets reason: why the host changed its frame rate / bitrate.
+pub const REASON_INIT: u8 = 0;
+pub const REASON_ENCODE: u8 = 1;
+pub const REASON_DECODE: u8 = 2;
+pub const REASON_NETWORK: u8 = 3;
+pub const REASON_PROBE: u8 = 4;
+pub const REASON_ROLLBACK: u8 = 5;
+/// Frame rate while the viewer's window is minimized (T_VISIBILITY 0).
+pub const HIDDEN_FPS: u32 = 10;
 
 // File connection: a second TCP connection to the control port whose first message is
 // FILE_HELLO (u32 session token) instead of T_HELLO. Same framing; both directions carry
@@ -207,10 +232,10 @@ pub const U_PYRO_BLK: u8 = 0x1D;
 pub const U_HELLO_F_FEC: u8 = 1 << 0;
 pub const U_HELLO_F_PYROWAVE_ALF: u8 = 1 << 1;
 
-/// `U_VIDEO` UDP header flags.
-pub const VID_F_KEY: u8 = 1 << 0;
+/// `U_VIDEO` UDP header flags (bit0 = keyframe, bit1 = VIDEO_F_SMALL, bit2 = VID_F_FEC).
+pub const VID_F_KEY: u8 = VIDEO_F_KEY;
 /// This frame carries adaptive `U_FEC` parity shards (viewer grants a short grace window before NACK).
-pub const VID_F_FEC: u8 = 1 << 1;
+pub const VID_F_FEC: u8 = 1 << 2;
 
 /// `U_FEC` UDP header (8 B) + FEC metadata header (24 B) = 32 B.
 pub const FEC_HEADER: usize = 32;
@@ -250,6 +275,46 @@ pub const DEFAULT_PORT: u16 = 47800;
 /// replies (absent = macOS, from hosts that predate it).
 pub const OS_MAC: u8 = 0;
 pub const OS_WINDOWS: u8 = 1;
+
+// Host capabilities: a u32 after the OS byte in HelloAck. The viewer offers a feature when the
+// host has its bit, never by asking which OS the host runs. Hosts that predate the field are
+// given `legacy_caps(host_os)`.
+/// T_PRIVACY mode COVER: windows over the host's screens.
+pub const CAP_PRIVACY_COVER: u32 = 1 << 0;
+/// T_PRIVACY mode DISPLAYS_OFF: the host's screens go dark.
+pub const CAP_PRIVACY_DISPLAYS_OFF: u32 = 1 << 1;
+/// DISPLAYS_OFF with the viewer's screen trailer: a virtual display the viewer's size (超级屏).
+pub const CAP_SUPER_SCREEN: u32 = 1 << 2;
+/// T_PRIVACY_IMAGE: a picture on the cover.
+pub const CAP_PRIVACY_IMAGE: u32 = 1 << 3;
+/// T_SECURE_DESKTOP: the host says when the lock screen / an elevation prompt is up.
+pub const CAP_SECURE_DESKTOP: u32 = 1 << 4;
+/// T_SMALL_PACKETS.
+pub const CAP_SMALL_PACKETS: u32 = 1 << 5;
+/// T_FILE_PULL: fetch what is copied on the host.
+pub const CAP_FILE_PULL: u32 = 1 << 6;
+/// The host streams a virtual display when it has none of its own.
+pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 7;
+/// T_INPUT_BLOCKED: the host says when an elevated window ignores injected input.
+pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
+/// T_VIEWPORT: the stream follows the viewer's window size.
+pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
+
+/// What a host that sends no capability field can do.
+pub fn legacy_caps(host_os: u8) -> u32 {
+    let common = CAP_PRIVACY_COVER
+        | CAP_PRIVACY_DISPLAYS_OFF
+        | CAP_PRIVACY_IMAGE
+        | CAP_SMALL_PACKETS
+        | CAP_FILE_PULL
+        | CAP_VIRTUAL_DISPLAY
+        | CAP_STREAM_RESIZE;
+    if host_os == OS_WINDOWS {
+        common | CAP_SUPER_SCREEN | CAP_SECURE_DESKTOP | CAP_INPUT_BLOCKED
+    } else {
+        common
+    }
+}
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);

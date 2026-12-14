@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SystemConfiguration
 import UulanAppleCore
 import VideoToolbox
@@ -188,81 +189,47 @@ public func ls_request_permissions() { onMain { HostPermissions.request() } }
 @_cdecl("ls_open_permission_settings")
 public func ls_open_permission_settings(_ kind: Int32) { onMain { HostPermissions.openSettings(kind) } }
 
-// MARK: host
+// MARK: 开机启动
 
-private var macHost: MacHost?
+/// The login agent in Contents/Library/LaunchAgents (tools/package-mac.sh): `uulan --background`.
+private var loginAgent: SMAppService { SMAppService.agent(plistName: "io.github.jizizr.uulan.login.plist") }
 
-/// Starts the host (main thread). Returns NULL on success, else the error (free with ls_free).
-/// Events: {"event":"host_status","peer":"…"|null}; for file transfer (handled in Rust):
-/// {"event":"file_conn","fd":N,"token":T} (the callback owns fd and answers FILE_HELLO),
-/// {"event":"file_pull","token":T,"paths":[…]}, {"event":"session_end","token":T}.
-/// Calling it again only replaces the password and callback and turns it on.
-@_cdecl("ls_host_start")
-public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb: LSEventCallback,
-                          _ ctx: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
-    let pw = String(cString: password)
-    let host: MacHost
-    if let h = macHost {
-        h.server.password = pw
-        host = h
-    } else {
-        HostPermissions.request()
-        var opts = HostOptions()
-        opts.port = port
-        do {
-            host = try MacHost.start(opts: opts, password: pw)
-        } catch {
-            return cString("\(error)")
+/// 开机启动: 1 on, 0 off, 2 turned off in System Settings (needs the user there), -1 not offered
+/// (not an app bundle with the agent).
+@_cdecl("ls_autostart")
+public func ls_autostart() -> Int32 {
+    switch loginAgent.status {
+    case .enabled: return 1
+    case .notRegistered: return 0
+    case .requiresApproval: return 2
+    case .notFound: return -1
+    @unknown default: return -1
+    }
+}
+
+/// Turns 开机启动 on or off. NULL when done, else what to tell the user (free with ls_free).
+@_cdecl("ls_set_autostart")
+public func ls_set_autostart(_ on: Bool) -> UnsafeMutablePointer<CChar>? {
+    let agent = loginAgent
+    let approve = "请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效"
+    do {
+        if on {
+            if agent.status != .enabled { try agent.register() }
+        } else if agent.status != .notRegistered {
+            try agent.unregister()
         }
-        macHost = host
-    }
-    host.server.onStatus = { s in
-        var peer: Any = NSNull()
-        if let s {
-            peer = "\(s.peer) · \(s.width)×\(s.height) @ \(s.fps) fps · \(s.displayName)"
+    } catch {
+        if !(on && agent.status == .requiresApproval) {
+            log("autostart: \(on ? "register" : "unregister") failed: \(error)")
+            return cString("开机启动没有改成：\(error.localizedDescription)")
         }
-        emit(cb, ctx, ["event": "host_status", "peer": peer])
     }
-    host.server.onFileConnection = { fd, token in
-        emit(cb, ctx, ["event": "file_conn", "fd": Int(fd), "token": Int(token)])
+    if on && agent.status == .requiresApproval {
+        SMAppService.openSystemSettingsLoginItems()
+        return cString(approve)
     }
-    host.server.onFilePull = { token, paths in
-        emit(cb, ctx, ["event": "file_pull", "token": Int(token), "paths": paths])
-    }
-    host.server.onSessionEnd = { token in
-        emit(cb, ctx, ["event": "session_end", "token": Int(token)])
-    }
-    host.enabled = true
     return nil
 }
-
-/// Files the viewer pasted arrived (`paths_json`: JSON array of the staged items): they go on the
-/// pasteboard and ⌘V is pressed in the current session. Any thread.
-@_cdecl("ls_host_paste_files")
-public func ls_host_paste_files(_ paths_json: UnsafePointer<CChar>) {
-    let text = String(cString: paths_json)
-    guard let paths = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String], !paths.isEmpty else { return }
-    macHost?.server.pasteFiles(paths)
-}
-
-/// Off: stops answering and ends the current session (sockets stay bound).
-@_cdecl("ls_host_stop")
-public func ls_host_stop() {
-    guard let h = macHost else { return }
-    h.enabled = false
-}
-
-@_cdecl("ls_host_disconnect")
-public func ls_host_disconnect() { macHost?.server.disconnectCurrent() }
-
-@_cdecl("ls_host_set_password")
-public func ls_host_set_password(_ password: UnsafePointer<CChar>) {
-    macHost?.server.password = String(cString: password)
-}
-
-/// Before quitting: tells the viewer goodbye and closes the telemetry log.
-@_cdecl("ls_host_shutdown")
-public func ls_host_shutdown() { macHost?.server.shutdown() }
 
 // MARK: viewer
 
@@ -330,6 +297,7 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
         "event": event,
         "host_name": i.hostName,
         "host_os": Int(i.hostOS),
+        "caps": Int(i.caps),
         "display_id": Int(i.displayId),
         "displays": i.displays.map { ["id": Int($0.id), "name": $0.name, "width": $0.width, "height": $0.height, "main": $0.main] },
         "width": i.width,
@@ -577,6 +545,9 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "privacy_on": v.session.privacy(P.privacyModeCover)
         case "privacy_off": v.session.privacy(P.privacyModeOff)
         case "privacy_dark": v.session.privacy(P.privacyModeDisplaysOff)
+        case _ where c.hasPrefix("super_screen "): // "super_screen 3440 1440 100"
+            let n = c.split(separator: " ").dropFirst().compactMap { UInt16($0) }
+            if n.count == 3 { v.session.superScreen(n[0], n[1], scale: n[2]) }
         case "sync_privacy_image": v.session.syncPrivacyImage()
         case "pick_privacy_image": v.pickPrivacyImage()
         case "file_pull": v.session.filePull()

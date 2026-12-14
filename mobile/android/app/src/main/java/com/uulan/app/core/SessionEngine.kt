@@ -72,6 +72,8 @@ data class ActiveSessionState(
     /** 熄屏: the host's displays are dark. */
     val displaysOff: Boolean = false,
     val privacySupported: Boolean = true,
+    /** 超级屏: the index into SessionEngine.superScreenLabels that is on, or -1. */
+    val superScreen: Int = -1,
     val gameMode: Boolean = false,
     val combos: List<RemoteCombo> = emptyList(),
     val stats: StatsSnapshot = StatsSnapshot(),
@@ -142,6 +144,10 @@ class SessionEngine private constructor(context: Context) {
     @Volatile private var lastUpdateAttempt = 0L
 
     @Volatile private var lastRemoteClipboardText: String? = null
+    /** Counts what the host copied: a picture still being fetched is dropped when it moves on. */
+    private val hostClipGen = java.util.concurrent.atomic.AtomicLong(0)
+    /** The picture copied on the host that we put on the clipboard / the last one sent: not sent (again). */
+    @Volatile private var lastClipImageUri: Uri? = null
     @Volatile private var viewportWidth: Int = 0
     @Volatile private var viewportHeight: Int = 0
     @Volatile private var closingEpoch: Long = 0L
@@ -692,6 +698,7 @@ class SessionEngine private constructor(context: Context) {
 
             UulanNative.EV_CLIPBOARD -> {
                 val text = data?.toString(Charsets.UTF_8) ?: return
+                hostClipGen.incrementAndGet()
                 lastRemoteClipboardText = text
                 mainHandler.post {
                     runCatching {
@@ -704,9 +711,18 @@ class SessionEngine private constructor(context: Context) {
                 val on = a == UulanNative.PRIVACY_ON
                 val dark = a == UulanNative.PRIVACY_DISPLAYS_OFF
                 val supported = a != UulanNative.PRIVACY_UNSUPPORTED
+                val h = handleRef.get()
+                val superScreen = if (h != 0L) UulanNative.netSuperScreenCurrent(h) else -1
                 _state.update { s ->
                     val sess = s.session ?: return@update s
-                    s.copy(session = sess.copy(privacyOn = on, displaysOff = dark, privacySupported = supported))
+                    s.copy(
+                        session = sess.copy(
+                            privacyOn = on,
+                            displaysOff = dark,
+                            privacySupported = supported,
+                            superScreen = superScreen,
+                        ),
+                    )
                 }
                 // The note comes from the shared Rust code (it also falls back for older hosts).
                 val msg = data?.toString(Charsets.UTF_8).orEmpty()
@@ -724,10 +740,7 @@ class SessionEngine private constructor(context: Context) {
 
             UulanNative.EV_CLIPBOARD_FILES -> {
                 val json = data?.toString(Charsets.UTF_8) ?: return
-                val label = runCatching { JSONObject(json).optString("label", "") }.getOrNull().orEmpty()
-                if (label.isNotEmpty()) {
-                    showNotice("对方复制了$label，可在「文件 › 接收对方复制的文件」中接收")
-                }
+                runCatching { JSONObject(json) }.getOrNull()?.let { onHostCopied(it) }
             }
 
             UulanNative.EV_NOTICE -> {
@@ -1186,6 +1199,22 @@ class SessionEngine private constructor(context: Context) {
         UulanNative.netPrivacyMode(h, if (sess.displaysOff) UulanNative.PRIVACY_MODE_OFF else UulanNative.PRIVACY_MODE_DISPLAYS_OFF)
     }
 
+    /** 超级屏's sizes, from the shared Rust list (the first: this phone's own screen). */
+    val superScreenLabels: List<String> by lazy {
+        runCatching {
+            val arr = org.json.JSONArray(UulanNative.superScreens())
+            List(arr.length()) { arr.getJSONObject(it).optString("label") }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 超级屏: the host's displays dark, with a virtual monitor of size [index] (again: off). */
+    fun pickSuperScreen(index: Int) {
+        val h = handleRef.get()
+        if (h == 0L) return
+        val note = UulanNative.netSuperScreen(h, index)
+        if (note.isNotEmpty()) showNotice(note)
+    }
+
     /** Saves a picture picked on Android as the viewer's privacy-screen image and pushes it to the host. */
     fun setPrivacyImageFromUri(uri: Uri) {
         scope.launch {
@@ -1297,7 +1326,19 @@ class SessionEngine private constructor(context: Context) {
         mainHandler.post {
             val clip = clipboardManager?.primaryClip ?: return@post
             if (clip.itemCount == 0) return@post
-            val text = clip.getItemAt(0).coerceToText(appContext)?.toString() ?: return@post
+            val item = clip.getItemAt(0)
+            val desc = clip.description
+            val image = item.uri != null && item.text.isNullOrEmpty() &&
+                (0 until desc.mimeTypeCount).any { desc.getMimeType(it).startsWith("image/") }
+            if (image) {
+                val uri = item.uri
+                if (uri == lastClipImageUri || !sess.info.fileClipBidir) return@post
+                lastClipImageUri = uri
+                lastRemoteClipboardText = null
+                scope.launch { sendLocalImage(uri) }
+                return@post
+            }
+            val text = item.coerceToText(appContext)?.toString() ?: return@post
             if (text.isNotEmpty() && text != lastRemoteClipboardText) {
                 lastRemoteClipboardText = text
                 scope.launch {
@@ -1318,13 +1359,81 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
-    fun pullRemoteClipboardFiles() {
+    fun pullRemoteClipboardFiles(quiet: Boolean = false) {
         val h = handleRef.get()
         if (h == 0L) return
         scope.launch {
             if (!ensureFileConnection()) return@launch
             UulanNative.netFilePull(h)
-            showNotice("正在接收对方复制的文件…")
+            if (!quiet) showNotice("正在接收对方复制的文件…")
+        }
+    }
+
+    /** A picture copied on this phone: kept for the host as PNG and announced, so it pastes there. */
+    private fun sendLocalImage(uri: Uri) {
+        val bytes = runCatching { appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() ?: return
+        val isPng = bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte()
+        val png = if (isPng) bytes else {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
+            java.io.ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        }
+        if (!ensureFileConnection()) return
+        val (vid, h) = activeViewerId to handleRef.get()
+        if (vid == 0L || h == 0L) return
+        UulanNative.viewerClearFiles(vid)
+        val json = UulanNative.viewerOfferImage(vid, png)
+        if (json != null) {
+            UulanNative.netClipboardFiles(h, json)
+        } else {
+            UulanNative.netWithdrawClipboardFiles(h)
+            showNotice("图片太大，没有同步到对方")
+        }
+    }
+
+    /**
+     * Something was copied on the host (files or a picture; no items: withdrawn). A picture is
+     * fetched and put on this phone's clipboard; files not too big are received right away.
+     */
+    private fun onHostCopied(o: JSONObject) {
+        val gen = hostClipGen.incrementAndGet()
+        val tops = o.optJSONArray("tops") ?: return
+        val id = o.optLong("id", 0L).toInt()
+        if (tops.length() == 0 || id == 0) return
+        val label = o.optString("label", "")
+        if (o.optBoolean("image", false)) {
+            scope.launch {
+                if (!ensureFileConnection()) return@launch
+                val r = runCatching { JSONObject(UulanNative.filesFetch(activeViewerId, id)) }.getOrNull() ?: return@launch
+                val path = r.optJSONArray("paths")?.optString(0)?.takeIf { it.isNotEmpty() } ?: return@launch
+                val src = java.io.File(path)
+                val dir = java.io.File(appContext.cacheDir, "clip").apply { mkdirs() }
+                dir.listFiles()?.forEach { it.delete() }
+                val dst = java.io.File(dir, "uulan-${System.currentTimeMillis()}.png")
+                if (!src.renameTo(dst)) {
+                    runCatching { src.copyTo(dst, overwrite = true) }
+                    src.delete()
+                }
+                src.parentFile?.delete()
+                val uri = runCatching {
+                    androidx.core.content.FileProvider.getUriForFile(appContext, "${appContext.packageName}.clip", dst)
+                }.getOrNull() ?: return@launch
+                mainHandler.post {
+                    if (gen != hostClipGen.get()) return@post
+                    lastClipImageUri = uri
+                    runCatching {
+                        clipboardManager?.setPrimaryClip(ClipData.newUri(appContext.contentResolver, "uulan", uri))
+                        showNotice("已复制对方的图片，可直接粘贴")
+                    }
+                }
+            }
+            return
+        }
+        val total = if (o.isNull("total")) -1L else o.optLong("total", -1L)
+        if (total in 0..AUTO_RECEIVE_LIMIT) {
+            pullRemoteClipboardFiles(quiet = true)
+            showNotice("正在接收对方复制的$label…")
+        } else {
+            showNotice("对方复制了$label（较大），可在「文件 › 接收对方复制的文件」中接收")
         }
     }
 
@@ -1481,6 +1590,9 @@ class SessionEngine private constructor(context: Context) {
 
     companion object {
         @Volatile private var instance: SessionEngine? = null
+
+        /** Files copied on the host up to this size are received without asking. */
+        private const val AUTO_RECEIVE_LIMIT = 100L shl 20
 
         fun get(context: Context): SessionEngine =
             instance ?: synchronized(this) {

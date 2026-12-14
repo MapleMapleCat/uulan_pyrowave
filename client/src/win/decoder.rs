@@ -1071,8 +1071,10 @@ mod tests {
             let t_dec = Instant::now();
             let mut last_decoded = None;
             let mut avg_bytes = 0usize;
-            for pkt in &emitted {
-                assert!(pkt.key);
+            for (i, pkt) in emitted.iter().enumerate() {
+                if i == 0 {
+                    assert!(pkt.key);
+                }
                 assert!(!pkt.data.is_empty());
                 avg_bytes += pkt.data.len();
                 let dec = decoder.decode(&pkt.data, pkt.id).unwrap().expect("decoded frame");

@@ -6,19 +6,12 @@ import QuartzCore
 import UniformTypeIdentifiers
 import UulanAppleCore
 
-/// Mac keyboard -> PC Set-1 scancodes (the inverse of KeyMap, which the host side uses).
+/// Mac keyboard -> PC Set-1 scancodes (crates/core/src/keymap.rs).
 enum ViewerKeys {
-    static let toScancode: [UInt16: UInt16] = {
-        var m: [UInt16: UInt16] = [:]
-        for (sc, kc) in KeyMap.table where m[kc] == nil || sc < m[kc]! { m[kc] = sc }
-        // Keys the PC side has twice: what the key on a Mac keyboard means.
-        m[0x69] = 0xE037   // F13 sits where Print Screen is
-        m[0x6B] = 0x46     // F14 -> Scroll Lock
-        m[0x71] = 0xE11D   // F15 -> Pause
-        m[0x72] = 0xE052   // Help -> Insert
-        m[0x47] = 0x45     // keypad Clear -> Num Lock
-        return m
-    }()
+    static func scancode(_ keyCode: UInt16) -> UInt16? {
+        let sc = uulan_key_from_mac(keyCode)
+        return sc == 0 ? nil : sc
+    }
 
     /// Device-dependent modifier bits (NX_DEVICE*KEYMASK) by keycode: tells press from release
     /// in flagsChanged.
@@ -204,6 +197,14 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var cursorId: UInt32?
     private var pressed = Set<UInt16>()
     private var monitor: Any?
+    /// The keys macOS keeps for itself (⌘Tab, ⌃←/→, Mission Control...) never reach the window:
+    /// while the viewer has the focus this event tap takes every key first and sends it to the
+    /// host instead.
+    private var keyTap: CFMachPort?
+    private var keyTapSource: CFRunLoopSource?
+    /// Told once per run of the app, not with every session.
+    private static var keyTapWarned = false
+    private var systemKeysOff = false
     private var appObservers: [NSObjectProtocol] = []
     private var workspaceObserver: NSObjectProtocol?
     private var viewportWork: DispatchWorkItem?
@@ -375,8 +376,14 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             guard let self, !self.closed, !self.menuOpen, e.window === self.window, self.window.isKeyWindow else { return e }
             return self.handleKey(e) ? nil : e
         }
+        installKeyTap()
+        updateSystemKeys()
         let nc = NotificationCenter.default
+        appObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.updateSystemKeys()
+        })
         appObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.updateSystemKeys()
             self?.releaseKeys()
             self?.unlockMouse()
         })
@@ -673,6 +680,26 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                     sess.clipboardFiles(clipJson)
                 }
             } : nil,
+            sendImage: bidir ? { [weak self] png in
+                guard let self, !self.closed else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+                self.announcedLocalFiles = true
+                self.onEnsureFileLink?()
+                let vid = self.viewerId
+                let sess = self.session
+                self.clipQueue.async {
+                    ViewerSession.clearViewerFiles(viewerId: vid)
+                    guard let clipJson = ViewerSession.offerViewerImage(viewerId: vid, png: png) else {
+                        log("viewer: the copied picture is too big to sync (\(png.count) bytes)")
+                        sess.withdrawClipboardFiles()
+                        return
+                    }
+                    sess.clipboardFiles(clipJson)
+                }
+            } : nil,
             onWithdrawLocalFiles: bidir ? { [weak self] in
                 guard let self, !self.closed else { return }
                 self.hostClipGen &+= 1
@@ -942,14 +969,14 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 // Caps Lock reports each toggle once: a tap toggles it on the host too.
                 sendKey(0x3A, down: true)
                 sendKey(0x3A, down: false)
-            } else if let bit = ViewerKeys.modifierBits[e.keyCode], let sc = ViewerKeys.toScancode[e.keyCode] {
+            } else if let bit = ViewerKeys.modifierBits[e.keyCode], let sc = ViewerKeys.scancode(e.keyCode) {
                 sendKey(sc, down: e.modifierFlags.rawValue & bit != 0)
             }
             return true
         case .keyDown:
             if hotkey(e) { return true }
             if session.info.fileClipBidir {
-                if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.toScancode[e.keyCode],
+                if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.scancode(e.keyCode),
                    session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) {
                     // Flush any brand-new local copy before forwarding the paste key so T_CLIPBOARD
                     // precedes T_KEY on the wire without intercepting Cmd+V / Ctrl+V.
@@ -961,21 +988,80 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             } else if swallowed.contains(e.keyCode) || pasteFiles(e) {
                 return true
             }
-            if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: true, isRepeat: e.isARepeat) }
+            if let sc = ViewerKeys.scancode(e.keyCode) { sendKey(sc, down: true, isRepeat: e.isARepeat) }
             return true
         case .keyUp:
             if swallowed.remove(e.keyCode) != nil { return true }
-            if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: false) }
+            if let sc = ViewerKeys.scancode(e.keyCode) { sendKey(sc, down: false) }
             return true
         default:
             return false
         }
     }
 
+    /// macOS's own shortcuts (⌘Tab, Spaces, Mission Control) are off while the viewer has the
+    /// focus, so they reach it (and the host) as ordinary keys; back on the
+    /// moment it isn't. The event tap covers the same keys; this covers what a tap can't see.
+    private func updateSystemKeys() {
+        let off = !closed && NSApp.isActive && window.isKeyWindow
+        guard off != systemKeysOff else { return }
+        systemKeysOff = off
+        SystemHotkeys.set(enabled: !off)
+        // The permission may have been given since (System Settings had the focus meanwhile).
+        if off { installKeyTap() }
+    }
+
+    /// The event tap (Accessibility permission; without it the system shortcuts stay on this Mac).
+    private func installKeyTap() {
+        guard keyTap == nil, !closed else { return }
+        let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                          eventsOfInterest: mask, callback: viewerKeyTap,
+                                          userInfo: Unmanaged.passUnretained(self).toOpaque())
+        else {
+            if !Self.keyTapWarned {
+                Self.keyTapWarned = true
+                log("viewer: no event tap (Accessibility permission?): ⌘Tab and Space shortcuts stay on this Mac")
+                showToast("⌘Tab、切换桌面等系统快捷键可能仍由这台 Mac 处理：请在「系统设置 › 隐私与安全性 › 辅助功能」里允许 uulan，再点回这个窗口")
+            }
+            return
+        }
+        let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        keyTap = tap
+        keyTapSource = src
+    }
+
+    private func removeKeyTap() {
+        if let tap = keyTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let src = keyTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+        keyTap = nil
+        keyTapSource = nil
+    }
+
+    /// A key seen by the event tap: true when it went to the host (and goes no further here).
+    /// Only while the viewer is the window being typed into (fullscreen or not); otherwise the
+    /// key is this Mac's as usual.
+    fileprivate func tapKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = keyTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return false
+        }
+        guard !closed, !menuOpen, NSApp.isActive, window.isKeyWindow, window.attachedSheet == nil,
+              event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()),
+              let e = NSEvent(cgEvent: event)
+        else { return false }
+        return handleKey(e)
+    }
+
     /// The host's paste key (⌘V, or Ctrl+V on Windows) while files copied on this Mac are on the
     /// pasteboard: they go over and are pasted there, and the key stays here.
     private func pasteFiles(_ e: NSEvent) -> Bool {
-        guard !e.isARepeat, clipboard != nil, session.info.fileClip, let sc0 = ViewerKeys.toScancode[e.keyCode] else { return false }
+        guard !e.isARepeat, clipboard != nil, session.info.fileClip, let sc0 = ViewerKeys.scancode(e.keyCode) else { return false }
         guard session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) else { return false }
         let pb = NSPasteboard.general
         // Files copied on the host: the host pastes them itself.
@@ -999,6 +1085,28 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         else { return }
         hostFiles?.withdraw()
         let vid = viewerId
+        if o["image"] as? Bool == true {
+            // A picture: fetched now and put on the pasteboard as one, like a local copy.
+            hostFiles = nil
+            hostFilesChange = -1
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let r = ViewerSession.fetchViewerClip(viewerId: vid, clip: clip)
+                DispatchQueue.main.async {
+                    guard let self, !self.closed, gen == self.hostClipGen else { return }
+                    switch r {
+                    case let .success(paths) where !paths.isEmpty:
+                        if self.clipboard?.applyImage(pngPath: paths[0]) == true {
+                            log("viewer: put the picture copied on the host on the pasteboard")
+                        }
+                    case let .failure(err):
+                        self.showToast("没有拿到对方复制的图片：\(err)")
+                    default:
+                        break
+                    }
+                }
+            }
+            return
+        }
         let offer = RemoteClipFilesOffer(
             clipId: clip,
             count: tops.count,
@@ -1273,11 +1381,13 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        updateSystemKeys()
         if gameMode && !menuOpen { lockMouse() }
         clipboard?.checkNow()
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        updateSystemKeys()
         releaseKeys()
         unlockMouse()
     }
@@ -1296,6 +1406,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         unlockMouse()
         if let m = monitor { NSEvent.removeMonitor(m) }
         monitor = nil
+        removeKeyTap()
+        updateSystemKeys()
         for o in appObservers { NotificationCenter.default.removeObserver(o) }
         appObservers.removeAll()
         if let wo = workspaceObserver {
@@ -1324,5 +1436,38 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     deinit {
         unlockMouse()
+        removeKeyTap()
+        if systemKeysOff { SystemHotkeys.set(enabled: true) }
     }
+}
+
+/// The window server's global hot keys (⌘Tab, ⌃←/→, Mission Control, Spotlight...), turned off
+/// for this process's session the way virtual machine apps do (a private call, looked up at run
+/// time; nothing happens if it isn't there). The window server turns them back on when this
+/// process ends.
+enum SystemHotkeys {
+    private typealias MainConnection = @convention(c) () -> Int32
+    private typealias SetMode = @convention(c) (Int32, Int32) -> Int32
+
+    private static let calls: (MainConnection, SetMode)? = {
+        guard let conn = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_CGSDefaultConnection"),
+              let set = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSSetGlobalHotKeyOperatingMode")
+        else { return nil }
+        return (unsafeBitCast(conn, to: MainConnection.self), unsafeBitCast(set, to: SetMode.self))
+    }()
+
+    static func set(enabled: Bool) {
+        guard let (conn, set) = calls else { return }
+        // 0: on; 2: off except Universal Access (the accessibility shortcuts keep working).
+        let r = set(conn(), enabled ? 0 : 2)
+        if r != 0 { log("viewer: system shortcuts \(enabled ? "on" : "off"): error \(r)") }
+    }
+}
+
+/// The viewer's event tap callback (runs on the main run loop).
+private func viewerKeyTap(_: CGEventTapProxy, type: CGEventType, event: CGEvent,
+                          refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    guard let refcon else { return Unmanaged.passUnretained(event) }
+    let vw = Unmanaged<ViewerController>.fromOpaque(refcon).takeUnretainedValue()
+    return vw.tapKey(type, event) ? nil : Unmanaged.passUnretained(event)
 }

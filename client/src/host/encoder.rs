@@ -27,6 +27,7 @@ use uulan_pyrowave::{
 use windows::core::{Interface, GUID, PWSTR, VARIANT};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -87,6 +88,7 @@ struct Inner {
 
 enum Backend {
     Nvenc(super::nvenc::NvencEncoder),
+    Qsv(Box<super::qsv::QsvEncoder>),
     Mft(MftEncoder),
     Soft(SoftEncoder),
     PyroWave(PyroWaveEncoder),
@@ -596,6 +598,36 @@ pub fn software_forced() -> bool {
     env_on("UULAN_SOFTWARE_ENCODE")
 }
 
+/// Intel graphics up to the 10th generation Core (Skylake to Comet Lake, UHD 630 and the like)
+/// and older, by PCI device id. Their HEVC encoder runs its motion search as shader kernels on the
+/// same execution units that draw the desktop (Ice Lake brought the fixed-function one), while
+/// H.264 has its own hardware. A user's UHD 630 (#4) took 31–125 ms for a 2304×1440 HEVC picture
+/// against a steady 20 ms for H.264, and the desktop itself refreshed less while HEVC ran.
+fn old_intel_igpu(vendor: u32, device: u32) -> bool {
+    if env_on("UULAN_OLD_IGPU") {
+        return true;
+    }
+    vendor == 0x8086
+        && matches!(
+            device >> 8,
+            // Ivy Bridge, Haswell, Bay Trail, Broadwell, Cherry Trail: no HEVC encoder at all.
+            0x01 | 0x04 | 0x0A | 0x0C | 0x0D | 0x0F | 0x16 | 0x22
+            // Skylake, Apollo Lake, Gemini Lake, Coffee/Whiskey Lake, Kaby Lake, Amber Lake, Comet
+            // Lake (0x9B; Tiger Lake is 0x9A and has the fixed-function encoder).
+            | 0x19 | 0x1A | 0x5A | 0x31 | 0x3E | 0x59 | 0x87 | 0x9B
+        )
+}
+
+/// The PCI device id of the GPU behind `device`.
+unsafe fn device_id(device: &ID3D11Device) -> u32 {
+    device
+        .cast::<IDXGIDevice>()
+        .and_then(|d| d.GetAdapter())
+        .and_then(|a| a.GetDesc())
+        .map(|d| d.DeviceId)
+        .unwrap_or(0)
+}
+
 unsafe fn enum_hw(subtype: GUID) -> Vec<IMFActivate> {
     enum_mft(
         subtype,
@@ -657,6 +689,7 @@ unsafe fn attr_string(a: &IMFActivate, key: &GUID) -> String {
 /// Lists the hardware encoders (for --host-probe).
 pub fn describe() -> Vec<String> {
     let mut out = super::nvenc::describe();
+    out.extend(super::qsv::describe());
     unsafe {
         for (name, sub) in [("H.264", MFVideoFormat_H264), ("HEVC", MFVideoFormat_HEVC)] {
             for a in enum_hw(sub) {
@@ -682,7 +715,10 @@ fn debug() -> bool {
     *D.get_or_init(|| std::env::var_os("UULAN_ENC_DEBUG").is_some())
 }
 
-unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32) {
+/// `fast`: the encoder's fastest preset. Quick Sync defaults to a balanced one, which on the older
+/// iGPUs (UHD 630) takes 20 ms for a 2304x1440 H.264 picture and 35 ms for an HEVC one: too slow
+/// for 60 fps, and at LAN bitrates the preset makes no visible difference.
+unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32, fast: bool) {
     let set = |g: &GUID, v: VARIANT| {
         let r = c.SetValue(g, &v);
         if debug() {
@@ -708,6 +744,9 @@ unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32) {
     // Keyframes only on request (loss, new viewer): an endless GOP.
     set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps.max(1) * 600));
     set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
+    if fast {
+        set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
+    }
 }
 
 unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
@@ -745,8 +784,9 @@ unsafe fn setup(
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
             .context("encoder rejected the capture device")?;
         let codec: Option<ICodecAPI> = mft.cast().ok();
+        let intel = attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) == "VEN_8086";
         if let Some(c) = &codec {
-            configure(c, fps, kbps);
+            configure(c, fps, kbps, intel);
         }
         let subtype = if hevc {
             MFVideoFormat_HEVC
@@ -765,7 +805,7 @@ unsafe fn setup(
         let it = video_type(&MFVideoFormat_NV12, w, h, fps)?;
         mft.SetInputType(0, &it, 0).context("SetInputType (NV12)")?;
         if let Some(c) = &codec {
-            configure(c, fps, kbps);
+            configure(c, fps, kbps, intel);
         }
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -786,13 +826,9 @@ unsafe fn setup_sw(a: &IMFActivate, w: u32, h: u32, fps: u32, kbps: u32) -> Resu
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
         }
         let codec: Option<ICodecAPI> = mft.cast().ok();
-        let tune = |c: &ICodecAPI| {
-            configure(c, fps, kbps);
-            // As fast as it goes: the CPU also captures and converts every picture.
-            let _ = c.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
-        };
+        // As fast as it goes: the CPU also captures and converts every picture.
         if let Some(c) = &codec {
-            tune(c);
+            configure(c, fps, kbps, true);
         }
         // The output type goes first with this encoder.
         let ot = video_type(&MFVideoFormat_H264, w, h, fps)?;
@@ -804,7 +840,7 @@ unsafe fn setup_sw(a: &IMFActivate, w: u32, h: u32, fps: u32, kbps: u32) -> Resu
         let _ = it.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
         mft.SetInputType(0, &it, 0).context("SetInputType (NV12)")?;
         if let Some(c) = &codec {
-            tune(c);
+            configure(c, fps, kbps, true);
         }
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -893,6 +929,46 @@ impl Encoder {
                 }
             }
         }
+        let dev_id = unsafe { device_id(device) };
+        let old_igpu = old_intel_igpu(vendor, dev_id);
+        // Intel: the driver's Quick Sync runtime directly, for its low-power mode (Sunshine's way).
+        // The MFT if that fails. An old iGPU only tries H.264 there: its HEVC encoder is the
+        // shader one, and the runtime of those years only had it as a plug-in.
+        if vendor == 0x8086 && !want_444 && super::qsv::enabled() {
+            let codecs: &[bool] = match (want_hevc, old_igpu) {
+                (true, false) => &[true, false],
+                _ => &[false],
+            };
+            match super::qsv::QsvEncoder::new(
+                device,
+                dev_id,
+                old_igpu,
+                w,
+                h,
+                fps,
+                kbps,
+                codecs,
+                next_id.clone(),
+                out.clone(),
+                stats.clone(),
+            ) {
+                Ok(q) => {
+                    let (hevc, name) = (q.hevc, q.name.clone());
+                    return Ok(Encoder {
+                        backend: Backend::Qsv(Box::new(q)),
+                        width: w,
+                        height: h,
+                        hevc,
+                        chroma_444: false,
+                        pyrowave: false,
+                        pyrowave_gpu: false,
+                        software: false,
+                        name,
+                    });
+                }
+                Err(e) => super::log(format!("qsv: 不可用，改用 Media Foundation MFT: {e:#}")),
+            }
+        }
         unsafe {
             let mut token = 0u32;
             let mut manager = None;
@@ -901,7 +977,17 @@ impl Encoder {
             manager.ResetDevice(device, token)?;
             let vendor_id = format!("VEN_{vendor:04X}");
             let mut errors = Vec::new();
-            let codecs: &[bool] = if want_hevc { &[true, false] } else { &[false] };
+            // HEVC (smaller at the same quality) where the GPU encodes it as fast as H.264; on an
+            // old Intel iGPU H.264 first, HEVC only if H.264 can't open (wider than 4096).
+            let h264_first = want_hevc && old_igpu;
+            if h264_first {
+                super::log("encoder: older Intel graphics, H.264 first (its HEVC encoder shares the GPU's shaders)");
+            }
+            let codecs: &[bool] = match (want_hevc, h264_first) {
+                (false, _) => &[false],
+                (true, false) => &[true, false],
+                (true, true) => &[false, true],
+            };
             for &hevc in codecs {
                 let mut list = enum_hw(if hevc {
                     MFVideoFormat_HEVC
@@ -1238,7 +1324,7 @@ impl Encoder {
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
-            Backend::Nvenc(_) | Backend::Soft(_) | Backend::PyroWave(_) => true,
+            Backend::Nvenc(_) | Backend::Qsv(_) | Backend::Soft(_) | Backend::PyroWave(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -1250,9 +1336,15 @@ impl Encoder {
         }
     }
 
+    /// Encoding through the Quick Sync runtime (the video loop falls back to the MFT if it fails).
+    pub fn is_qsv(&self) -> bool {
+        matches!(self.backend, Backend::Qsv(_))
+    }
+
     pub fn request_keyframe(&self) {
         match &self.backend {
             Backend::Nvenc(n) => n.request_keyframe(),
+            Backend::Qsv(q) => q.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
             Backend::PyroWave(p) => p.shared.force_key.store(true, Relaxed),
@@ -1262,6 +1354,7 @@ impl Encoder {
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         match &self.backend {
             Backend::Nvenc(n) => n.set_rate(fps, kbps),
+            Backend::Qsv(q) => q.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner
                     .frame_dur
@@ -1357,6 +1450,7 @@ impl Encoder {
     ) -> Result<()> {
         let inner = match &self.backend {
             Backend::Nvenc(n) => return n.submit(tex, capture_us, enc_in_us, cap_wait_us),
+            Backend::Qsv(q) => return q.submit(tex, capture_us, enc_in_us, cap_wait_us),
             Backend::Mft(m) => &m.inner,
             Backend::Soft(_) | Backend::PyroWave(_) => {
                 bail!("the software encoder takes NV12 pictures in memory")
