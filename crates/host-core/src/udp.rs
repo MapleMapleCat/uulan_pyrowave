@@ -25,9 +25,15 @@ use uulan_core::pmtud::{is_msg_too_long, set_dont_fragment, Pmtud};
 const USO_MAX_SEGS: usize = 16;
 const USO_TARGET_BATCH_BYTES: usize = 32_768;
 const HISTORY: usize = 32;
+/// Sound packets kept for the viewer to ask for again: about half a second.
+const SOUND_HISTORY: usize = 100;
 pub const DEFAULT_PACE_MBPS: u64 = 750;
+/// The Mac encoders hold new captures while more than this waits to be sent ([`Udp::backlog_us`];
+/// `VideoEncoder.backlogLimitUs` in Swift): a slow link gets the freshest capture once it drains.
+pub const BACKLOG_HOLD_US: u64 = 25_000;
 
-/// Per-session callbacks for input that arrives over UDP.
+/// Per-session callbacks for input that arrives over UDP. They run on the receiving thread, which
+/// pings, reports and NACKs wait for too: none may take long.
 pub struct Handlers {
     pub mouse_move: Box<dyn Fn(u16, u16) + Send + Sync>,
     pub mouse_rel: Box<dyn Fn(i16, i16) + Send + Sync>,
@@ -56,7 +62,8 @@ struct Peer {
 
 struct VideoJob {
     data: Vec<u8>,
-    key: bool,
+    /// VIDEO_F_KEY, VIDEO_F_REGION.
+    flags: u8,
     capture_us: u64,
     encode_done_us: u64,
     frame_id: u32,
@@ -68,7 +75,9 @@ struct VideoJob {
 #[derive(Default)]
 struct Queues {
     nacks: Vec<(u32, Vec<u16>, u32)>,
-    audio: Vec<(Vec<u8>, u32)>,
+    /// Packets with their sequence number, for this session.
+    audio: Vec<(u32, Vec<u8>, u32)>,
+    audio_nacks: Vec<(u32, u32)>,
     video: VecDeque<VideoJob>,
     mtu_acks: Vec<(u32, u16, u32)>,
     /// Latest `(expected, missing, token)` from `U_TELEMETRY` for `FecController`.
@@ -79,13 +88,20 @@ struct Queues {
     wake: bool,
 }
 
+impl Queues {
+    /// Something to send before video.
+    fn has_high(&self) -> bool {
+        !self.nacks.is_empty() || !self.audio.is_empty() || !self.audio_nacks.is_empty()
+    }
+}
+
 /// Cumulative counters (for logs and tests).
 #[derive(Default)]
 pub struct Stats {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
     pub retransmits: AtomicU64,
-    /// NACKed fragments not resent because they went out less than RTX_DEDUPE_US ago.
+    /// NACKed fragments not resent because they just went out (RTX_DEDUPE_US, RTX_DEDUPE_MAX_US).
     pub retx_deduped: AtomicU64,
     pub send_errors: AtomicU64,
     pub cap_to_tx_sum_us: AtomicU64,
@@ -122,6 +138,7 @@ pub struct Udp {
     cv: Condvar,
     backlog: AtomicI64,
     pace_mbps: AtomicU64,
+    /// The smallest round trip in the viewer's last report (0: none yet).
     rtt_us: AtomicU64,
     /// Highest `last_frame_id` reported delivered by the viewer (`U_HELLO` / `U_TELEMETRY`).
     client_delivered: AtomicU64,
@@ -137,6 +154,11 @@ pub struct Udp {
 /// A NACK for a fragment resent less than this long ago is a duplicate (several NACKs queued in
 /// the viewer's Wi-Fi radio during a stall arrive together): don't send it again.
 const RTX_DEDUPE_US: u64 = 5_000;
+/// The same within the round trip the viewer reports, up to this: the resent fragment can't have
+/// arrived yet. On a full link that takes a quarter of a second, and the viewer asks again every
+/// 60 ms meanwhile: answering each time put several times the video's own traffic into the queue,
+/// which then never drained.
+const RTX_DEDUPE_MAX_US: u64 = 300_000;
 
 /// SO_EXCLUSIVEADDRUSE: nobody else gets this port while we have it, not even with SO_REUSEADDR
 /// (which uulan up to 0.5.0 sets). On Windows SO_REUSEADDR lets two sockets hold the same UDP
@@ -240,6 +262,7 @@ impl Udp {
             };
         }
         self.small.store(false, Relaxed);
+        self.rtt_us.store(0, Relaxed);
         self.reset_queues();
     }
 
@@ -296,6 +319,7 @@ impl Udp {
         let mut q = self.q.lock().unwrap();
         q.nacks.clear();
         q.audio.clear();
+        q.audio_nacks.clear();
         q.video.clear();
         q.mtu_acks.clear();
         q.fec_telem.clear();
@@ -313,7 +337,8 @@ impl Udp {
         self.pace_mbps.store(if mbps == 0 { 0 } else { mbps.max(20) }, Relaxed);
     }
 
-    /// How long the video bytes still waiting to be sent take at the current pacing rate.
+    /// How long the video bytes still waiting to be sent take at the current pacing rate. The Mac
+    /// encoders hold new captures while it is over [`BACKLOG_HOLD_US`].
     pub fn backlog_us(&self) -> u64 {
         let b = self.backlog.load(Relaxed).max(0) as u64;
         let rate = self.pace_mbps.load(Relaxed);
@@ -323,10 +348,11 @@ impl Udp {
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
     /// `encode_done_us`: when the encoder finished it (0: unknown).
+    /// `flags`: VIDEO_F_KEY, VIDEO_F_REGION.
     pub fn send_frame(
         &self,
         data: Vec<u8>,
-        key: bool,
+        flags: u8,
         capture_us: u64,
         encode_done_us: u64,
         frame_id: u32,
@@ -334,7 +360,7 @@ impl Udp {
     ) {
         self.send_frame_timed(
             data,
-            key,
+            flags,
             capture_us,
             encode_done_us,
             frame_id,
@@ -349,7 +375,7 @@ impl Udp {
     pub fn send_frame_timed(
         &self,
         data: Vec<u8>,
-        key: bool,
+        flags: u8,
         capture_us: u64,
         encode_done_us: u64,
         frame_id: u32,
@@ -359,9 +385,10 @@ impl Udp {
     ) {
         self.backlog.fetch_add(data.len() as i64, Relaxed);
         let mut q = self.q.lock().unwrap();
+        let flags = flags & (VIDEO_F_KEY | VIDEO_F_REGION);
         q.video.push_back(VideoJob {
             data,
-            key,
+            flags,
             capture_us,
             encode_done_us,
             frame_id,
@@ -373,7 +400,7 @@ impl Udp {
         self.cv.notify_one();
     }
 
-    /// Interleaved s16 PCM, sent ahead of video. Not retransmitted.
+    /// Interleaved s16 PCM, sent ahead of video, and again when the viewer asks (U_AUDIO_NACK).
     pub fn send_audio(&self, pcm: &[i16], channels: u8, rate: u32, capture_us: u64, token: u32) {
         if channels == 0 || token == 0 {
             return;
@@ -390,7 +417,7 @@ impl Udp {
             w.i16(v);
         }
         let mut q = self.q.lock().unwrap();
-        q.audio.push((w.0, token));
+        q.audio.push((seq, w.0, token));
         q.wake = true;
         self.cv.notify_one();
     }
@@ -506,6 +533,14 @@ impl Udp {
                 }
                 let mut q = self.q.lock().unwrap();
                 q.nacks.push((fid, idx, cur));
+                q.wake = true;
+                self.cv.notify_one();
+            }
+            U_AUDIO_NACK => {
+                let mut q = self.q.lock().unwrap();
+                while let Some(seq) = r.u32() {
+                    q.audio_nacks.push((seq, cur));
+                }
                 q.wake = true;
                 self.cv.notify_one();
             }
@@ -646,7 +681,7 @@ enum FrameLayout {
 /// An access unit kept for NACK retransmits.
 struct Entry {
     data: Vec<u8>,
-    key: bool,
+    flags: u8,
     capture_us: u64,
     frame_id: u32,
     token: u32,
@@ -658,6 +693,11 @@ struct Entry {
 }
 
 impl Entry {
+    #[inline]
+    fn is_key(&self) -> bool {
+        self.flags & VIDEO_F_KEY != 0
+    }
+
     fn max_payload(&self) -> usize {
         match &self.layout {
             FrameLayout::Video { chunk_size, .. } => *chunk_size,
@@ -696,6 +736,8 @@ struct Sender {
     endpoint_gen: u64,
     history: HashMap<u32, Rc<Entry>>,
     order: VecDeque<u32>,
+    /// The last sound packets, with their sequence numbers.
+    sound: VecDeque<(u32, Vec<u8>)>,
     last_frame_id: u32,
     last_client_delivered: u64,
     last_send: Option<Instant>,
@@ -724,6 +766,7 @@ impl Sender {
             endpoint_gen: 0,
             history: HashMap::new(),
             order: VecDeque::new(),
+            sound: VecDeque::new(),
             last_frame_id: 0,
             last_client_delivered: 0,
             last_send: None,
@@ -823,6 +866,7 @@ impl Sender {
                     self.gen = q.gen;
                     self.history.clear();
                     self.order.clear();
+                    self.sound.clear();
                     self.last_frame_id = 0;
                     self.last_client_delivered = 0;
                     self.last_send = None;
@@ -841,7 +885,7 @@ impl Sender {
                 if !q.fec_telem.is_empty() {
                     fec_telem = std::mem::take(&mut q.fec_telem);
                 }
-                has_high = !q.nacks.is_empty() || !q.audio.is_empty();
+                has_high = q.has_high();
                 if !has_high {
                     video = q.video.pop_front();
                 }
@@ -966,7 +1010,7 @@ impl Sender {
                 let start = idx * *chunk_size;
                 let end = (start + *chunk_size).min(e.data.len());
                 let n = end.saturating_sub(start);
-                let flags = (if e.key { VID_F_KEY } else { 0 })
+                let flags = e.flags
                     | (if *small { VIDEO_F_SMALL } else { 0 })
                     | (if *has_fec { VID_F_FEC } else { 0 });
                 dst[0..2].copy_from_slice(&MAGIC.to_le_bytes());
@@ -988,7 +1032,7 @@ impl Sender {
             } => {
                 let p = plan.packets[idx];
                 let n = p.len();
-                let flags = (if e.key { PYRO_F_KEY } else { 0 })
+                let flags = (if e.is_key() { PYRO_F_KEY } else { 0 })
                     | (if p.critical { PYRO_F_CRITICAL } else { 0 })
                     | (if p.has_seq_hdr { PYRO_F_HAS_SEQ_HDR } else { 0 })
                     | (if *has_uep_fec || *has_crit_dup { PYRO_F_FEC } else { 0 })
@@ -1025,7 +1069,7 @@ impl Sender {
         let p = plan.packets[idx];
         let n = p.len();
         debug_assert!(PYRO_BLK_HEADER + 2 + n <= seg_size);
-        let flags = (if e.key { PYRO_F_KEY } else { 0 })
+        let flags = (if e.is_key() { PYRO_F_KEY } else { 0 })
             | (if p.critical { PYRO_F_CRITICAL } else { 0 })
             | (if p.has_seq_hdr { PYRO_F_HAS_SEQ_HDR } else { 0 })
             | (if *has_uep_fec || *has_crit_dup { PYRO_F_FEC } else { 0 })
@@ -1086,7 +1130,7 @@ impl Sender {
             e.data.len().saturating_sub((e.count - 1) * chunk_size)
         };
         let pkt_len = FEC_HEADER + chunk_size;
-        let fec_flags = fec_flags_encode(e.key, false, stride);
+        let fec_flags = fec_flags_encode(e.is_key(), false, stride);
         for r in 0..parity_count {
             self.scratch[0..2].copy_from_slice(&MAGIC.to_le_bytes());
             self.scratch[2] = U_FEC;
@@ -1148,7 +1192,7 @@ impl Sender {
         encode_parity(&shards, shard_len, parity_count, &mut self.fec_buf[..need]);
 
         let pkt_len = FEC_HEADER + shard_len;
-        let fec_flags = fec_flags_encode(e.key, true, 1);
+        let fec_flags = fec_flags_encode(e.is_key(), true, 1);
         for r in 0..parity_count {
             self.scratch[0..2].copy_from_slice(&MAGIC.to_le_bytes());
             self.scratch[2] = U_FEC;
@@ -1229,26 +1273,36 @@ impl Sender {
     }
 
     fn drain_high(&mut self) {
-        let (nacks, audio) = {
+        let (nacks, audio, audio_nacks) = {
             let mut q = self.udp.q.lock().unwrap();
-            (std::mem::take(&mut q.nacks), std::mem::take(&mut q.audio))
+            (std::mem::take(&mut q.nacks), std::mem::take(&mut q.audio), std::mem::take(&mut q.audio_nacks))
         };
         let (Some(to), cur) = self.udp.target() else { return };
         if cur == 0 {
             return;
         }
-        for (pkt, tok) in &audio {
-            if *tok == cur {
+        for (seq, tok) in audio_nacks {
+            if let Some((_, pkt)) = self.sound.iter().find(|(s, _)| *s == seq && tok == cur) {
                 self.udp.send_raw(pkt, to);
+            }
+        }
+        for (seq, pkt, tok) in audio {
+            if tok == cur {
+                self.udp.send_raw(&pkt, to);
+                if self.sound.len() == SOUND_HISTORY {
+                    self.sound.pop_front();
+                }
+                self.sound.push_back((seq, pkt));
             }
         }
         let mut retrans = 0u64;
         let mut deduped = 0u64;
         let now = now_us();
         let now_inst = Instant::now();
+        let dedupe = self.udp.rtt_us.load(Relaxed).clamp(RTX_DEDUPE_US, RTX_DEDUPE_MAX_US);
         let fresh = |e: &Entry, i: usize, deduped: &mut u64| {
             let t = e.rtx_at[i].get();
-            if t != 0 && now.saturating_sub(t) < RTX_DEDUPE_US {
+            if t != 0 && now.saturating_sub(t) < dedupe {
                 *deduped += 1;
                 return false;
             }
@@ -1287,9 +1341,9 @@ impl Sender {
             }
             // For intra-only streams (PyroWave: every frame is `key == true`), skip retransmitting
             // frames already superseded by 2+ newer keyframes so obsolete repairs don't clog the link.
-            if e.key
+            if e.is_key()
                 && self.last_frame_id.saturating_sub(fid) >= 2
-                && self.history.get(&self.last_frame_id).is_some_and(|n| n.key)
+                && self.history.get(&self.last_frame_id).is_some_and(|n| n.is_key())
             {
                 continue;
             }
@@ -1441,7 +1495,7 @@ impl Sender {
                 && est_count >= 2
                 && self
                     .fec
-                    .parity_for_group(est_count.min(FEC_MAX_DATA_SHARDS), job.key, now_inst)
+                    .parity_for_group(est_count.min(FEC_MAX_DATA_SHARDS), job.flags & VIDEO_F_KEY != 0, now_inst)
                     > 0;
             // Reserve 8 extra bytes when FEC is active so U_FEC (32 B header) never exceeds MTU;
             // under T_SMALL_PACKETS keep SMALL_PAYLOAD (32 + 1176 = 1208 B, still fits 1280 MTU).
@@ -1482,7 +1536,7 @@ impl Sender {
         let cap_wait_us = job.cap_wait_us;
         let e = Rc::new(Entry {
             data: job.data,
-            key: job.key,
+            flags: job.flags,
             capture_us: job.capture_us,
             frame_id: job.frame_id,
             token: job.token,
@@ -1578,7 +1632,7 @@ impl Sender {
                             if (i + 1) % 4 == 0 && i + 1 < count {
                                 let has_high = {
                                     let q = self.udp.q.lock().unwrap();
-                                    !q.nacks.is_empty() || !q.audio.is_empty()
+                                    q.has_high()
                                 };
                                 if has_high {
                                     self.drain_high();
@@ -1633,7 +1687,7 @@ impl Sender {
                     }
                     // P0 tail packet protection when `partial_ok` is not available (e.g. missing Level 4 blocks).
                     if !send_aborted && !plan.partial_ok {
-                        let tail_dups = self.fec.tail_dup_count(e.key, true, now_inst);
+                        let tail_dups = self.fec.tail_dup_count(e.is_key(), true, now_inst);
                         if tail_dups > 0 {
                             let start_tail = count.saturating_sub(tail_dups);
                             for ti in start_tail..count {
@@ -1699,7 +1753,7 @@ impl Sender {
                             if paced && batch_end < count {
                                 let has_high = {
                                     let q = self.udp.q.lock().unwrap();
-                                    !q.nacks.is_empty() || !q.audio.is_empty()
+                                    q.has_high()
                                 };
                                 if has_high {
                                     self.drain_high();
@@ -1744,7 +1798,7 @@ impl Sender {
                             if lane_k < 2 {
                                 continue;
                             }
-                            let r = self.fec.parity_for_group(lane_k, e.key, now_inst);
+                            let r = self.fec.parity_for_group(lane_k, e.is_key(), now_inst);
                             if r > 0
                                 && self.send_fec_group(
                                     &e,
@@ -1764,8 +1818,8 @@ impl Sender {
                     }
                 }
                 // P0: Tail packet protection when FEC isn't already trailing parity shards.
-                if !send_aborted && (!has_fec || count == 1) {
-                    let tail_dups = self.fec.tail_dup_count(e.key, pyrowave, now_inst);
+                if !send_aborted && client_fec && (!has_fec || count == 1) {
+                    let tail_dups = self.fec.tail_dup_count(e.is_key(), pyrowave, now_inst);
                     if tail_dups > 0 {
                         let start_tail = count.saturating_sub(tail_dups);
                         for ti in start_tail..count {
@@ -1919,7 +1973,7 @@ mod tests {
 
         // Send a 64 KiB frame and verify the fragments use the enlarged chunk size (> 1376 B).
         let frame_bytes: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
-        host.send_frame_timed(frame_bytes.clone(), true, 1_000, 1_000, 1, token, 100, 0);
+        host.send_frame_timed(frame_bytes.clone(), VIDEO_F_KEY, 1_000, 1_000, 1, token, 100, 0);
 
         let mut frags: HashMap<u16, Vec<u8>> = HashMap::new();
         let mut expected_count = 0u16;
@@ -1993,7 +2047,7 @@ mod tests {
 
         // Send frame 1, then send a NACK on frame 1 so FecController immediately ramps up FEC.
         let warmup = vec![0x11u8; 8_000];
-        host.send_frame_timed(warmup, true, 1_000, 1_000, 1, token, 100, 0);
+        host.send_frame_timed(warmup, VIDEO_F_KEY, 1_000, 1_000, 1, token, 100, 0);
         std::thread::sleep(Duration::from_millis(20));
         let mut nack = Writer::with_capacity(18);
         nack.udp_header(U_NACK, 0, token).u32(1).u16(2).u16(0).u16(1);
@@ -2002,7 +2056,7 @@ mod tests {
 
         // Now send frame 2 (~30 KiB) -> host must emit U_VIDEO (VID_F_FEC) + U_FEC parity shards.
         let frame2: Vec<u8> = (0..30_123).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-        host.send_frame_timed(frame2.clone(), false, 2_000, 2_000, 2, token, 100, 0);
+        host.send_frame_timed(frame2.clone(), 0, 2_000, 2_000, 2, token, 100, 0);
 
         let mut data_frags: HashMap<u16, Vec<u8>> = HashMap::new();
         let mut parities: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -2202,7 +2256,7 @@ mod tests {
         client.send_to(&hello.0, host_addr).unwrap();
         std::thread::sleep(Duration::from_millis(20));
 
-        host.send_frame_timed(bitstream, true, 1_000, 1_000, 1, token, 100, 0);
+        host.send_frame_timed(bitstream, VIDEO_F_KEY, 1_000, 1_000, 1, token, 100, 0);
 
         let mut pkts: HashMap<u16, (u8, u16, Vec<u8>)> = HashMap::new();
         let mut rx_counts: HashMap<u16, usize> = HashMap::new();
@@ -2341,7 +2395,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         // Trigger NACK loss so FecController enables adaptive FEC, then send a 60 KiB frame (~44 frags -> stride=4).
-        host.send_frame_timed(vec![0x22u8; 8_000], true, 1_000, 1_000, 1, token, 100, 0);
+        host.send_frame_timed(vec![0x22u8; 8_000], VIDEO_F_KEY, 1_000, 1_000, 1, token, 100, 0);
         std::thread::sleep(Duration::from_millis(20));
         let mut nack = Writer::with_capacity(18);
         nack.udp_header(U_NACK, 0, token).u32(1).u16(2).u16(0).u16(1);
@@ -2349,7 +2403,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let big_frame: Vec<u8> = (0..60_000).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
-        host.send_frame_timed(big_frame, true, 2_000, 2_000, 2, token, 100, 0);
+        host.send_frame_timed(big_frame, VIDEO_F_KEY, 2_000, 2_000, 2, token, 100, 0);
 
         let mut max_stride = 1usize;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -2372,5 +2426,112 @@ mod tests {
         assert!(max_stride >= 2, "expected interleaved FEC stride >= 2, got {max_stride}");
         host.end_session(token);
         host.close();
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+
+    const TOKEN: u32 = 7;
+
+    fn session() -> (Arc<Udp>, UdpSocket) {
+        let udp = Udp::bind(0).unwrap();
+        udp.start();
+        let handlers = Handlers {
+            ready: Box::new(|| {}),
+            on_caps: Box::new(|_| {}),
+            mouse_move: Box::new(|_, _| {}),
+            mouse_rel: Box::new(|_, _| {}),
+            telemetry: Box::new(|_| {}),
+        };
+        udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, true, false, handlers);
+        let viewer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        viewer.connect(("127.0.0.1", udp.port)).unwrap();
+        (udp, viewer)
+    }
+
+    fn send(viewer: &UdpSocket, ty: u8, body: &[u8]) {
+        let mut w = Writer::with_capacity(8 + body.len());
+        w.udp_header(ty, 0, TOKEN);
+        viewer.send(&[&w.0[..], body].concat()).unwrap();
+    }
+
+    fn hello(udp: &Udp, viewer: &UdpSocket) {
+        send(viewer, U_HELLO, &[]);
+        let t = Instant::now();
+        while udp.target().0.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "no hello");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn lost_sound_is_sent_again() {
+        let (udp, viewer) = session();
+        hello(&udp, &viewer);
+        viewer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let next = || {
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = viewer.recv(&mut buf).expect("sound");
+                if buf[2] == U_AUDIO {
+                    return (u32::from_le_bytes(buf[8..12].try_into().unwrap()), buf[..n].to_vec());
+                }
+            }
+        };
+        let sent: Vec<_> = (0..120i16)
+            .map(|i| {
+                udp.send_audio(&[i; 512], 2, 48_000, i as u64, TOKEN);
+                next()
+            })
+            .collect();
+        assert_eq!(sent.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), (1..=120).collect::<Vec<_>>());
+        // Too old, recent, never sent, the last one.
+        let ask: Vec<u8> = [1u32, 100, 500, 120].iter().flat_map(|s| s.to_le_bytes()).collect();
+        send(&viewer, U_AUDIO_NACK, &ask);
+        assert_eq!([next(), next()], [sent[99].clone(), sent[119].clone()]);
+        udp.close();
+    }
+
+    /// A viewer on a full link asks for the same fragment again and again before the first copy
+    /// can have arrived: one copy per round trip.
+    #[test]
+    fn a_fragment_is_resent_once_per_round_trip() {
+        let (udp, viewer) = session();
+        let send = |ty: u8, body: &[u8]| send(&viewer, ty, body);
+        // Copies of the video packet that arrive within `ms`.
+        let copies = |ms: u64| {
+            let (end, mut n, mut buf) = (Instant::now() + Duration::from_millis(ms), 0, [0u8; 2048]);
+            while let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+                viewer.set_read_timeout(Some(left)).unwrap();
+                if viewer.recv(&mut buf).is_ok_and(|len| len > 2 && buf[2] == U_VIDEO) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        // Asks for fragment 0 of frame 1 five times, 20 ms apart.
+        let ask = || (0..5).map(|_| { send(U_NACK, &[1, 0, 0, 0, 1, 0, 0, 0]); copies(20) }).sum::<u32>();
+        let report = |rtt_us: u32| {
+            let mut b = vec![0u8; 112];
+            b[0] = 2;
+            b[12..16].copy_from_slice(&rtt_us.to_le_bytes());
+            send(U_TELEMETRY, &b);
+        };
+
+        hello(&udp, &viewer);
+        udp.send_frame(vec![1; 500], VIDEO_F_KEY, now_us(), 0, 1, TOKEN);
+        assert_eq!(copies(100), 1);
+
+        report(3_000);
+        assert_eq!(ask(), 5, "a fast link: every request is for a copy that was lost");
+        std::thread::sleep(Duration::from_millis(10));
+        report(250_000);
+        std::thread::sleep(Duration::from_millis(260));
+        assert_eq!(ask(), 1, "a full link: the first copy is still on its way");
+        std::thread::sleep(Duration::from_millis(260));
+        assert_eq!(ask(), 1, "a round trip later it is lost");
+        udp.close();
     }
 }

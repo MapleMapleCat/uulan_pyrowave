@@ -306,15 +306,13 @@ impl Renderer {
         v.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         v.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         if let Ok(v1) = v.cast::<ID3D11VideoContext1>() {
-            v1.VideoProcessorSetStreamColorSpace1(
-                &vp,
-                0,
-                if is_rgb {
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-                } else {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
-                },
-            );
+            // BGRA / RGBA: 4:4:4 region updates canvas or PyroWave RGBA8, in screen colours already.
+            let stream = if is_rgb {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            } else {
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            };
+            v1.VideoProcessorSetStreamColorSpace1(&vp, 0, stream);
             v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         } else {
             // YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1); RGB Full = 0.

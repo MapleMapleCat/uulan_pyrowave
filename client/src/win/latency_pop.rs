@@ -297,14 +297,11 @@ impl Ui {
             };
 
             let anchor = if self.fullscreen() {
-                if !IsWindowVisible(self.edge).as_bool() {
-                    let w = self.lat_pop.wnd.get();
-                    if !w.is_invalid() {
-                        let _ = ShowWindow(w, SW_HIDE);
-                    }
-                    return;
+                let w = self.lat_pop.wnd.get();
+                if !w.is_invalid() {
+                    let _ = ShowWindow(w, SW_HIDE);
                 }
-                self.edge_latency_screen_rect()
+                return;
             } else {
                 self.title_button_rect(Btn::Latency)
             };

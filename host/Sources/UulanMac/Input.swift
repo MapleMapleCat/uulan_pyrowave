@@ -86,7 +86,7 @@ final class InputInjector {
     private func heldFlagsLocked(inherited: CGEventFlags) -> CGEventFlags {
         var f = modifiers
         for kc in pressedKeys { f.formUnion(KeyMap.deviceFlag(kc)) }
-        if capsLockOn() ?? inherited.contains(.maskAlphaShift) { f.insert(.maskAlphaShift) }
+        if capsLockLocked(inherited: inherited) { f.insert(.maskAlphaShift) }
         return f
     }
 
@@ -221,8 +221,17 @@ final class InputInjector {
         }
     }
 
-    /// dx/dy in 1/120 wheel notches (Windows WHEEL_DELTA units).
-    func scroll(dx: Int16, dy: Int16) {
+    /// What Mos (a smooth-scrolling tool) writes into eventSourceUserData of the scroll events it
+    /// posts itself, and passes on untouched when it sees it again (Mos 4.0.1+). Mos only leaves a
+    /// trackpad alone (it has phases); every other scroll it takes for wheel notches and plays
+    /// each one as a long smooth scroll of its own, so the many small steps of a remote trackpad
+    /// or touch drag ran many times too far.
+    private static let mosSmoothedMarker: Int64 = 0x4D4F_5353_4D4F_4F54   // "MOSSMOOT"
+
+    /// dx/dy in 1/120 wheel notches (Windows WHEEL_DELTA units). `precise`: continuous scrolling
+    /// (the viewer's trackpad or touch screen), already smooth: marked so Mos leaves it as it is.
+    /// Wheel notches stay unmarked, for Mos to smooth like the Mac's own wheel.
+    func scroll(dx: Int16, dy: Int16, precise: Bool) {
         RemoteActivity.poke()
         lock.lock(); defer { lock.unlock() }
         scrollAccY += Double(dy) * scrollScale
@@ -235,6 +244,7 @@ final class InputInjector {
         guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                wheel1: iy, wheel2: ix, wheel3: 0) else { return }
         applyModifiersLocked(to: ev)
+        if precise { ev.setIntegerValueField(.eventSourceUserData, value: Self.mosSmoothedMarker) }
         ev.post(tap: .cgSessionEventTap)
     }
 
@@ -342,9 +352,42 @@ final class InputInjector {
         return on
     }
 
+    /// Caps Lock as the viewer set it, while the Mac doesn't keep it: with no keyboard attached
+    /// (a Mac mini used only remotely) IOHIDSystem accepts the change and still reads back off.
+    /// One for the whole app, as the Mac's own lock is: it outlives the session that set it.
+    /// Dropped as soon as the Mac's own state agrees again (a keyboard is plugged in, or it was
+    /// only slow), so a local Caps Lock press is followed again from then on.
+    private static var softCapsLock: Bool?
+    private static let softCapsGuard = NSLock()
+
+    private func capsLockLocked(inherited: CGEventFlags) -> Bool {
+        let system = capsLockOn()
+        Self.softCapsGuard.lock(); defer { Self.softCapsGuard.unlock() }
+        if let soft = Self.softCapsLock {
+            if system == soft { Self.softCapsLock = nil } else { return soft }
+        }
+        return system ?? inherited.contains(.maskAlphaShift)
+    }
+
     private func toggleCapsLock() {
-        guard let on = capsLockOn() else { return }
-        IOHIDSetModifierLockState(hid, 1, !on)
+        let systemBefore = capsLockOn()
+        let target = !capsLockLocked(inherited: [])
+        if hid != 0 { IOHIDSetModifierLockState(hid, 1, target) }
+        let system = capsLockOn()
+        Self.softCapsGuard.lock()
+        Self.softCapsLock = system == target ? nil : target
+        Self.softCapsGuard.unlock()
+        // The Mac switched: it has told every app itself.
+        if system == target && system != systemBefore { return }
+        if system != target {
+            log("Caps Lock: the Mac kept \(system.map { $0 ? "on" : "off" } ?? "unknown") (no keyboard attached?), typing with it \(target ? "on" : "off")")
+        }
+        // Nobody told the apps: send the flags change the Mac sends when its lock flips (key code
+        // 255, not a key), so an input method that follows Caps Lock by it switches too.
+        guard let ev = CGEvent(keyboardEventSource: source, virtualKey: 0xFF, keyDown: true) else { return }
+        ev.type = .flagsChanged
+        ev.flags = CGEventFlags.maskNonCoalesced.union(heldFlagsLocked(inherited: []))
+        ev.post(tap: .cghidEventTap)
     }
 }
 

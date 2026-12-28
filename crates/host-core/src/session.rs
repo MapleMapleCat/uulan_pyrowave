@@ -5,16 +5,19 @@
 
 use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceController};
 use crate::hello::{self, Hello, HelloAck, HelloError};
+use crate::inject::InputQueue;
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
+use crate::regions::pace::Motion;
+use crate::second_screen::SecondScreen;
 use crate::server::{Server, Status};
-use crate::stream::{effective_kbps_for, hidden_kbps_for, Geometry};
+use crate::stream::{effective_kbps_for, hidden_kbps_for, sharp_pointer_scale, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
 use crate::udp::{Handlers, Udp};
 use crate::{log, reason};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -22,6 +25,7 @@ use std::time::{Duration, Instant};
 use uulan_core::files::{ClipFiles, Dir, EventFn, FileEvent, FileLink, Purpose, Shelf};
 use uulan_core::net::{now_us, read_msg, write_msg};
 use uulan_core::proto::*;
+use uulan_core::second_screen::{Shown, Side};
 
 /// A viewer that went away without closing the connection (it slept, lost the network) would
 /// otherwise keep the session, and the displays awake, forever.
@@ -42,7 +46,13 @@ impl FrameOut {
 
     /// One access unit. `capture_us`/`encode_done_us`: `uulan_core::net::now_us` time (0: unknown).
     pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, encode_done_us: u64, frame_id: u32) {
-        self.udp.send_frame(data, key, capture_us, encode_done_us, frame_id, self.token);
+        let flags = if key { VIDEO_F_KEY } else { 0 };
+        self.udp.send_frame(data, flags, capture_us, encode_done_us, frame_id, self.token);
+    }
+
+    /// A region packet (`regions::RegionCoder::finish`; only once `VideoSpec::regions` is set).
+    pub fn send_region(&self, data: Vec<u8>, capture_us: u64, encode_done_us: u64, frame_id: u32) {
+        self.udp.send_frame(data, VIDEO_F_REGION, capture_us, encode_done_us, frame_id, self.token);
     }
 
     /// Like [`send_frame`], additionally carrying host-side `encode_us` and `cap_wait_us` for `HB_F_TIMING`.
@@ -57,9 +67,10 @@ impl FrameOut {
         encode_us: u32,
         cap_wait_us: u32,
     ) {
+        let flags = if key { VIDEO_F_KEY } else { 0 };
         self.udp.send_frame_timed(
             data,
-            key,
+            flags,
             capture_us,
             encode_done_us,
             frame_id,
@@ -84,6 +95,8 @@ enum Cmd {
     Viewport(u32, u32),
     Visible(bool),
     Switched(VideoInfo),
+    /// The second screen was moved.
+    Side(Option<Side>),
     Stop,
 }
 
@@ -91,27 +104,41 @@ enum Cmd {
 pub struct SessionLink {
     token: u32,
     tcp: Mutex<TcpStream>,
+    /// The viewer behind a tunnel (`Server::tunnel`): its address, and a socket on the way there.
+    behind: Option<(SocketAddr, UdpSocket)>,
     hello_sent: AtomicBool,
     stopped: AtomicBool,
     last_keyframe_us: AtomicU64,
     video: Mutex<Option<Arc<dyn Video>>>,
     cursor_scale: AtomicU32,
+    /// The viewer wants the pointer in full detail: the display's width in its pixels (else 0).
+    sharp_pointer: AtomicBool,
+    pointer_display_w: AtomicU32,
     secure_desktop: AtomicBool,
-    fail: Mutex<Option<String>>,
+    /// Why the session failed, and whether the viewer reconnects.
+    fail: Mutex<Option<(String, bool)>>,
     ctl: Mutex<Option<Sender<Cmd>>>,
     session: OnceLock<Weak<Session>>,
 }
 
 impl SessionLink {
-    pub(crate) fn new(tcp: TcpStream, token: u32) -> Arc<Self> {
+    pub(crate) fn new(tcp: TcpStream, token: u32, behind: Option<SocketAddr>) -> Arc<Self> {
         Arc::new(SessionLink {
             token,
             tcp: Mutex::new(tcp),
+            behind: behind.and_then(|to| {
+                let any: IpAddr = if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+                let s = UdpSocket::bind((any, 0)).ok()?;
+                s.connect(to).ok()?;
+                Some((to, s))
+            }),
             hello_sent: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             last_keyframe_us: AtomicU64::new(0),
             video: Mutex::new(None),
             cursor_scale: AtomicU32::new(1f32.to_bits()),
+            sharp_pointer: AtomicBool::new(false),
+            pointer_display_w: AtomicU32::new(0),
             secure_desktop: AtomicBool::new(false),
             fail: Mutex::new(None),
             ctl: Mutex::new(None),
@@ -130,13 +157,25 @@ impl SessionLink {
 
     /// A message to the viewer on the control connection.
     pub fn send(&self, ty: u8, payload: &[u8]) -> bool {
+        let display_w = self.pointer_display_w.load(Relaxed);
         let mut s = self.tcp.lock().unwrap();
+        if ty == T_CURSOR_SHAPE && display_w != 0 {
+            return write_msg(&mut s, ty, &[payload, &display_w.to_le_bytes()].concat()).is_ok();
+        }
         write_msg(&mut s, ty, payload).is_ok()
     }
 
-    /// Stream pixels per display pixel (the pointer's size).
+    /// The pointer's pixels per display pixel: the stream's, or more for a viewer that asked.
     pub fn cursor_scale(&self) -> f32 {
         f32::from_bits(self.cursor_scale.load(Relaxed))
+    }
+
+    fn set_cursor_scale(&self, g: &Geometry) -> f32 {
+        let sharp = self.sharp_pointer.load(Relaxed);
+        let s = if sharp { sharp_pointer_scale(g.native.0) } else { g.cursor_scale() };
+        self.pointer_display_w.store(if sharp { (g.native.0 as f32 * s).round() as u32 } else { 0 }, Relaxed);
+        self.cursor_scale.store(s.to_bits(), Relaxed);
+        s
     }
 
     /// A keyframe for the viewer; at most one forced keyframe per 400 ms (they are large, and
@@ -187,7 +226,7 @@ impl SessionLink {
     /// `fail`; `retry`: whether the viewer should offer to reconnect (not when the person at the
     /// host stopped the sharing on purpose).
     pub fn fail_with(&self, why: String, for_viewer: String, retry: bool) {
-        *self.fail.lock().unwrap() = Some(why);
+        *self.fail.lock().unwrap() = Some((why, retry));
         if self.hello_sent.load(Relaxed) {
             let mut b = vec![if retry { HOST_ERROR_RETRY } else { 0 }];
             b.extend_from_slice(for_viewer.as_bytes());
@@ -211,21 +250,35 @@ impl SessionLink {
         self.request_keyframe();
     }
 
+    /// The displays may have changed (the capture was cut off, or is back): the engine looks at them
+    /// (`HostSession::look`) now rather than within a second.
+    pub fn displays_changed(&self) {
+        if let Some(p) = self.session.get().and_then(Weak::upgrade).as_ref().and_then(|s| s.privacy.get()) {
+            p.look_now();
+        }
+    }
+
     /// The encoder fell back to 4:2:0 (or got 4:4:4) mid-stream.
     pub fn chroma(&self, on: bool) {
         self.send(T_CHROMA, &[on as u8]);
     }
 
     /// The viewer's address.
-    pub fn peer(&self) -> Option<std::net::SocketAddr> {
-        self.tcp.lock().unwrap().peer_addr().ok()
+    pub fn peer(&self) -> Option<SocketAddr> {
+        match &self.behind {
+            Some((viewer, _)) => Some(*viewer),
+            None => self.tcp.lock().unwrap().peer_addr().ok(),
+        }
     }
 
-    /// The control connection's socket (for the platform to look at its interface).
+    /// A socket connected to the viewer, for the platform to look at its interface.
     #[cfg(unix)]
     pub fn raw_fd(&self) -> i32 {
         use std::os::fd::AsRawFd;
-        self.tcp.lock().unwrap().as_raw_fd()
+        match &self.behind {
+            Some((_, s)) => s.as_raw_fd(),
+            None => self.tcp.lock().unwrap().as_raw_fd(),
+        }
     }
 
     /// The session's file connection, waiting up to `timeout` for the viewer to open it.
@@ -260,12 +313,14 @@ pub struct Session {
     server: Weak<Server>,
     udp: Arc<Udp>,
     platform: OnceLock<Arc<dyn HostSession>>,
+    req: DisplayRequest,
+    second_screen: OnceLock<Arc<SecondScreen>>,
     files: Mutex<Option<FileLink>>,
     files_cv: Condvar,
     /// Files copied here, for the viewer to paste.
     shelf: Arc<Shelf>,
     file_clip_bidir: AtomicBool,
-    input: Mutex<Option<Arc<dyn Input>>>,
+    input: Mutex<Option<Arc<Watched>>>,
     clipboard: Mutex<Option<Arc<dyn Clipboard>>>,
     cursor: Mutex<Option<Box<dyn Cursor>>>,
     audio: Mutex<Option<Box<dyn Service>>>,
@@ -273,6 +328,55 @@ pub struct Session {
     inbox: Mutex<TelemetryInbox>,
     pub(crate) started: AtomicBool,
     pub(crate) stopped: AtomicBool,
+    stage: Mutex<Stage>,
+    /// It has let go of the displays: the next session can have them.
+    pub(crate) over: Arc<Over>,
+}
+
+/// Who lets go of what the platform opened for a session.
+enum Stage {
+    /// `Host::open` is still at it.
+    Opening,
+    /// Stopped meanwhile (true: its viewer is coming back): `run` does once that is done.
+    Overtaken(bool),
+    /// `Session::stop` does.
+    Open,
+}
+
+/// Something others wait for, but not forever.
+#[derive(Default)]
+pub(crate) struct Over(Mutex<OverState>, Condvar);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OverState {
+    #[default]
+    NotYet,
+    Yes,
+    /// Nobody waits for it any more.
+    GivenUp,
+}
+
+impl Over {
+    pub fn set(&self) {
+        let mut s = self.0.lock().unwrap();
+        if *s == OverState::NotYet {
+            *s = OverState::Yes;
+        }
+        self.1.notify_all();
+    }
+
+    /// False: it took too long.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let mut s = self.1.wait_timeout_while(self.0.lock().unwrap(), timeout, |s| *s == OverState::NotYet).unwrap().0;
+        if *s == OverState::NotYet {
+            *s = OverState::GivenUp;
+        }
+        *s == OverState::Yes
+    }
+
+    pub fn given_up(&self) -> bool {
+        *self.0.lock().unwrap() == OverState::GivenUp
+    }
 }
 
 /// Runs its function once both parties are done, on the thread of the second.
@@ -304,10 +408,36 @@ impl Session {
         self.link.token
     }
 
-    pub(crate) fn blocks_display_setup(&self, req: &DisplayRequest) -> bool {
-        self.privacy.get().is_some_and(|p| p.is_dark()) || self.platform.get().is_some_and(|p| p.blocks_display_setup(req))
+    /// Another session takes over: a second screen's display stays only for the same device.
+    pub(crate) fn makes_way_for(&self, next: &Session) {
+        let id = |s: &Session| s.req.second_screen.as_ref().map(|d| d.id.clone());
+        if id(self) != id(next) {
+            self.end_second_screen();
+        }
     }
 
+    /// The person ended it, here or there: its display goes with the session.
+    pub(crate) fn end_second_screen(&self) {
+        if let Some(s) = self.second_screen.get() {
+            s.leave();
+        }
+    }
+
+    /// Off this thread: the displays take a moment to settle.
+    pub(crate) fn move_second_screen(self: &Arc<Self>, side: Side) {
+        let Some(screen) = self.second_screen.get().cloned() else { return };
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("host-screen-move".into()).spawn(move || {
+            let now = screen.move_to(side);
+            if me.stopped.load(Relaxed) {
+                return;
+            }
+            me.link.send(T_SECOND_SCREEN, &[now.map_or(0, Side::code)]);
+            if let Some(tx) = me.link.ctl.lock().unwrap().as_ref() {
+                let _ = tx.send(Cmd::Side(now));
+            }
+        });
+    }
     fn wait_file_link(&self, timeout: Duration) -> Option<FileLink> {
         let deadline = Instant::now() + timeout;
         let mut g = self.files.lock().unwrap();
@@ -331,36 +461,74 @@ impl Session {
         Arc::new(move |t| weak.upgrade().and_then(|s| s.wait_file_link(t)))
     }
 
-    pub fn stop(&self, why: &str, bye: u8) {
+    /// `Host::open` is done, and `stop` lets go of what it opened from now on. Some: the session was
+    /// stopped meanwhile (true: its viewer is coming back), so the caller does.
+    fn opened(&self) -> Option<bool> {
+        let mut stage = self.stage.lock().unwrap();
+        if let Stage::Overtaken(keep) = *stage {
+            return Some(keep);
+        }
+        *stage = Stage::Open;
+        None
+    }
+
+    /// The displays come back on if they were dark (熄屏) and the cover comes down, or (`keep`) the
+    /// server gets both for the next session; then `then`.
+    fn end_privacy(&self, wait: bool, keep: bool, then: impl FnOnce() + Send + 'static) {
+        let Some(p) = self.privacy.get() else { return then() };
+        let (server, over) = (self.server.upgrade(), self.over.clone());
+        p.end(
+            wait,
+            keep,
+            Box::new(move |left| {
+                if let (Some(left), Some(server)) = (left, server) {
+                    server.hold(left, &over);
+                }
+                then();
+            }),
+        );
+    }
+
+    /// `keep`: the viewer is coming back (or connected again already): its privacy screen stays.
+    pub fn stop(&self, why: &str, bye: u8, keep: bool) {
         if self.stopped.swap(true, Relaxed) {
             return;
         }
         self.link.stopped.store(true, Relaxed);
+        if let Some(s) = self.second_screen.get() {
+            s.end();
+        }
         if let Some(tx) = self.link.ctl.lock().unwrap().take() {
             let _ = tx.send(Cmd::Stop);
         }
         self.files_cv.notify_all();
         self.shelf.clear();
         self.udp.end_session(self.link.token);
-        if let Some(i) = self.input.lock().unwrap().take() {
-            i.release_all();
+        let input = self.input.lock().unwrap().take();
+        if let Some(i) = input {
+            i.input.end();
         }
-        // The displays come back on here if they were dark (熄屏), and the cover comes down. If
-        // that is still going up on its thread and this thread may not wait for it (a Mac's main
-        // thread: the cover needs it), it comes down there after; the platform's session, which
-        // it needs till then, goes last either way.
-        let platform = self.platform.get().cloned();
-        let may_wait = platform.as_ref().is_none_or(|p| p.may_wait_here());
-        let let_go = Arc::new(AfterBoth::new(move || {
-            if let Some(p) = platform {
-                p.stop();
+        let open = {
+            let mut stage = self.stage.lock().unwrap();
+            let open = matches!(*stage, Stage::Open);
+            if !open {
+                *stage = Stage::Overtaken(keep);
             }
-        }));
-        let privacy_down = let_go.clone();
-        match self.privacy.get() {
-            Some(p) => p.end(may_wait, Box::new(move || privacy_down.done())),
-            None => privacy_down.done(),
-        }
+            open
+        };
+        // If the cover is still going up on its thread and this thread may not wait for it (a Mac's
+        // main thread: the cover needs it), it comes down there after; the platform's session,
+        // which it needs till then, goes last either way.
+        let let_go = self.platform.get().filter(|_| open).cloned().map(|platform| {
+            let (may_wait, over) = (platform.may_wait_here(), self.over.clone());
+            let let_go = Arc::new(AfterBoth::new(move || {
+                platform.stop();
+                over.set();
+            }));
+            let privacy_down = let_go.clone();
+            self.end_privacy(may_wait, keep, move || privacy_down.done());
+            let_go
+        });
         if let Some(f) = self.files.lock().unwrap().take() {
             f.close();
         }
@@ -376,7 +544,9 @@ impl Session {
         if let Some(v) = self.link.video.lock().unwrap().take() {
             v.stop();
         }
-        let_go.done();
+        if let Some(l) = let_go {
+            l.done();
+        }
         let started = self.started.load(Relaxed);
         if bye != 0 && started {
             self.link.send(T_BYE, &[bye]);
@@ -409,10 +579,6 @@ impl Session {
         }
         if let Some(v) = self.link.video.lock().unwrap().take() {
             v.stop();
-        }
-        // Nothing was asked of it yet (and the platform's session is stopped already).
-        if let Some(p) = self.privacy.get() {
-            p.end(true, Box::new(|| {}));
         }
         if let Some(tx) = self.link.ctl.lock().unwrap().take() {
             let _ = tx.send(Cmd::Stop);
@@ -475,7 +641,14 @@ impl Session {
             }
             T_SCROLL => {
                 if let (Some(dx), Some(dy), Some(i)) = (r.u16(), r.u16(), input()) {
-                    i.scroll(dx as i16, dy as i16);
+                    // Viewers before the flag: a wheel sends whole notches (120), a trackpad or a
+                    // finger drag anything in between.
+                    let kind = match r.u8() {
+                        Some(f) => ScrollKind::from_flags(f),
+                        None if dx as i16 % 120 != 0 || dy as i16 % 120 != 0 => ScrollKind::Fingers,
+                        None => ScrollKind::Wheel,
+                    };
+                    i.scroll(dx as i16, dy as i16, kind);
                 }
             }
             T_RELEASE_ALL => {
@@ -522,10 +695,24 @@ impl Session {
                     }
                 });
             }
+            T_SECOND_SCREEN => match r.u8() {
+                Some(0) if self.second_screen.get().is_some() => {
+                    self.end_second_screen();
+                    self.stop("ended at the second screen", 0, false);
+                }
+                Some(c) => {
+                    if let Some(side) = Side::from_code(c) {
+                        self.move_second_screen(side);
+                    }
+                }
+                None => {}
+            },
             T_PRIVACY => {
                 let mode = r.u8().unwrap_or(PRIVACY_MODE_OFF);
                 let screen = match (r.u16(), r.u16(), r.u16()) {
                     (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
+                    // 超级屏 the size of the viewer's own screen.
+                    (Some(_), Some(_), Some(_)) => Some(OWN_SCREEN),
                     _ => None,
                 };
                 if let Some(p) = self.privacy.get() {
@@ -591,6 +778,26 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
     }
 }
 
+fn codec_name(info: &VideoInfo) -> String {
+    if info.pyrowave {
+        format!(
+            "{}{}",
+            if info.pyrowave_gpu { "PyroWave (GPU)" } else { "PyroWave (CPU)" },
+            if info.chroma_444 { " 4:4:4" } else { "" }
+        )
+    } else {
+        uulan_core::net::stream_name(info.hevc, info.chroma_444, info.regions)
+    }
+}
+
+/// For telemetry: "HEVC_444_REGIONS".
+fn codec_id(info: &VideoInfo) -> String {
+    if info.pyrowave {
+        return if info.pyrowave_gpu { "PYROWAVE_GPU" } else { "PYROWAVE_CPU" }.into();
+    }
+    codec_name(info).to_uppercase().replace(['.', ':'], "").replace(' ', "_")
+}
+
 fn random_token() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -603,7 +810,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let Ok(peer) = stream.peer_addr() else { return };
     let IpAddr::V4(ip) = peer.ip() else { return };
     let _ = stream.set_nodelay(true);
-    log(format!("TCP connection from {peer}"));
+    let behind = server.behind(peer);
+    // Whom it is for: in the log and to the person at the host.
+    let viewer = match behind {
+        Some(v) => format!("{}（网页）", v.ip()),
+        None => ip.to_string(),
+    };
+    log(format!("TCP connection from {peer}{}", behind.map(|v| format!(", a web page at {v}")).unwrap_or_default()));
     let Ok(mut rd) = stream.try_clone() else { return };
     let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok((ty, body)) = read_msg(&mut rd) else { return };
@@ -631,7 +844,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         }
     };
     if !server.password_matches(&hello.password) {
-        log(format!("wrong password from {ip}"));
+        log(format!("wrong password from {viewer}"));
         return refuse(&mut rd, 1, "");
     }
     // A viewer whose network died must not hold the send lock (and so the disconnect) for long.
@@ -642,16 +855,17 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     } else {
         hello.kbps.clamp(2_000, server.opts.max_kbps)
     };
-    let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen };
-    // If the outgoing session has its displays dark, or holds a virtual display of another
-    // size, end it first so this one sees the real displays or can make its own.
-    server.release_before_display_setup(&req);
+    let device = hello.second_screen.clone();
+    if device.is_some() && host.caps() & CAP_SECOND_SCREEN == 0 {
+        return refuse(&mut rd, 3, &reason::no_second_screen(who));
+    }
+    let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen, second_screen: device.clone() };
 
     let mut granted = hello::grant(hello.flags, host.files().is_some());
     let telemetry = granted & F_TELEMETRY != 0;
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
-    let link = SessionLink::new(stream, token);
+    let link = SessionLink::new(stream, token, behind);
     let session = Arc::new(Session {
         link: link.clone(),
         ip,
@@ -659,6 +873,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         server: Arc::downgrade(&server),
         udp: server.udp.clone(),
         platform: OnceLock::new(),
+        req: req.clone(),
+        second_screen: OnceLock::new(),
         files: Mutex::new(None),
         files_cv: Condvar::new(),
         shelf: Arc::new(Shelf::default()),
@@ -671,28 +887,45 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         inbox: Mutex::new(TelemetryInbox::default()),
         started: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
+        stage: Mutex::new(Stage::Opening),
+        over: Arc::default(),
     });
     let _ = link.session.set(Arc::downgrade(&session));
-    server.activate(&session);
+    // The old session ends first: this one may need the displays it has (dark, or a virtual one).
+    let (kept, on) = server.take_over(&session, hello.resume_privacy()).map_or((None, None), |l| (Some(l.kept), Some(l.on)));
 
-    let end = |session: &Arc<Session>, why: &str| {
-        session.stop(why, 0);
+    let end = |session: &Arc<Session>, why: &str, keep: bool| {
+        session.stop(why, 0, keep);
         server.finished(session);
     };
-    let platform: Arc<dyn HostSession> = match host.open(&req, link.clone()) {
+    let platform: Arc<dyn HostSession> = match host.open(&req, link.clone(), kept) {
         Ok(p) => Arc::from(p),
         Err(r) => {
             log(format!("failed to start: {}", r.why));
+            session.over.set();
             refuse(&mut rd, r.status, &r.why);
-            return end(&session, "start failed");
+            return end(&session, "start failed", false);
         }
     };
+    // (A second screen has no business with the real displays.)
+    let privacy = platform.privacy().filter(|_| device.is_none());
+    let _ = session.privacy.set(PrivacyCtl::new(privacy, on, &link));
     let _ = session.platform.set(platform.clone());
-    if session.stopped.load(Relaxed) {
+    if let Some(keep) = session.opened() {
+        session.end_privacy(true, keep, || {});
         platform.stop();
+        session.over.set();
         return refuse(&mut rd, 3, &reason::replaced(who));
     }
-    let input = platform.input();
+    // In its place before the capture starts on it.
+    let second_screen = device.map(|d| {
+        let s = Arc::new(SecondScreen::new(d, platform.clone(), server.opts.second_screens.clone()));
+        let side = s.arrange();
+        let _ = session.second_screen.set(s.clone());
+        (s, side)
+    });
+    let motion = Arc::new(Motion::default());
+    let input = platform.input().map(|i| Arc::new(Watched { input: InputQueue::new(i), motion: motion.clone() }));
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
@@ -734,13 +967,19 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
 
     let req_fps = hello.fps;
     let hello_pyrowave = hello.pyrowave;
+    let stream = if hello_pyrowave { 0 } else { hello.grant_stream(host.caps()) };
     let spec = VideoSpec {
         req: hello.req,
+        regions: stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
+        hevc_optional: hello.hevc_optional,
+        h264_regions: hello.h264_regions(),
         pyrowave: hello.pyrowave,
         pyrowave_gpu: hello.pyrowave_gpu,
-        chroma_444: (hello.hevc || hello.pyrowave) && hello.flags & F_CHROMA_444 != 0,
+        // Region updates pack it into 4:2:0 pictures; PyroWave handles 4:4:4 natively; plain video needs HEVC.
+        chroma_444: hello.flags & F_CHROMA_444 != 0
+            && (hello.hevc || hello.pyrowave || stream & uulan_core::regions::CAP_444 != 0),
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
@@ -751,6 +990,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             };
             (c.fps(), effective_kbps_for(c.kbps(), base, size, hello_pyrowave))
         }),
+        motion,
     };
     let video = match platform.start_video(spec, FrameOut::new(server.udp.clone(), token)) {
         Ok(v) => v,
@@ -761,13 +1001,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             } else {
                 refuse(&mut rd, 3, &host.explain(&e, "开始推流时"));
             }
-            return end(&session, "start failed");
+            return end(&session, "start failed", false);
         }
     };
     if session.stopped.load(Relaxed) {
         video.stop();
         refuse(&mut rd, 3, &reason::replaced(who));
-        return end(&session, "replaced while starting");
+        return end(&session, "replaced while starting", false);
     }
     *link.video.lock().unwrap() = Some(video.clone());
     let info = video.info();
@@ -791,42 +1031,46 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         pyrowave_gpu: info.pyrowave_gpu,
         granted,
         display_id,
-        displays: platform.displays(),
+        // A second screen has the one display that is it.
+        displays: platform.displays().into_iter().filter(|d| second_screen.is_none() || d.id == display_id).collect(),
         name: host.name(),
         os: host.os(),
         caps: host.caps(),
+        stream: hello.stream.map(|_| if info.regions { stream } else { 0 }),
+        device_id: uulan_core::device::id().to_string(),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
-    link.cursor_scale.store(geometry.cursor_scale().to_bits(), Relaxed);
+    link.sharp_pointer.store(hello.stream.unwrap_or(0) & uulan_core::regions::CAP_SHARP_POINTER != 0, Relaxed);
+    let pointer_scale = link.set_cursor_scale(&geometry);
     link.send(T_HELLO_ACK, &ack.encode());
     if telemetry {
         link.send(T_STREAM_TARGETS, &hello::stream_targets(REASON_INIT, ctrl.fps(), ctrl.kbps(), ctrl.revision()));
     }
+    if let Some((_, side)) = &second_screen {
+        link.send(T_SECOND_SCREEN, &[side.map_or(0, Side::code)]);
+    }
     link.hello_sent.store(true, Relaxed);
     session.started.store(true, Relaxed);
     let status = Status {
-        peer: ip.to_string(),
+        peer: viewer.clone(),
         size: info.size,
         fps: ctrl.fps(),
         kbps: ctrl.kbps(),
         hevc: info.hevc,
         display: display_name.clone(),
         audio: granted & F_AUDIO != 0,
+        second_screen: second_screen
+            .as_ref()
+            .map(|(s, side)| Shown { name: s.device.name.clone(), side: *side, width: info.size.0, height: info.size.1 }),
     };
     log(format!(
-        "session started for {ip}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {}{} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        "{} started for {viewer}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        if second_screen.is_some() { "second screen" } else { "session" },
         info.size.0,
         info.size.1,
         ctrl.fps(),
         ctrl.kbps(),
-        if info.pyrowave {
-            if info.pyrowave_gpu { "PyroWave (GPU)" } else { "PyroWave (CPU)" }
-        } else if info.hevc {
-            "HEVC"
-        } else {
-            "H.264"
-        },
-        if info.chroma_444 { " 4:4:4" } else { "" },
+        codec_name(&info),
         info.encoder,
         info.adapter,
         granted & F_AUDIO != 0,
@@ -839,17 +1083,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         t.event(
             "session_start",
             json!({
-                "peer": ip.to_string(),
+                "peer": viewer,
                 "display": display_name,
                 "width": info.size.0,
                 "height": info.size.1,
-                "codec": match (info.pyrowave, info.pyrowave_gpu, info.hevc, info.chroma_444) {
-                    (true, true, _, _) => "PYROWAVE_GPU",
-                    (true, false, _, _) => "PYROWAVE_CPU",
-                    (false, _, true, true) => "HEVC_444",
-                    (false, _, true, false) => "HEVC",
-                    _ => "H264",
-                },
+                "codec": codec_id(&info),
                 "chroma_444": info.chroma_444,
                 "negotiated_fps": fps,
                 "negotiated_kbps": kbps,
@@ -862,10 +1100,12 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
 
     // Messages the adapters send (pointer shapes, clipboard) only after HelloAck is on the wire.
-    let _ = session.privacy.set(PrivacyCtl::new(platform.privacy(), &link));
+    if let Some(p) = session.privacy.get() {
+        p.begin(Some(platform.clone()));
+    }
     if !cursor_in_video {
         if let Some(c) = platform.start_cursor() {
-            c.set_scale(geometry.cursor_scale());
+            c.set_scale(pointer_scale);
             *session.cursor.lock().unwrap() = Some(c);
         }
     }
@@ -895,6 +1135,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         let control = Control {
             session: session.clone(),
             video,
+            regions: RegionRates::new(ctrl.fps()),
             adapt: Adaptation::new(ctrl, pace, telemetry),
             geometry,
             pyrowave: info.pyrowave,
@@ -919,11 +1160,21 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         session.stop_late();
     }
 
-    while let Ok((ty, body)) = read_msg(&mut rd) {
-        session.dispatch(ty, &body);
-    }
-    let why = link.fail.lock().unwrap().take().unwrap_or_else(|| "connection closed".into());
-    end(&session, &why);
+    let (why, keep) = loop {
+        match read_msg(&mut rd) {
+            Ok((T_BYE, body)) if body.first() == Some(&BYE_COMING_BACK) => break ("the viewer is connecting again".into(), true),
+            Ok((ty, body)) => session.dispatch(ty, &body),
+            Err(e) => break link.fail.lock().unwrap().take().unwrap_or_else(|| ("connection closed".into(), network_gone(&e))),
+        }
+    };
+    end(&session, &why, keep);
+}
+
+/// The network broke (the viewer tries to come back), rather than that the viewer closed the
+/// connection: a reset is that as well, with something still on the way to it.
+fn network_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e.kind(), TimedOut | HostUnreachable | NetworkUnreachable | NetworkDown | ConnectionAborted)
 }
 
 /// The 5 s log line's sums.
@@ -953,6 +1204,7 @@ struct Control {
     session: Arc<Session>,
     video: Arc<dyn Video>,
     adapt: Adaptation,
+    regions: RegionRates,
     geometry: Geometry,
     pyrowave: bool,
     unpaced: bool,
@@ -982,13 +1234,18 @@ impl Control {
                     // asked for before it heard of the switch (sized for the old display) may
                     // have been done on the new one since.
                     let size = self.video.info().size;
-                    let (vp, congest) = (self.geometry.viewport, self.geometry.congest);
-                    self.geometry = Geometry::new(info.native, info.base, size, vp);
-                    self.geometry.congest = congest;
+                    self.geometry = Geometry::new(info.native, info.base, size, self.geometry.viewport);
+                    self.adapt.full_resolution();
                     self.cursor_scale();
                     self.resize_due = true;
                     if self.status.size != size {
                         self.status.size = size;
+                        self.publish();
+                    }
+                }
+                Ok(Cmd::Side(side)) => {
+                    if let Some(s) = &mut self.status.second_screen {
+                        s.side = side;
                         self.publish();
                     }
                 }
@@ -1010,14 +1267,43 @@ impl Control {
         &self.session.link
     }
 
-    fn rate_now(&self) -> (u32, u32) {
+    /// The frame rate and bitrate aimed for, at the session's full size.
+    fn targets(&self) -> (u32, u32) {
         let c = &self.adapt.ctrl;
-        let kbps = effective_kbps_for(c.kbps(), self.geometry.base, self.geometry.cur, self.pyrowave);
+        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps())
+    }
+
+    /// What the encoder gets: for the stream's size, and for a minimized viewer.
+    fn rate_now(&self) -> (u32, u32) {
+        let (fps, kbps) = self.targets();
+        let kbps = effective_kbps_for(kbps, self.geometry.base, self.geometry.cur, self.pyrowave);
         if self.hidden {
-            (HIDDEN_FPS, hidden_kbps_for(kbps, c.fps(), self.pyrowave))
+            (HIDDEN_FPS, hidden_kbps_for(kbps, fps, self.pyrowave))
         } else {
-            (c.fps(), kbps)
+            (fps, kbps)
         }
+    }
+
+    /// Puts changed targets into effect and tells the viewer.
+    fn retarget(&mut self, reason: Option<u8>) {
+        let (fps, kbps) = self.targets();
+        if (fps, kbps) == (self.status.fps, self.status.kbps) {
+            return;
+        }
+        if reason.is_none() {
+            log(format!("{} now: {fps} fps / {kbps} kbps", if fps > self.adapt.ctrl.fps() { "region updates" } else { "whole pictures" }));
+        }
+        if !self.hidden {
+            let (fps, kbps) = self.rate_now();
+            self.video.set_rate(fps, kbps);
+        }
+        if self.telemetry {
+            let reason = reason.unwrap_or(if fps < self.status.fps { REASON_ENCODE } else { REASON_PROBE });
+            self.session.link.send(T_STREAM_TARGETS, &hello::stream_targets(reason, fps, kbps, self.adapt.ctrl.revision()));
+        }
+        self.status.fps = fps;
+        self.status.kbps = kbps;
+        self.publish();
     }
 
     /// Minimized viewer: nobody is looking, so a low frame rate.
@@ -1032,8 +1318,7 @@ impl Control {
     }
 
     fn cursor_scale(&self) {
-        let s = self.geometry.cursor_scale();
-        self.link().cursor_scale.store(s.to_bits(), Relaxed);
+        let s = self.link().set_cursor_scale(&self.geometry);
         if let Some(c) = self.session.cursor.lock().unwrap().as_ref() {
             c.set_scale(s);
         }
@@ -1100,10 +1385,10 @@ impl Control {
     /// One 500 ms interval for the telemetry log: the host's stages and, if the viewer reported,
     /// its latest report and the counters since the last interval.
     fn interval_json(&self, v: &VideoStats, u: &crate::udp::IntervalStats, deltas: &[TelemetryDelta]) -> serde_json::Value {
-        let c = &self.adapt.ctrl;
+        let (fps, kbps) = self.targets();
         let mut o = json!({
-            "target_fps": c.fps(),
-            "target_kbps": c.kbps(),
+            "target_fps": fps,
+            "target_kbps": kbps,
             "width": self.geometry.cur.0,
             "height": self.geometry.cur.1,
             "hidden": self.hidden,
@@ -1201,7 +1486,9 @@ impl Control {
         let u = s.udp.take_interval();
         let (deltas, last_rx) = s.inbox.lock().unwrap().take();
         let now = now_us();
-        let host = HostInterval {
+        let other_rate = self.regions.sent(v.encoded, v.whole, self.adapt.ctrl.fps());
+        let mut reason = None;
+        let mut host = HostInterval {
             cap_frames: v.captured,
             enc_frames: v.encoded,
             enc_superseded: v.superseded,
@@ -1209,7 +1496,11 @@ impl Control {
             encode: v.encode,
             send_queue: u.send_queue,
             send_errors: u.send_errors as u32,
+            regions: self.regions.active(),
         };
+        if other_rate {
+            (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
+        }
         for act in self.adapt.tick(&host, &deltas, last_rx, self.hidden, now) {
             match act {
                 Action::Pace { old, new } => {
@@ -1231,13 +1522,8 @@ impl Control {
                     }
                 }
                 Action::Rate(c) => {
-                    if !self.hidden {
-                        let kbps = effective_kbps_for(c.new_kbps, self.geometry.base, self.geometry.cur, self.pyrowave);
-                        self.video.set_rate(c.new_fps, kbps);
-                    }
-                    if self.telemetry {
-                        s.link.send(T_STREAM_TARGETS, &hello::stream_targets(c.reason, c.new_fps, c.new_kbps, c.revision));
-                    }
+                    self.regions.changed(&c);
+                    reason = Some(c.reason);
                     log(format!(
                         "adapt [{}] rev={}: {} fps / {} kbps -> {} fps / {} kbps (net cap {} kbps)",
                         reason_name(c.reason),
@@ -1251,17 +1537,21 @@ impl Control {
                     if let Some(t) = &self.tlog {
                         t.event("rate_change", telemetry_log::rate_change(&c));
                     }
-                    self.status.fps = c.new_fps;
-                    self.status.kbps = c.new_kbps;
-                    self.publish();
                 }
                 Action::Congest { level, reason } => {
+                    // The one time the picture gets smaller by itself: say so.
+                    match (self.geometry.congest, level) {
+                        (0, 1..) => self.link().notice("网络太慢，画面暂时缩小了，网络恢复后会自动还原"),
+                        (1.., 0) => self.link().notice("网络恢复了，画面已还原"),
+                        _ => {}
+                    }
                     self.geometry.congest = level;
                     self.resize_due = true;
                     self.try_resize(reason);
                 }
             }
         }
+        self.retarget(reason);
         self.try_resize("window");
         if let Some(t) = &self.tlog {
             t.event("interval", self.interval_json(&v, &u, &deltas));
@@ -1291,13 +1581,13 @@ impl Control {
         self.ticks += 1;
         if self.ticks % 10 == 0 {
             let f = std::mem::take(&mut self.five);
-            let c = &self.adapt.ctrl;
+            let (fps, kbps) = self.targets();
             let mut line = format!(
                 "{}x{} target {} fps / {} kbps | {}capture {:.0} fps | encode {:.0} fps avg {:.1} max {:.1} ms (drop {}, key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {}, err {} | pace {} Mbit/s",
                 self.geometry.cur.0,
                 self.geometry.cur.1,
-                c.fps(),
-                c.kbps(),
+                fps,
+                kbps,
                 f.desktop.map(|n| format!("desktop {:.0}/s, ", n as f64 / 5.0)).unwrap_or_default(),
                 f.cap as f64 / 5.0,
                 f.enc as f64 / 5.0,
@@ -1400,5 +1690,46 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             }
         }
         Err(e) => log(format!("file connection from {ip}: {e:#}")),
+    }
+}
+
+/// The platform's input, watched on the way for drags and scrolls ([`Motion`]).
+struct Watched {
+    input: InputQueue,
+    motion: Arc<Motion>,
+}
+
+impl Watched {
+    fn key(&self, scancode: u16, down: bool, repeat: bool) {
+        self.input.key(scancode, down, repeat);
+    }
+
+    fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool) {
+        self.motion.button(button, down, (!at_current).then_some((x, y)), now_us());
+        self.input.button(button, down, x, y, at_current);
+    }
+
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        self.motion.scrolled(dx, dy, now_us());
+        self.input.scroll(dx, dy, kind);
+    }
+
+    fn mouse_move(&self, x: u16, y: u16) {
+        self.motion.moved(x, y, now_us());
+        self.input.mouse_move(x, y);
+    }
+
+    fn mouse_rel(&self, dx: i16, dy: i16) {
+        self.motion.moved_by(dx, dy, now_us());
+        self.input.mouse_rel(dx, dy);
+    }
+
+    fn release_all(&self) {
+        self.motion.released();
+        self.input.release_all();
+    }
+
+    fn paste(&self) {
+        self.input.paste();
     }
 }
