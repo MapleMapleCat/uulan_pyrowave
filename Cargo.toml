@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "crates/pyrowave-codec", "crates/web", "crates/web-viewer", "client"]
+members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "crates/pyrowave-codec", "crates/pyropaco-codec", "crates/web", "crates/web-viewer", "client"]
 
 [profile.release]
 opt-level = 3

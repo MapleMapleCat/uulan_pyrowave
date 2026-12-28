@@ -1,0 +1,459 @@
+#version 450
+// HT-PyroPaCo v2 直写 2D Tiled 小波金字塔解码反量化着色器：`ht_dequant.comp`
+// 编译 4 个变体：COEFF_FMT={r16f, r32f} × UPDATE_REF={0 (解码端), 1 (编码端 TDC 闭环参考更新)}。
+// 调度：local_size_x = 64（横向 4 块/WG × 16 线程/块），dispatch(ceil(blocks_x_32 / 4), blocks_y_32, 1)。
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "paco_common.glsl"
+
+layout(local_size_x = 64) in;
+
+#ifndef COEFF_FMT
+#define COEFF_FMT r16f
+#endif
+#ifndef UPDATE_REF
+#define UPDATE_REF 0
+#endif
+
+layout(std430, binding = 0) readonly buffer Bitstream8 { uint8_t data[]; } bs8;
+layout(std430, binding = 0) readonly buffer Bitstream32 { uint data[]; } bs32;
+#if UPDATE_REF == 1
+struct BlockMeta {
+    uint offset_words;
+    uint payload_words;
+};
+layout(std430, binding = 1) readonly buffer MetaBuf { BlockMeta meta[]; } block_meta;
+#else
+layout(std430, binding = 1) readonly buffer Offsets { uint offsets[]; } offsets;
+#endif
+layout(set = 0, binding = 2, COEFF_FMT) uniform image2D uCoeff;
+layout(std430, binding = 3) readonly buffer FrameParams {
+    uint is_tdc_frame;
+} frame_params;
+layout(std430, binding = 4) readonly buffer DecLutBuf { uint words[]; } dec_lut;
+
+layout(push_constant) uniform Registers {
+    uint band_width;
+    uint band_height;
+    uint block32_start;
+    uint blocks_x_32;
+    uint block_count;
+    uint band_type;
+} pc;
+
+shared uint s_dec[400];    // 1,600 B（25 上下文 × 64 B，空 WG 零加载秒退）
+shared uint s_mag[32][65]; // 8,320 B（每槽 64 × u16 幅值，零 bank conflict）
+shared uint s_wg_any_ht;
+
+uint cluster16_inclusive_add(uint v, uint lane16) {
+    uint t = subgroupShuffleUp(v, 1u); if (lane16 >= 1u) v += t;
+    t = subgroupShuffleUp(v, 2u);      if (lane16 >= 2u) v += t;
+    t = subgroupShuffleUp(v, 4u);      if (lane16 >= 4u) v += t;
+    t = subgroupShuffleUp(v, 8u);      if (lane16 >= 8u) v += t;
+    return v;
+}
+
+uint cluster16_broadcast(uint v, uint src_lane16) {
+    uint base = gl_SubgroupInvocationID & ~15u;
+    return subgroupShuffle(v, base + src_lane16);
+}
+
+uint dec_lut_lookup(uint ctx, uint peek6) {
+    uint w = s_dec[ctx * 16u + (peek6 >> 2u)];
+    return (w >> ((peek6 & 3u) * 8u)) & 0xffu;
+}
+
+struct BitIn {
+    uint w_idx;
+    uint b_off;
+    uint w0;
+    uint w1;
+};
+
+BitIn bitin_init(uint global_bit) {
+    BitIn r;
+    r.w_idx = global_bit >> 5u;
+    r.b_off = global_bit & 31u;
+    r.w0 = bs32.data[r.w_idx];
+    r.w1 = bs32.data[r.w_idx + 1u];
+    return r;
+}
+
+uint bitin_peek6(BitIn r) {
+    uint v = r.w0 >> r.b_off;
+    if (r.b_off > 26u) v |= r.w1 << (32u - r.b_off);
+    return v & 0x3fu;
+}
+
+void bitin_consume(inout BitIn r, uint len) {
+    r.b_off += len;
+    if (r.b_off >= 32u) {
+        r.b_off -= 32u;
+        r.w_idx++;
+        r.w0 = r.w1;
+        r.w1 = bs32.data[r.w_idx + 1u];
+    }
+}
+
+uint bitin_read1(inout BitIn r) {
+    uint b = (r.w0 >> r.b_off) & 1u;
+    bitin_consume(r, 1u);
+    return b;
+}
+
+void mag_or(uint lid, uint idx, uint bit_mask) {
+    s_mag[idx >> 1u][lid] |= (bit_mask << ((idx & 1u) * 16u));
+}
+
+void clear_block32(ivec2 blk_origin, uint slot) {
+    for (uint y = 0u; y < 32u; ++y) {
+        imageStore(uCoeff, blk_origin + ivec2(int(slot), int(y)), vec4(0.0));
+        imageStore(uCoeff, blk_origin + ivec2(int(slot + 16u), int(y)), vec4(0.0));
+    }
+}
+
+void clear_slot8(ivec2 slot_origin) {
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            imageStore(uCoeff, slot_origin + ivec2(x, y), vec4(0.0));
+        }
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint b_local = lid >> 4u;
+    uint slot = lid & 15u;
+    uint bx = gl_WorkGroupID.x * 4u + b_local;
+    uint by = gl_WorkGroupID.y;
+    bool in_range = (bx < pc.blocks_x_32);
+    uint block_index = pc.block32_start + by * pc.blocks_x_32 + bx;
+    bool is_tdc_frame = (frame_params.is_tdc_frame != 0u);
+
+    // 1) 16 线程并行读块头并校验边界
+    uint offset = 0xffffffffu;
+    uint packet_end = 0u;
+    uint ballot = 0u;
+    uint qcode = 0u;
+    uint flags = 0u;
+    bool is_tdc_block = false;
+    bool valid = false;
+
+    if (in_range) {
+#if UPDATE_REF == 1
+        BlockMeta bm = block_meta.meta[block_index];
+        if (bm.payload_words >= 2u) {
+            offset = bm.offset_words * 4u;
+            uint w0 = bs32.data[bm.offset_words];
+            uint w1 = bs32.data[bm.offset_words + 1u];
+            uint words = (w0 >> 16u) & 0xfffu;
+            packet_end = offset + words * 4u;
+            if (words >= 2u && words <= bm.payload_words && (((w1 >> 8u) & 0x007fffffu) == block_index)) {
+                ballot = w0 & 0xffffu;
+                qcode = w1 & 0xffu;
+                is_tdc_block = (w1 >> 31u) != 0u;
+                if (ballot == 0u) {
+                    valid = true;
+                } else if (offset + 9u <= packet_end) {
+                    flags = uint(bs8.data[offset + 8u]);
+                    valid = (flags <= 1u);
+                }
+            }
+        }
+#else
+        offset = offsets.offsets[block_index];
+        uint payload_bytes = offsets.offsets[pc.block_count];
+        if (offset != 0xffffffffu && offset + 8u <= payload_bytes) {
+            uint w0 = bs32.data[offset >> 2u];
+            uint w1 = bs32.data[(offset + 4u) >> 2u];
+            uint words = (w0 >> 16u) & 0xfffu;
+            packet_end = offset + words * 4u;
+            if (words >= 2u && packet_end <= payload_bytes && (((w1 >> 8u) & 0x007fffffu) == block_index)) {
+                ballot = w0 & 0xffffu;
+                qcode = w1 & 0xffu;
+                is_tdc_block = (w1 >> 31u) != 0u;
+                if (ballot == 0u) {
+                    valid = true;
+                } else if (offset + 9u <= packet_end) {
+                    flags = uint(bs8.data[offset + 8u]);
+                    valid = (flags <= 1u);
+                }
+            }
+        }
+#endif
+    }
+
+    if (lid == 0u) s_wg_any_ht = 0u;
+    barrier();
+    if (slot == 0u && valid && ballot != 0u && flags == 1u) atomicOr(s_wg_any_ht, 1u);
+    barrier();
+
+    if (s_wg_any_ht != 0u) {
+        for (uint i = lid; i < 400u; i += 64u) {
+            s_dec[i] = dec_lut.words[i];
+        }
+    }
+    barrier();
+
+    if (!in_range) return;
+
+    ivec2 blk_origin = ivec2(int(bx * 32u), int(by * 32u));
+
+    if (!valid) {
+        if (!is_tdc_frame) {
+            clear_block32(blk_origin, slot);
+        }
+        return;
+    }
+
+    if (ballot == 0u) {
+        // 显式 CLEAR 块：清零整个 32x32 块。
+        clear_block32(blk_origin, slot);
+        return;
+    }
+
+    bool accumulate = is_tdc_frame && is_tdc_block;
+    bool is_ht = (flags == 1u);
+    bool slot_active = ((ballot >> slot) & 1u) != 0u;
+    uint na = uint(bitCount(ballot));
+    uint rank = uint(bitCount(ballot & ((1u << slot) - 1u)));
+    uint base_b = offset + 9u;
+    float block_scale = decode_quant_step(qcode);
+    ivec2 slot_origin = blk_origin + ivec2(int((slot & 3u) * 8u), int((slot >> 2u) * 8u));
+
+    if (is_ht) {
+        uint slot_bytes = 0u;
+        uint mp = 0u;
+        uint qsc = 0u;
+        bool hdr_ok = (base_b + 2u * na <= packet_end);
+        if (slot_active && hdr_ok) {
+            uint b = uint(bs8.data[base_b + rank]);
+            mp = (b & 0xfu) + 1u;
+            qsc = (b >> 4u) & 0xfu;
+            slot_bytes = uint(bs8.data[base_b + na + rank]);
+        }
+        uint byte_inc = cluster16_inclusive_add(slot_bytes, slot);
+        uint slot_byte_off = base_b + 2u * na + (byte_inc - slot_bytes);
+
+        if (!slot_active) {
+            if (!accumulate) clear_slot8(slot_origin);
+            return;
+        }
+        if (!hdr_ok || slot_byte_off + slot_bytes > packet_end) {
+            if (!accumulate) clear_slot8(slot_origin);
+            return;
+        }
+
+        for (uint j = 0u; j < 32u; j++) s_mag[j][lid] = 0u;
+
+        BitIn rdr = bitin_init(slot_byte_off * 8u);
+        uint sig_lo = 0u;
+        uint sig_hi = 0u;
+
+        for (int pi = int(mp) - 1; pi >= 0; pi--) {
+            uint p = uint(pi);
+            uint pbit = 1u << p;
+            uint rel_depth = (mp - 1u) - p;
+
+            // (a) 行内细化位
+            uint m0 = sig_lo;
+            while (m0 != 0u) {
+                uint idx = uint(findLSB(m0));
+                m0 &= m0 - 1u;
+                if (bitin_read1(rdr) != 0u) mag_or(lid, idx, pbit);
+            }
+            uint m1 = sig_hi;
+            while (m1 != 0u) {
+                uint idx = uint(findLSB(m1));
+                m1 &= m1 - 1u;
+                if (bitin_read1(rdr) != 0u) mag_or(lid, 32u + idx, pbit);
+            }
+
+            // (b) 4x4 零跳过 + 2x2 Quad 6-bit 查表
+            uint te = dec_lut_lookup(pc.band_type * 3u + min(rel_depth, 2u), bitin_peek6(rdr));
+            uint tm = te & 0xfu;
+            bitin_consume(rdr, te >> 4u);
+
+            uint new_lo = 0u;
+            uint new_hi = 0u;
+            while (tm != 0u) {
+                uint t = uint(findLSB(tm));
+                tm &= tm - 1u;
+                uint tx = t & 1u;
+                uint ty = t >> 1u;
+                uint qe = dec_lut_lookup(12u + pc.band_type * 2u + uint(rel_depth > 0u), bitin_peek6(rdr));
+                uint qm = qe & 0xfu;
+                bitin_consume(rdr, qe >> 4u);
+
+                while (qm != 0u) {
+                    uint qq = uint(findLSB(qm));
+                    qm &= qm - 1u;
+                    uint qx = qq & 1u;
+                    uint qy = qq >> 1u;
+                    uint old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qx, qy);
+                    uint k_insig = 4u - uint(bitCount(old4));
+                    uint pat = 0u;
+                    if (k_insig == 4u) {
+                        uint pe = dec_lut_lookup(20u + pc.band_type, bitin_peek6(rdr));
+                        pat = pe & 0xfu;
+                        bitin_consume(rdr, pe >> 4u);
+                    } else if (k_insig == 3u) {
+                        uint pe = dec_lut_lookup(24u, bitin_peek6(rdr));
+                        uint sym = pe & 0xfu;
+                        bitin_consume(rdr, pe >> 4u);
+                        pat = unpack_insig_bits(sym, old4);
+                    } else if (k_insig == 2u) {
+                        uint p2 = bitin_peek6(rdr);
+                        uint sym;
+                        if ((p2 & 1u) == 0u) { sym = 1u; bitin_consume(rdr, 1u); }
+                        else { sym = 2u + ((p2 >> 1u) & 1u); bitin_consume(rdr, 2u); }
+                        pat = unpack_insig_bits(sym, old4);
+                    } else {
+                        pat = (~old4) & 0xfu;
+                    }
+                    uint x0 = tx * 4u + qx * 2u;
+                    uint y0 = ty * 4u + qy * 2u;
+                    uint lo2 = pat & 3u;
+                    uint hi2 = (pat >> 2u) & 3u;
+                    if (lo2 != 0u) {
+                        uint wval = (((lo2 & 1u) != 0u) ? pbit : 0u) | (((lo2 & 2u) != 0u) ? (pbit << 16u) : 0u);
+                        s_mag[(y0 * 8u + x0) >> 1u][lid] |= wval;
+                        uint sh0 = (y0 & 3u) * 8u;
+                        if (y0 < 4u) new_lo |= (lo2 << x0) << sh0; else new_hi |= (lo2 << x0) << sh0;
+                    }
+                    if (hi2 != 0u) {
+                        uint y1 = y0 + 1u;
+                        uint wval = (((hi2 & 1u) != 0u) ? pbit : 0u) | (((hi2 & 2u) != 0u) ? (pbit << 16u) : 0u);
+                        s_mag[(y1 * 8u + x0) >> 1u][lid] |= wval;
+                        uint sh1 = (y1 & 3u) * 8u;
+                        if (y1 < 4u) new_lo |= (hi2 << x0) << sh1; else new_hi |= (hi2 << x0) << sh1;
+                    }
+                }
+            }
+            sig_lo |= new_lo;
+            sig_hi |= new_hi;
+        }
+
+        // (c) 紧接流尾读符号位并直写 2D Tiled 小波金字塔（全 f32 精度，支持 R16F 与 R32F）
+        float scale = block_scale * decode_quant_scale(qsc);
+        if (accumulate) {
+            for (uint j = 0u; j < 32u; j++) {
+                uint w = s_mag[j][lid];
+                if (w != 0u) {
+                    int y = int(j >> 2u);
+                    int x0 = int((j & 3u) * 2u);
+                    uint m0 = w & 0xffffu;
+                    uint m1 = w >> 16u;
+                    if (m0 != 0u) {
+                        float v0 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m0) + 0.5) * scale;
+                        ivec2 p0 = slot_origin + ivec2(x0, y);
+                        imageStore(uCoeff, p0, vec4(imageLoad(uCoeff, p0).x + v0));
+                    }
+                    if (m1 != 0u) {
+                        float v1 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m1) + 0.5) * scale;
+                        ivec2 p1 = slot_origin + ivec2(x0 + 1, y);
+                        imageStore(uCoeff, p1, vec4(imageLoad(uCoeff, p1).x + v1));
+                    }
+                }
+            }
+        } else {
+            for (uint j = 0u; j < 32u; j++) {
+                uint w = s_mag[j][lid];
+                int y = int(j >> 2u);
+                int x0 = int((j & 3u) * 2u);
+                float v0 = 0.0;
+                float v1 = 0.0;
+                if (w != 0u) {
+                    uint m0 = w & 0xffffu;
+                    uint m1 = w >> 16u;
+                    if (m0 != 0u) v0 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m0) + 0.5) * scale;
+                    if (m1 != 0u) v1 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m1) + 0.5) * scale;
+                }
+                imageStore(uCoeff, slot_origin + ivec2(x0, y), vec4(v0));
+                imageStore(uCoeff, slot_origin + ivec2(x0 + 1, y), vec4(v1));
+            }
+        }
+    } else {
+        // v1 Raw 回退路径（全并行 16-lane subgroup 偏移）
+        uint cw = 0u;
+        uint pb = 0u;
+        bool hdr_ok = (base_b + 3u * na <= packet_end);
+        if (slot_active && hdr_ok) {
+            uint lo = uint(bs8.data[base_b + rank * 2u]);
+            uint hi = uint(bs8.data[base_b + rank * 2u + 1u]);
+            uint b2 = uint(bs8.data[base_b + na * 2u + rank]);
+            cw = lo | (hi << 8u) | (b2 << 16u);
+            pb = plane_bytes_for_code(cw);
+        }
+        uint pb_inc = cluster16_inclusive_add(pb, slot);
+        uint ppos = base_b + na * 3u + (pb_inc - pb);
+        uint tot_pb = cluster16_broadcast(pb_inc, 15u);
+
+        uint nz = 0u;
+        bool data_ok = hdr_ok && (base_b + na * 3u + tot_pb <= packet_end);
+        if (slot_active && data_ok) {
+            for (uint j = 0u; j < 32u; j++) s_mag[j][lid] = 0u;
+            uint q_bits = (cw >> 16u) & 0xfu;
+            for (uint sb = 0u; sb < 8u; sb++) {
+                uint planes = q_bits + ((cw >> (2u * sb)) & 3u);
+                uint bx8 = 4u * (sb >> 2u);
+                uint by8 = 2u * (sb & 3u);
+                uint sm[8] = {0u,0u,0u,0u,0u,0u,0u,0u};
+                for (uint pi = 0u; pi < planes; pi++) {
+                    uint bv = uint(bs8.data[ppos++]);
+                    for (uint kk = 0u; kk < 8u; kk++) sm[kk] = (sm[kk] << 1u) | ((bv >> kk) & 1u);
+                }
+                for (uint kk = 0u; kk < 8u; kk++) {
+                    if (sm[kk] != 0u) {
+                        uint x = bx8 + (kk >> 1u);
+                        uint y = by8 + (kk & 1u);
+                        mag_or(lid, y * 8u + x, sm[kk]);
+                        nz++;
+                    }
+                }
+            }
+        }
+        uint nz_inc = cluster16_inclusive_add(nz, slot);
+        uint sbit_off = (base_b + na * 3u + tot_pb) * 8u + (nz_inc - nz);
+
+        if (!slot_active) {
+            if (!accumulate) clear_slot8(slot_origin);
+            return;
+        }
+        if (!data_ok) {
+            if (!accumulate) clear_slot8(slot_origin);
+            return;
+        }
+
+        float scale = block_scale * decode_quant_scale((cw >> 20u) & 0xfu);
+        BitIn sr = bitin_init(sbit_off);
+        for (uint sb = 0u; sb < 8u; sb++) {
+            uint bx8 = 4u * (sb >> 2u);
+            uint by8 = 2u * (sb & 3u);
+            for (uint kk = 0u; kk < 8u; kk++) {
+                uint lx = kk >> 1u;
+                uint ly = kk & 1u;
+                uint idx = (by8 + ly) * 8u + bx8 + lx;
+                uint w = s_mag[idx >> 1u][lid];
+                uint m = ((idx & 1u) == 0u) ? (w & 0xffffu) : (w >> 16u);
+                ivec2 p = slot_origin + ivec2(int(bx8 + lx), int(by8 + ly));
+                if (m != 0u) {
+                    float v = (bitin_read1(sr) != 0u ? -1.0 : 1.0) * (float(m) + 0.5) * scale;
+                    if (accumulate) {
+                        imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v));
+                    } else {
+                        imageStore(uCoeff, p, vec4(v));
+                    }
+                } else if (!accumulate) {
+                    imageStore(uCoeff, p, vec4(0.0));
+                }
+            }
+        }
+    }
+}

@@ -7915,6 +7915,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "uulan-pyropaco"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "rayon",
+ "uulan-pyrowave",
+]
+
+[[package]]
 name = "uulan-pyrowave"
 version = "0.1.0"
 dependencies = [

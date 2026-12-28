@@ -1,0 +1,573 @@
+//! HT-PyroPaCo v2 端到端集成测试（完整覆盖 CPU / Vulkan GPU、交叉编解码、NV12、异步双上下文、TDC 与容错）。
+
+use uulan_pyropaco::{
+    decode_bitstream, encode_frame, registry_with_pyropaco, Acceleration, ChromaSubsampling,
+    Decoder, DecoderOptions, Encoder, EncoderOptions, Plane, Precision, TdcConfig, VideoInfo,
+    YcbcrFrame,
+};
+
+fn hash_f32(x: usize, y: usize, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1)
+        ^ (y as u32).wrapping_mul(0x85EB_CA77)
+        ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h as f32 / u32::MAX as f32 - 0.5
+}
+
+fn make_frame(info: VideoInfo, shift: usize) -> YcbcrFrame {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let mut y = Plane::new(w, h);
+    for yy in 0..h {
+        for xx in 0..w {
+            let sx = xx + shift;
+            let checker = if ((sx / 7) + (yy / 5)) % 2 == 0 {
+                0.18
+            } else {
+                -0.12
+            };
+            let v = 0.5
+                + 0.20 * (sx as f32 * 0.043).sin()
+                + 0.16 * (yy as f32 * 0.037).cos()
+                + checker
+                + if sx % 31 < 2 { 0.15 } else { 0.0 };
+            y.data[yy * w + xx] = to_u8(v);
+        }
+    }
+    let (cw, ch) = info.chroma_dimensions();
+    let (cw, ch) = (cw as usize, ch as usize);
+    let mut cb = Plane::new(cw, ch);
+    let mut cr = Plane::new(cw, ch);
+    for yy in 0..ch {
+        for xx in 0..cw {
+            let sx = xx + shift / 2;
+            cb.data[yy * cw + xx] =
+                to_u8(0.5 + 0.18 * (sx as f32 * 0.031 + yy as f32 * 0.017).sin());
+            cr.data[yy * cw + xx] =
+                to_u8(0.5 + 0.18 * (sx as f32 * 0.023 - yy as f32 * 0.029).cos());
+        }
+    }
+    YcbcrFrame::new(info, [y, cb, cr]).unwrap()
+}
+
+fn make_ui_frame(info: VideoInfo, shift_y: usize) -> YcbcrFrame {
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let mut y = Plane::new(w, h);
+    for yy in 0..h {
+        for xx in 0..w {
+            let mut l = 240u8;
+            if yy < 28 {
+                l = 42;
+            } else if xx < 120 {
+                l = 32;
+            } else {
+                let ry = (yy - 28 + shift_y) % 20;
+                let row = (yy - 28 + shift_y) / 20;
+                if ry >= 4 && ry < 14 && xx >= 140 && xx < w - 40 {
+                    let ch = (xx - 140) / 8;
+                    let lx = (xx - 140) % 8;
+                    if lx < 5
+                        && hash_f32(ch, row, 7) > -0.15
+                        && hash_f32(xx, yy + shift_y, 13) > 0.05
+                    {
+                        l = 28;
+                    }
+                }
+            }
+            y.data[yy * w + xx] = l;
+        }
+    }
+    let (cw, ch) = info.chroma_dimensions();
+    let cb = Plane::with_data(cw as usize, ch as usize, vec![128; (cw * ch) as usize]).unwrap();
+    let cr = Plane::with_data(cw as usize, ch as usize, vec![128; (cw * ch) as usize]).unwrap();
+    YcbcrFrame::new(info, [y, cb, cr]).unwrap()
+}
+
+fn make_noisy_frame(info: VideoInfo) -> YcbcrFrame {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let mut y = Plane::new(w, h);
+    for yy in 0..h {
+        for xx in 0..w {
+            y.data[yy * w + xx] = to_u8(0.5 + 0.45 * hash_f32(xx, yy, 99));
+        }
+    }
+    let (cw, ch) = info.chroma_dimensions();
+    let mut cb = Plane::new(cw as usize, ch as usize);
+    let mut cr = Plane::new(cw as usize, ch as usize);
+    for yy in 0..ch as usize {
+        for xx in 0..cw as usize {
+            cb.data[yy * cw as usize + xx] = to_u8(0.5 + 0.45 * hash_f32(xx, yy, 101));
+            cr.data[yy * cw as usize + xx] = to_u8(0.5 + 0.45 * hash_f32(xx, yy, 103));
+        }
+    }
+    YcbcrFrame::new(info, [y, cb, cr]).unwrap()
+}
+
+fn psnr(a: &YcbcrFrame, b: &YcbcrFrame) -> f64 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for (pa, pb) in a.planes.iter().zip(&b.planes) {
+        for (&x, &y) in pa.data.iter().zip(&pb.data) {
+            let e = x as f64 - y as f64;
+            sum += e * e;
+            count += 1;
+        }
+    }
+    let mse = sum / count as f64;
+    if mse <= 1e-12 {
+        99.0
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    }
+}
+
+#[test]
+fn high_quality_420_and_444_roundtrip_cpu_and_auto() {
+    for accel in [Acceleration::Cpu, Acceleration::Auto] {
+        for chroma in [ChromaSubsampling::Chroma420, ChromaSubsampling::Chroma444] {
+            let info = VideoInfo::new(320, 240, chroma);
+            let frame = make_frame(info, 0);
+            let mut enc = Encoder::with_options(
+                info,
+                EncoderOptions {
+                    acceleration: accel,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut dec = Decoder::with_options(
+                info,
+                DecoderOptions {
+                    acceleration: accel,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let encoded = enc.encode(&frame, 4 << 20).unwrap();
+            dec.push_packet(&encoded.to_bitstream()).unwrap();
+            let decoded = dec.take_frame(false).unwrap().unwrap();
+            let q = psnr(&frame, &decoded.to_ycbcr_frame());
+            assert!(
+                q > 40.0,
+                "PSNR too low for {accel:?}/{chroma:?}: {q:.2} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn cpu_and_gpu_cross_decode_interoperable() {
+    for chroma in [ChromaSubsampling::Chroma420, ChromaSubsampling::Chroma444] {
+        let info = VideoInfo::new(512, 384, chroma);
+        let frame = make_ui_frame(info, 0);
+
+        let mut cpu_enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: Acceleration::Cpu,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cpu_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Cpu,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut gpu_enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: Acceleration::Auto,
+                precision: Precision::Fp32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut gpu_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Auto,
+                precision: Precision::Fp32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1) CPU 编码 -> GPU 解码
+        let e_cpu = cpu_enc.encode(&frame, 256 * 1024).unwrap();
+        let bs_cpu = e_cpu.to_bitstream();
+        cpu_dec.push_packet(&bs_cpu).unwrap();
+        let d_cc = cpu_dec.take_frame(false).unwrap().unwrap();
+        gpu_dec.push_packet(&bs_cpu).unwrap();
+        let d_cg = gpu_dec.take_frame(false).unwrap().unwrap();
+        let q_cg = psnr(&d_cc.to_ycbcr_frame(), &d_cg.to_ycbcr_frame());
+        assert!(
+            q_cg > 50.0,
+            "CPU->GPU decode mismatch ({chroma:?}, backend={}): {q_cg:.2} dB",
+            gpu_dec.backend_name()
+        );
+
+        // 2) GPU 编码 -> CPU 解码
+        let e_gpu = gpu_enc.encode(&frame, 256 * 1024).unwrap();
+        let bs_gpu = e_gpu.to_bitstream();
+        cpu_dec.push_packet(&bs_gpu).unwrap();
+        let d_gc = cpu_dec.take_frame(false).unwrap().unwrap();
+        gpu_dec.push_packet(&bs_gpu).unwrap();
+        let d_gg = gpu_dec.take_frame(false).unwrap().unwrap();
+        let q_gc = psnr(&frame, &d_gc.to_ycbcr_frame());
+        let q_gg = psnr(&d_gc.to_ycbcr_frame(), &d_gg.to_ycbcr_frame());
+        assert!(
+            q_gc > 40.0,
+            "GPU->CPU decode PSNR too low ({chroma:?}, backend={}): {q_gc:.2} dB",
+            gpu_enc.backend_name()
+        );
+        assert!(
+            q_gg > 50.0,
+            "GPU->CPU vs GPU->GPU decode mismatch ({chroma:?}): {q_gg:.2} dB"
+        );
+    }
+}
+
+#[test]
+fn odd_and_minimum_dimensions_roundtrip() {
+    for (w, h, chroma) in [
+        (128, 128, ChromaSubsampling::Chroma420),
+        (318, 242, ChromaSubsampling::Chroma444),
+        (333, 241, ChromaSubsampling::Chroma444),
+    ] {
+        let info = VideoInfo::new(w, h, chroma);
+        let frame = make_frame(info, 3);
+        let encoded = encode_frame(info, &frame, 2 << 20).unwrap();
+        let decoded = decode_bitstream(info, &encoded.to_bitstream(), false).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].planes[0].width, w as usize);
+        assert_eq!(decoded[0].planes[0].height, h as usize);
+        let q = psnr(&frame, &decoded[0].to_ycbcr_frame());
+        assert!(q > 38.0, "PSNR too low for {w}x{h} {chroma:?}: {q:.2} dB");
+    }
+}
+
+#[test]
+fn encode_into_nv12_and_async_decode_apis() {
+    let info = VideoInfo::new(320, 240, ChromaSubsampling::Chroma420);
+    let frame = make_frame(info, 7);
+
+    // 构造 NV12 平面
+    let cw = frame.planes[1].width;
+    let ch = frame.planes[1].height;
+    let mut uv = vec![0u8; cw * ch * 2];
+    for i in 0..(cw * ch) {
+        uv[i * 2] = frame.planes[1].data[i];
+        uv[i * 2 + 1] = frame.planes[2].data[i];
+    }
+
+    let mut enc = Encoder::new(info).unwrap();
+    let mut dec = Decoder::new(info).unwrap();
+
+    let mut bs = Vec::new();
+    let hdr = enc
+        .encode_nv12_into(&frame.planes[0].data, 320, &uv, cw * 2, 128 * 1024, &mut bs)
+        .unwrap();
+    assert_eq!(hdr.sequence, 0);
+    assert!(!bs.is_empty());
+
+    // 异步双上下文解码 + complete_frame_into
+    dec.push_packet(&bs).unwrap();
+    let seq = dec.take_frame_async(false, 0).unwrap().unwrap();
+    assert_eq!(seq, 0);
+    let mut y = vec![0u8; 320 * 240];
+    let mut cb = vec![0u8; cw * ch];
+    let mut cr = vec![0u8; cw * ch];
+    dec.complete_frame_into(0, [&mut y, &mut cb, &mut cr])
+        .unwrap();
+    let rec = YcbcrFrame::new(
+        info,
+        [
+            Plane::with_data(320, 240, y).unwrap(),
+            Plane::with_data(cw, ch, cb).unwrap(),
+            Plane::with_data(cw, ch, cr).unwrap(),
+        ],
+    )
+    .unwrap();
+    assert!(psnr(&frame, &rec) > 38.0);
+
+    // take_frame_with 零中转回调
+    let hdr2 = enc.encode_into(&frame, 128 * 1024, &mut bs).unwrap();
+    assert_eq!(hdr2.sequence, 1);
+    dec.push_packet(&bs).unwrap();
+    let mut got_len = 0usize;
+    let seq2 = dec
+        .take_frame_with(false, |planes| -> uulan_pyropaco::Result<()> {
+            got_len = planes[0].len();
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq2, 1);
+    assert_eq!(got_len, 320 * 240);
+}
+
+#[test]
+fn packetize_out_of_order_duplicates_and_sequence_wraparound() {
+    let info = VideoInfo::new(320, 240, ChromaSubsampling::Chroma420);
+    let mut enc = Encoder::new(info).unwrap();
+    let mut dec = Decoder::new(info).unwrap();
+
+    let mut prev_packets: Option<Vec<Vec<u8>>> = None;
+    for t in 0..10usize {
+        let frame = make_frame(info, t * 5);
+        let encoded = enc.encode(&frame, 48 * 1024).unwrap();
+        let packets = encoded.packetize(1200);
+        assert!(packets.len() >= 2);
+
+        for p in packets.iter().rev() {
+            dec.push_packet(p).unwrap();
+        }
+        let dup_status = dec.push_packet(&packets[0]).unwrap();
+        assert!(dup_status.duplicate_blocks > 0 || packets[0].len() == 8);
+        if let Some(old) = &prev_packets {
+            let stale = dec.push_packet(&old[0]).unwrap();
+            assert!(stale.stale, "older sequence packet must be marked stale");
+        }
+
+        let out = dec
+            .take_frame(false)
+            .unwrap()
+            .expect("complete frame should decode");
+        assert_eq!(out.sequence, (t as u8) & 0x7);
+        let q = psnr(&frame, &out.to_ycbcr_frame());
+        assert!(q > 32.0, "frame {t} PSNR too low: {q:.2} dB");
+        prev_packets = Some(packets);
+    }
+}
+
+#[test]
+fn partial_decode_tolerates_high_freq_loss_and_requires_critical_blocks() {
+    let info = VideoInfo::new(384, 256, ChromaSubsampling::Chroma420);
+    let frame = make_frame(info, 0);
+    let encoded = encode_frame(info, &frame, 64 * 1024).unwrap();
+    assert!(encoded.blocks.len() > 20);
+
+    let mut dec = Decoder::new(info).unwrap();
+    dec.push_packet(&encoded.sequence_header.to_bytes())
+        .unwrap();
+    for blk in &encoded.blocks[..encoded.blocks.len() - 1] {
+        dec.push_packet(&blk.bytes).unwrap();
+    }
+    assert!(dec.take_frame(false).unwrap().is_none());
+    let partial = dec.take_frame(true).unwrap().expect("partial should succeed");
+    assert!(psnr(&frame, &partial.to_ycbcr_frame()) > 30.0);
+
+    dec.reset();
+    dec.push_packet(&encoded.sequence_header.to_bytes())
+        .unwrap();
+    for blk in &encoded.blocks[1..] {
+        dec.push_packet(&blk.bytes).unwrap();
+    }
+    assert!(dec.take_frame(true).unwrap().is_none());
+}
+
+#[test]
+fn tdc_multiframe_closed_loop_roundtrip_cpu_and_gpu() {
+    for accel in [Acceleration::Cpu, Acceleration::Auto] {
+        let info = VideoInfo::new(512, 384, ChromaSubsampling::Chroma444);
+        let mut enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: accel,
+                tdc: TdcConfig::enabled(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: accel,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut keyframe_bytes = 0usize;
+        for t in 0..6usize {
+            let frame = if t == 5 {
+                YcbcrFrame::new(
+                    info,
+                    [
+                        Plane::new(512, 384),
+                        Plane::with_data(512, 384, vec![128; 512 * 384]).unwrap(),
+                        Plane::with_data(512, 384, vec![128; 512 * 384]).unwrap(),
+                    ],
+                )
+                .unwrap()
+            } else {
+                let shift = if t <= 2 { 0 } else { (t - 2) * 8 };
+                make_ui_frame(info, shift)
+            };
+
+            let encoded = enc.encode(&frame, 256 * 1024).unwrap();
+            if t == 0 {
+                assert!(!encoded.sequence_header.tdc);
+                keyframe_bytes = encoded.size_bytes();
+            } else {
+                assert!(encoded.sequence_header.tdc);
+            }
+            if t == 2 {
+                assert!(
+                    encoded.size_bytes() * 5 < keyframe_bytes,
+                    "converged static TDC frame ({accel:?}) should be <20% of keyframe, got {}B vs {}B",
+                    encoded.size_bytes(),
+                    keyframe_bytes
+                );
+            }
+
+            dec.push_packet(&encoded.to_bitstream()).unwrap();
+            let decoded = dec.take_frame(false).unwrap().expect("tdc decode");
+            let q = psnr(&frame, &decoded.to_ycbcr_frame());
+            assert!(q > 40.0, "TDC ({accel:?}) frame {t} PSNR too low: {q:.2} dB");
+        }
+    }
+}
+
+#[test]
+fn noisy_frame_triggers_block_level_v1_fallback() {
+    let info = VideoInfo::new(512, 384, ChromaSubsampling::Chroma444);
+    let frame = make_noisy_frame(info);
+    let budget = 160 * 1024;
+    let mut enc = Encoder::new(info).unwrap();
+    let encoded = enc.encode(&frame, budget).unwrap();
+    let stats = enc.last_stats();
+    assert!(
+        stats.v1_fallback_blocks > 0,
+        "pure white noise should trigger v1 fallback on some blocks, stats={stats:?}"
+    );
+    let decoded = decode_bitstream(info, &encoded.to_bitstream(), false).unwrap();
+    assert_eq!(decoded.len(), 1);
+}
+
+#[test]
+fn strict_decoder_rejects_corrupted_flags() {
+    let info = VideoInfo::new(256, 256, ChromaSubsampling::Chroma444);
+    let frame = make_ui_frame(info, 0);
+    let mut bs = encode_frame(info, &frame, 64 * 1024).unwrap().to_bitstream();
+    assert!(bs.len() > 20);
+    bs[16] |= 0xf0;
+
+    for accel in [Acceleration::Cpu, Acceleration::Auto] {
+        let mut strict_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                strict: true,
+                acceleration: accel,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        strict_dec.push_packet(&bs).unwrap();
+        assert!(strict_dec.take_frame(false).is_err());
+
+        let mut lenient_dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                strict: false,
+                acceleration: accel,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        lenient_dec.push_packet(&bs).unwrap();
+        assert!(lenient_dec.take_frame(false).unwrap().is_some());
+    }
+}
+
+#[test]
+fn codec_registry_pluggable_and_beats_v1_on_ui() {
+    let info = VideoInfo::new(640, 480, ChromaSubsampling::Chroma444);
+    let frame = make_ui_frame(info, 0);
+    let registry = registry_with_pyropaco();
+
+    let mut v1_reg = registry.create("pyrowave", &info).unwrap();
+    let mut v2_reg = registry.create("pyropaco", &info).unwrap();
+
+    let e1_reg = v1_reg.encoder.encode(&frame, 4 << 20).unwrap();
+    let e2_reg = v2_reg.encoder.encode(&frame, 4 << 20).unwrap();
+
+    v1_reg.decoder.push_packet(&e1_reg.to_bitstream()).unwrap();
+    v2_reg.decoder.push_packet(&e2_reg.to_bitstream()).unwrap();
+    let d1_reg = v1_reg.decoder.take_frame(false).unwrap().unwrap();
+    let d2_reg = v2_reg.decoder.take_frame(false).unwrap().unwrap();
+    let mse_y: f64 = d1_reg.planes[0]
+        .data
+        .iter()
+        .zip(&d2_reg.planes[0].data)
+        .map(|(&a, &b)| {
+            let e = a as f64 - b as f64;
+            e * e
+        })
+        .sum::<f64>()
+        / d2_reg.planes[0].data.len() as f64;
+    assert!(mse_y < 4.0, "registry v1 vs HT-v2 Y-MSE too high: {mse_y}");
+
+    // 显式 CPU 对比：q=0 时与 PyroWave v1 逐像素完全一致，且在 UI 场景下明显更省码率！
+    let mut v1_cpu_enc = uulan_pyrowave::Encoder::with_options(
+        info,
+        uulan_pyrowave::EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut v1_cpu_dec = uulan_pyrowave::Decoder::with_options(
+        info,
+        uulan_pyrowave::DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut v2_cpu_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut v2_cpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let e1_cpu = v1_cpu_enc.encode(&frame, 4 << 20).unwrap();
+    let e2_cpu = v2_cpu_enc.encode(&frame, 4 << 20).unwrap();
+    v1_cpu_dec.push_packet(&e1_cpu.to_bitstream()).unwrap();
+    v2_cpu_dec.push_packet(&e2_cpu.to_bitstream()).unwrap();
+    let d1_cpu = v1_cpu_dec.take_frame(false).unwrap().unwrap();
+    let d2_cpu = v2_cpu_dec.take_frame(false).unwrap().unwrap();
+
+    assert_eq!(d1_cpu.planes[0].data, d2_cpu.planes[0].data);
+    assert_eq!(d1_cpu.planes[1].data, d2_cpu.planes[1].data);
+    assert_eq!(d1_cpu.planes[2].data, d2_cpu.planes[2].data);
+
+    let save_pct = (1.0 - e2_cpu.size_bytes() as f64 / e1_cpu.size_bytes() as f64) * 100.0;
+    assert!(
+        save_pct > 3.0,
+        "expected >3% q=0 saving on synthetic UI frame, got {save_pct:.2}% (v1={}B, ht2={}B)",
+        e1_cpu.size_bytes(),
+        e2_cpu.size_bytes()
+    );
+}
