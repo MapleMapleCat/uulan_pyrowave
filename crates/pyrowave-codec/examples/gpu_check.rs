@@ -6,7 +6,7 @@ use uulan_pyrowave::dwt::{forward_component, Band, WaveletComponent};
 use uulan_pyrowave::format::{ChromaSubsampling, Plane, VideoInfo, YcbcrFrame};
 use uulan_pyrowave::geometry::{BandLayout, ComponentGeometry, Geometry};
 use uulan_pyrowave::gpu::{GpuContext, GpuEncoder};
-use uulan_pyrowave::quant::block::quantize_block;
+use uulan_pyrowave::quant::block::quantize_block_for_band;
 use uulan_pyrowave::quant::csf;
 use uulan_pyrowave::quant::scale::effective_quant_resolution;
 use uulan_pyrowave::{
@@ -197,8 +197,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let slot = (sy * 4 + sx) as usize;
-                let reference =
-                    quantize_block(&coeffs, quant_resolution, rdo_scale * spatial_mults[slot]);
+                let reference = quantize_block_for_band(
+                    &coeffs,
+                    quant_resolution,
+                    rdo_scale * spatial_mults[slot],
+                    band_layout.band,
+                );
                 let gpu = &gpu_blocks[global * 16 + slot];
                 checked += 1;
                 // GPU 不再保留幅值数组（位平面已前移到 payload 暂存区），

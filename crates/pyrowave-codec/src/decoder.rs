@@ -44,6 +44,7 @@ use crate::dwt::{inverse_component_to_plane_into, Band, DwtScratch, WaveletCompo
 use crate::error::{Error, Result};
 use crate::format::{Plane, VideoInfo, YcbcrFrame};
 use crate::geometry::{BandLayout, Geometry};
+use crate::quant::block::BandQuantParams;
 use crate::quant::scale::{decode_quant, decode_quant_scale};
 
 /// 一次 [`Decoder::push_packet`] 调用的解析与收包状态统计。
@@ -1360,6 +1361,8 @@ fn decode_block32_into_strip(
 
     // 第三遍：反量化并写入条带（零系数跳过写回；内部块免每像素越界检查）。
     let layout = &geometry.blocks32[global_index];
+    let bl = &geometry.bands[layout.band as usize];
+    let qparams = BandQuantParams::for_band(bl.band);
     let block_scale = decode_quant(header.quant_code);
     let sign_data = &data[sign_start..];
     let mut sign_bit = 0usize;
@@ -1402,7 +1405,7 @@ fn decode_block32_into_strip(
                     let negative = ((sign_data[sign_bit >> 3] >> (sign_bit & 7)) & 1) != 0;
                     sign_bit += 1;
                     // 量化区间的中心点重建：(magnitude + 0.5) * scale，降低均匀量化偏置误差。
-                    let signed = (magnitude as f32 + 0.5) * scale;
+                    let signed = qparams.reconstruct_abs(magnitude, scale);
                     let val = if negative { -signed } else { signed };
                     // 4x2 子块内按列优先偶/奇行交织：k >> 1 为列偏移 (0..4)，k & 1 为行偏移 (0/1)。
                     let dst = if (k & 1) == 0 {
@@ -1447,7 +1450,7 @@ fn decode_block32_into_strip(
                     if x >= band_width || y >= strip_height {
                         continue;
                     }
-                    let signed = (magnitude as f32 + 0.5) * scale;
+                    let signed = qparams.reconstruct_abs(magnitude, scale);
                     let val = if negative { -signed } else { signed };
                     let dst = y * band_width + x;
                     if accumulate {

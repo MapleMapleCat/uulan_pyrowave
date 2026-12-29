@@ -162,6 +162,14 @@ uint sum_fields(uint word) {
     return uint(bitCount(x & 0x5555u)) + 2u * uint(bitCount((x >> 1u) & 0x5555u));
 }
 
+// 读取某子块在 payload 暂存区中第 `bit` 个位平面（0=LSB，in_planes-1=MSB）；越界返回 0。
+uint read_payload_bitplane(uint in_off, uint in_planes, uint bit) {
+    if (bit >= in_planes) {
+        return 0u;
+    }
+    return uint(payload.data[in_off + 2u + (in_planes - 1u - bit)]);
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint block_index = gid >> 4u;                  // 当前线程所属的全局 32x32 块号
@@ -180,6 +188,10 @@ void main() {
 
     // A) 解析本 8x8 槽位在最终档位 q 下的控制字、位平面字节数与符号位数。
     //    TDC 帧中 SKIP(2) 与 CLEAR(3) 块强制所有槽位为空。
+    //    `base_codes.codes[block_index]` bit 8 标识该块是否启用细节带 7/8 缩窄死区。
+    uint base_code_entry = in_range ? base_codes.codes[block_index] : 0u;
+    uint base_code = base_code_entry & 0xffu;
+    bool narrow = (base_code_entry & 0x100u) != 0u;
     uint q = 0u;
     uint raw = 0u;
     uint payload_offset = 0u;
@@ -188,6 +200,8 @@ void main() {
     uint plane_bytes = 0u;
     uint sign_bits = 0u;
     uint slot_live = 0u;
+    uint promo_lo = 0u;
+    uint promo_hi = 0u;
     if (in_range && mode < 2u) {
         uint record = block_index * 16u + slot;
         q = quant.quant[block_index];
@@ -195,6 +209,51 @@ void main() {
         raw = sm.code_word;
         payload_offset = sm.offset;
         code = quantize_code_word(raw, q);
+        if (narrow && q > 0u && raw != 0u) {
+            uint in_q = (raw >> 16u) & 0xfu;
+            uint std_out_q = ((code & 0xffffu) != 0u) ? ((code >> 16u) & 0xfu) : 0u;
+            uint scan_off = payload_offset;
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                uint in_planes = in_q + ((raw >> (2u * sub)) & 0x3u);
+                if (in_planes != 0u) {
+                    uint std_planes = (in_planes > q) ? (in_planes - q) : 0u;
+                    uint sum_hi = 0u;
+                    for (uint j = 0u; j < std_planes; ++j) {
+                        sum_hi |= uint(payload.data[scan_off + 2u + j]);
+                    }
+                    uint zero_mask = (~sum_hi) & 0xffu;
+                    uint promo = 0u;
+                    if (zero_mask != 0u) {
+                        if (q == 1u) {
+                            promo = zero_mask
+                                  & read_payload_bitplane(scan_off, in_planes, 0u)
+                                  & uint(payload.data[scan_off + 1u]);
+                        } else if (q == 2u) {
+                            promo = zero_mask
+                                  & read_payload_bitplane(scan_off, in_planes, 1u)
+                                  & read_payload_bitplane(scan_off, in_planes, 0u)
+                                  & uint(payload.data[scan_off + 1u]);
+                        } else {
+                            promo = zero_mask
+                                  & read_payload_bitplane(scan_off, in_planes, q - 1u)
+                                  & read_payload_bitplane(scan_off, in_planes, q - 2u)
+                                  & read_payload_bitplane(scan_off, in_planes, q - 3u);
+                        }
+                    }
+                    if (promo != 0u) {
+                        if (sub < 4u) {
+                            promo_lo |= promo << (8u * sub);
+                        } else {
+                            promo_hi |= promo << (8u * (sub - 4u));
+                        }
+                        if (std_out_q == 0u && std_planes == 0u) {
+                            code |= (1u << (2u * sub)) | (raw & 0xf00000u);
+                        }
+                    }
+                    scan_off += in_planes + 2u;
+                }
+            }
+        }
         slot_live = (code & 0xffffu) != 0u ? 1u : 0u;
         qscale = (code >> 16u) & 0xffu;
         uint out_q = slot_live != 0u ? ((code >> 16u) & 0xfu) : 0u;
@@ -313,7 +372,7 @@ void main() {
             uint tdc_flag = (is_tdc_frame != 0u && mode == 1u) ? (1u << 31u) : 0u;
             bitstream32.data[base] = vote | (words << 16u) | (sequence << 28u);
             bitstream32.data[base + 1u] =
-                modify_quant_code(base_codes.codes[block_index], q)
+                modify_quant_code(base_code, q)
                 | ((block_index & 0x007fffffu) << 8u)
                 | tdc_flag;
             // 块尾补齐到 32 位字的填充字节必须写零：字节直写不会自动补零，
@@ -335,17 +394,29 @@ void main() {
         uint in_off = payload_offset;
         uint out_off = group_base + plane_off + plane_start;
         // 顺序遍历本 8x8 槽位内的 8 个 4x2 子块：只拷贝最高的 out_planes 个位平面，
-        // 同时逐字节按位或出非零掩码 `sum`（任意保留位平面为 1 则该系数未被量化归零，需要写出符号位）。
+        // 若启用了 7/8 缩窄死区则在 LSB 平面并入 promo 提升位，同时累计非零掩码 `sum`。
         for (uint sub = 0u; sub < 8u; ++sub) {
             uint in_planes = in_q + ((raw >> (2u * sub)) & 0x3u);
             uint out_planes = out_q + ((code >> (2u * sub)) & 0x3u);
             if (out_planes != 0u) {
                 uint sign_byte = uint(payload.data[in_off]);
-                uint sum = 0u;
-                for (uint j = 0u; j < out_planes; ++j) {
-                    uint8_t byte = payload.data[in_off + 1u + j];
-                    sum |= uint(byte);
-                    bitstream8.data[out_off + j] = byte;
+                uint promo = (sub < 4u)
+                    ? ((promo_lo >> (8u * sub)) & 0xffu)
+                    : ((promo_hi >> (8u * (sub - 4u))) & 0xffu);
+                uint std_planes = (in_planes > q) ? (in_planes - q) : 0u;
+                uint sum = promo;
+                if (std_planes != 0u) {
+                    for (uint j = 0u; j < out_planes - 1u; ++j) {
+                        uint8_t byte = payload.data[in_off + 2u + j];
+                        sum |= uint(byte);
+                        bitstream8.data[out_off + j] = byte;
+                    }
+                    uint last_b = uint(payload.data[in_off + 2u + (out_planes - 1u)]) | promo;
+                    sum |= last_b;
+                    bitstream8.data[out_off + (out_planes - 1u)] = uint8_t(last_b);
+                } else {
+                    // 仅由 7/8 缩窄死区新激活的子块（必为 out_q == 0, out_planes == 1）。
+                    bitstream8.data[out_off] = uint8_t(promo);
                 }
                 if (sub < 4u) {
                     slot_signs_lo |= sign_byte << (8u * sub);
@@ -357,7 +428,7 @@ void main() {
                 out_off += out_planes;
             }
             if (in_planes != 0u) {
-                in_off += in_planes + 1u;
+                in_off += in_planes + 2u;
             }
         }
 

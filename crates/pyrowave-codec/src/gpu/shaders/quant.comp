@@ -114,6 +114,9 @@ layout(push_constant) uniform Registers {
     float mask_min;        // 强纹理对比度掩蔽下限（L1=0.35，其余 1.0）
     float mask_thresh;     // 强纹理活动度半衰阈值（8.0）
     float edge_boost;      // 孤立锐边消振铃提权上限（L0=2.5，L1=1.5）
+    float recon_bias_m1;   // m == 1 时的重建偏置（LL=0.5，细节带=0.25）
+    float recon_bias_hi;   // m >= 2 时的重建偏置（LL=0.5，细节带=0.45）
+    uint narrow_deadzone;  // 非零表示高频细节带启用 7/8（0.875）零进位缩窄死区
 } pc;
 
 // 8-lane 确定性二叉树浮点归约：((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))，与 CPU `block.rs` 顺序一致。
@@ -277,10 +280,25 @@ void main() {
     av0 = abs(v0);
     av1 = abs(v1);
 
-    // 3) 死区量化（dead-zone）：对缩放后的绝对值向零截断 `trunc(|v|)`，(-1, 1) 区间全部归零，
-    //    再统计子块峰值 `sub_max` 与 8x8 槽位峰值 `max_mag`。
-    uvec4 m0 = uvec4(trunc(min(av0, vec4(4294967040.0))));
-    uvec4 m1 = uvec4(trunc(min(av1, vec4(4294967040.0))));
+    // 3) 死区量化：LL 子带采用双倍硬死区 `trunc(|v|)`；高频细节带采用 7/8（0.875）零进位缩窄死区，
+    //    并记录 1-bit/系数的低档位（q = 1 / 2）提升标记 `promo0 / promo1`（q >= 3 仅凭 m0 即可精确判定）。
+    bool narrow = pc.narrow_deadzone != 0u;
+    uvec4 raw0 = uvec4(trunc(min(av0, vec4(4294967040.0))));
+    uvec4 raw1 = uvec4(trunc(min(av1, vec4(4294967040.0))));
+    uvec4 m0 = raw0;
+    uvec4 m1 = raw1;
+    uvec4 promo0 = uvec4(0u);
+    uvec4 promo1 = uvec4(0u);
+    if (narrow) {
+        uvec4 q0_p0 = uvec4(equal(raw0, uvec4(0u))) & uvec4(greaterThanEqual(av0, vec4(0.875)));
+        uvec4 q0_p1 = uvec4(equal(raw1, uvec4(0u))) & uvec4(greaterThanEqual(av1, vec4(0.875)));
+        m0 = raw0 | q0_p0;
+        m1 = raw1 | q0_p1;
+        promo0 = (uvec4(equal(raw0, uvec4(1u))) & uvec4(greaterThanEqual(av0, vec4(1.75))))
+               | (uvec4(equal(raw0, uvec4(3u))) & uvec4(greaterThanEqual(av0, vec4(3.5))));
+        promo1 = (uvec4(equal(raw1, uvec4(1u))) & uvec4(greaterThanEqual(av1, vec4(1.75))))
+               | (uvec4(equal(raw1, uvec4(3u))) & uvec4(greaterThanEqual(av1, vec4(3.5))));
+    }
     uvec4 um4 = max(m0, m1);
     uvec2 um2 = max(um4.xy, um4.zw);
     uint sub_max = max(um2.x, um2.y);
@@ -331,7 +349,8 @@ void main() {
     uint code_word = (quality << 16u) | ((scale_code & 0xfu) << 20u) | packed_fields;
 
     uint planes = active_slot ? (quality + plane_code) : 0u;
-    uint sub_bytes = planes != 0u ? (planes + 1u) : 0u;
+    // 每个非空子块在 payload 中占 1 字节符号 + 1 字节低档位提升标记 + `planes` 字节位平面。
+    uint sub_bytes = planes != 0u ? (planes + 2u) : 0u;
     // 8-lane 簇内 inclusive 前缀和算出本 4x2 子块在当前 8x8 槽位 payload 中的局部字节偏移 `local_off`。
     uint scan = sub_bytes;
     for (uint i = 1u; i < 8u; i <<= 1u) {
@@ -356,65 +375,144 @@ void main() {
         return;
     }
 
-    // 5) 写出 q=0 元数据与码率成本（q=0 的平面字节数即 planes，无需额外循环；cost = 8*平面字节 + 非零符号位数）。
+    // 5) 准备 q=0 元数据与码率成本（words[0] 需等确定最终 num_planes 后写回）。
     uint sign_bits0 = uint(m0.x != 0u) + uint(m0.y != 0u) + uint(m0.z != 0u) + uint(m0.w != 0u)
                     + uint(m1.x != 0u) + uint(m1.y != 0u) + uint(m1.z != 0u) + uint(m1.w != 0u);
     uint total0 = subgroupClusteredAdd(planes | (sign_bits0 << 16u), SUB);
-    uint num_planes = min(msb + 1u, 255u);
+    uint cost0 = (total0 & 0xffffu) * 8u + (total0 >> 16u);
     if (sub == 0u) {
         slot_meta.meta[out_index] = SlotMeta(code_word, slot_base);
-        uint pb0 = total0 & 0xffffu;
-        uint sb0 = total0 >> 16u;
-        slot_stats.stats[out_index].words[0] = (num_planes << 16u) | (pb0 * 8u + sb0);
     }
 
-    // 6) 融合循环计算 q = 1..qmax 的码率成本与重建失真：
-    //    - 右移 `m >> q` 等价于步长放大 2^q，重建值按非零中点 `(qm + 0.5) * 2^q`（与 dequant 一致），零值保持 0；
-    //    - 将量化域平方误差乘以 `rdo_scale / (quant_resolution * quant_scale)^2` 还原至加权原信号域，
-    //      打包为 fp16 写入 words[q] 高 16 位，低 16 位存 bit 成本（8*plane_bytes + sign_bits）。
+    // 6) 融合循环计算 q = 1..qmax 的码率成本与重建失真（与 CPU `block.rs` 逐 ULP 对齐）。
     float overall = pc.quant_resolution * quant_scale;
     float inv_quant = overall > 0.0 ? 1.0 / overall : 0.0;
     float factor = (pc.rdo_scale * spatial_mult) * inv_quant * inv_quant;
 
-    uint qmax = min(msb, 15u);
-    for (uint q = 1u; q <= qmax; ++q) {
-        uvec4 qm0 = m0 >> q;
-        uvec4 qm1 = m1 >> q;
-        bvec4 nz0 = notEqual(qm0, uvec4(0u));
-        bvec4 nz1 = notEqual(qm1, uvec4(0u));
-        uint sign_bits = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
-                       + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
-
-        float scale_q = exp2(float(q));
-        vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + 0.5) * scale_q, nz0);
-        vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + 0.5) * scale_q, nz1);
-        vec4 err0 = av0 - rec0;
-        vec4 err1 = av1 - rec1;
-        vec4 sq0 = err0 * err0;
-        vec4 sq1 = err1 * err1;
-        float lane_err = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
-
-        // 统计右移 q 位后本 4x2 子块剩余需要编码的位平面字节数（与 quantize_code_word 规则严格一致）。
-        uint b4 = sub_max >> q;
-        int msb_shift = int(msb) - int(q);
-        uint early = b4 > 0u ? 1u : 0u;
-        if (msb_shift >= 3) {
-            uint sub_quality = uint(msb_shift - 2);
-            early = sub_quality + 1u;
-            b4 >>= sub_quality;
-        }
-        if (b4 > 0u) {
-            early += uint(findMSB(b4)) + 1u;
-        }
-        uint plane_bytes = early > 0u ? early - 1u : 0u;
-
-        uint total_c = subgroupClusteredAdd(plane_bytes | (sign_bits << 16u), SUB);
-        float total_d = cluster_add8f(lane_err);
+    uint num_planes = min(msb + 1u, 255u);
+    if (!narrow) {
         if (sub == 0u) {
-            uint pb = total_c & 0xffffu;
-            uint sb = total_c >> 16u;
-            uint d_hi = packHalf2x16(vec2(0.0, min(total_d * factor, 60000.0)));
-            slot_stats.stats[out_index].words[q] = d_hi | (pb * 8u + sb);
+            slot_stats.stats[out_index].words[0] = (num_planes << 16u) | cost0;
+        }
+        uint qmax = min(msb, 15u);
+        for (uint q = 1u; q <= qmax; ++q) {
+            uvec4 qm0 = m0 >> q;
+            uvec4 qm1 = m1 >> q;
+            bvec4 nz0 = notEqual(qm0, uvec4(0u));
+            bvec4 nz1 = notEqual(qm1, uvec4(0u));
+            uint sign_bits = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
+                           + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+
+            float scale_q = exp2(float(q));
+            vec4 bias0 = mix(vec4(pc.recon_bias_hi), vec4(pc.recon_bias_m1), equal(qm0, uvec4(1u)));
+            vec4 bias1 = mix(vec4(pc.recon_bias_hi), vec4(pc.recon_bias_m1), equal(qm1, uvec4(1u)));
+            vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + bias0) * scale_q, nz0);
+            vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + bias1) * scale_q, nz1);
+            vec4 err0 = av0 - rec0;
+            vec4 err1 = av1 - rec1;
+            vec4 sq0 = err0 * err0;
+            vec4 sq1 = err1 * err1;
+            float lane_err = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
+
+            uint b4 = sub_max >> q;
+            int msb_shift = int(msb) - int(q);
+            uint early = b4 > 0u ? 1u : 0u;
+            if (msb_shift >= 3) {
+                uint sub_quality = uint(msb_shift - 2);
+                early = sub_quality + 1u;
+                b4 >>= sub_quality;
+            }
+            if (b4 > 0u) {
+                early += uint(findMSB(b4)) + 1u;
+            }
+            uint plane_bytes = early > 0u ? early - 1u : 0u;
+
+            uint total_c = subgroupClusteredAdd(plane_bytes | (sign_bits << 16u), SUB);
+            float total_d = cluster_add8f(lane_err);
+            if (sub == 0u) {
+                uint pb = total_c & 0xffffu;
+                uint sb = total_c >> 16u;
+                uint d_hi = packHalf2x16(vec2(0.0, min(total_d * factor, 60000.0)));
+                slot_stats.stats[out_index].words[q] = d_hi | (pb * 8u + sb);
+            }
+        }
+    } else {
+        uint q_check = min(msb + 1u, 15u);
+        uint last_nonzero_q = 0u;
+        for (uint q = 1u; q <= q_check; ++q) {
+            uvec4 base0 = m0 >> q;
+            uvec4 base1 = m1 >> q;
+            uvec4 p0;
+            uvec4 p1;
+            if (q == 1u) {
+                p0 = uvec4(equal(m0, uvec4(1u))) & promo0;
+                p1 = uvec4(equal(m1, uvec4(1u))) & promo1;
+            } else if (q == 2u) {
+                p0 = uvec4(equal(m0, uvec4(3u))) & promo0;
+                p1 = uvec4(equal(m1, uvec4(3u))) & promo1;
+            } else {
+                uint thr = 7u << (q - 3u);
+                p0 = uvec4(equal(base0, uvec4(0u))) & uvec4(greaterThanEqual(m0, uvec4(thr)));
+                p1 = uvec4(equal(base1, uvec4(0u))) & uvec4(greaterThanEqual(m1, uvec4(thr)));
+            }
+            uvec4 qm0 = base0 | p0;
+            uvec4 qm1 = base1 | p1;
+            uvec4 qm4 = max(qm0, qm1);
+            uvec2 qm2 = max(qm4.xy, qm4.zw);
+            uint sub_max_q = max(qm2.x, qm2.y);
+            uint max_q = subgroupClusteredMax(sub_max_q, SUB);
+            if (max_q == 0u) {
+                break;
+            }
+            last_nonzero_q = q;
+
+            bvec4 nz0 = notEqual(qm0, uvec4(0u));
+            bvec4 nz1 = notEqual(qm1, uvec4(0u));
+            uint sign_bits = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
+                           + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+
+            float scale_q = exp2(float(q));
+            vec4 bias0 = mix(vec4(pc.recon_bias_hi), vec4(pc.recon_bias_m1), equal(qm0, uvec4(1u)));
+            vec4 bias1 = mix(vec4(pc.recon_bias_hi), vec4(pc.recon_bias_m1), equal(qm1, uvec4(1u)));
+            vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + bias0) * scale_q, nz0);
+            vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + bias1) * scale_q, nz1);
+            vec4 err0 = av0 - rec0;
+            vec4 err1 = av1 - rec1;
+            vec4 sq0 = err0 * err0;
+            vec4 sq1 = err1 * err1;
+            float lane_err = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
+
+            uint msb_q = uint(findMSB(max_q));
+            uint b4 = sub_max_q;
+            uint early = b4 > 0u ? 1u : 0u;
+            if (msb_q >= 3u) {
+                uint sub_quality = msb_q - 2u;
+                early = sub_quality + 1u;
+                b4 >>= sub_quality;
+            }
+            if (b4 > 0u) {
+                early += uint(findMSB(b4)) + 1u;
+            }
+            uint plane_bytes = early > 0u ? early - 1u : 0u;
+
+            uint total_c = subgroupClusteredAdd(plane_bytes | (sign_bits << 16u), SUB);
+            float total_d = cluster_add8f(lane_err);
+            if (sub == 0u) {
+                uint pb = total_c & 0xffffu;
+                uint sb = total_c >> 16u;
+                uint d_hi = packHalf2x16(vec2(0.0, min(total_d * factor, 60000.0)));
+                slot_stats.stats[out_index].words[q] = d_hi | (pb * 8u + sb);
+            }
+        }
+        if (msb + 1u >= 16u) {
+            uint q_ext = msb + 1u;
+            bool has_ext = max_mag >= (7u << (q_ext - 3u));
+            num_planes = min(has_ext ? (msb + 2u) : (msb + 1u), 255u);
+        } else {
+            num_planes = last_nonzero_q + 1u;
+        }
+        if (sub == 0u) {
+            slot_stats.stats[out_index].words[0] = (num_planes << 16u) | cost0;
         }
     }
 
@@ -430,13 +528,17 @@ void main() {
         }
     }
 
-    // 8) 写出 q=0 的符号字节与 MSB→LSB 位平面到 payload 暂存区，供后续 pack.comp 按最终 RDO 选定的 q 截取高位平面。
+    // 8) 写出 q=0 的符号字节、低档位提升标记字节与 MSB→LSB 位平面到 payload 暂存区。
     if (planes != 0u) {
         uvec4 s0 = uvec4(lessThan(v0, vec4(0.0))) << uvec4(0u, 1u, 2u, 3u);
         uvec4 s1 = uvec4(lessThan(v1, vec4(0.0))) << uvec4(4u, 5u, 6u, 7u);
         uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+        uvec4 p0 = promo0 << uvec4(0u, 1u, 2u, 3u);
+        uvec4 p1 = promo1 << uvec4(4u, 5u, 6u, 7u);
+        uint pb_promo = p0.x | p0.y | p0.z | p0.w | p1.x | p1.y | p1.z | p1.w;
         uint dst = slot_base + local_off;
         payload.data[dst++] = uint8_t(s);
+        payload.data[dst++] = uint8_t(pb_promo);
         for (int p = int(planes) - 1; p >= 0; --p) {
             uvec4 b0 = ((m0 >> uint(p)) & 1u) << uvec4(0u, 1u, 2u, 3u);
             uvec4 b1 = ((m1 >> uint(p)) & 1u) << uvec4(4u, 5u, 6u, 7u);

@@ -52,8 +52,8 @@ use crate::error::{Error, Result};
 use crate::format::{VideoInfo, YcbcrFrame};
 use crate::geometry::{BandLayout, Geometry};
 use crate::quant::block::{
-    has_avx2, quantize_block_compact_into, quantize_block_strided_compact_into, CompactQuantBlock,
-    QuantizedBlock,
+    code_word_from_subblock_max, has_avx2, quantize_block_compact_into,
+    quantize_block_strided_compact_into, BandQuantParams, CompactQuantBlock, QuantizedBlock,
 };
 use crate::quant::csf;
 use crate::quant::scale::{
@@ -1453,6 +1453,7 @@ fn quantize_band_tdc_into(
         csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
             * (1.0 / 256.0);
     let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+    let qparams = BandQuantParams::for_band(band.band);
 
     let start = band.block32_start as usize;
     let count = band.block32_count as usize;
@@ -1528,6 +1529,7 @@ fn quantize_band_tdc_into(
                             &coeffs,
                             quant_resolution,
                             slot_rdo_scale,
+                            qparams,
                             use_avx2,
                             &mut slots[slot],
                         );
@@ -1557,6 +1559,7 @@ fn quantize_band_tdc_into(
                                     pw,
                                     quant_resolution,
                                     slot_rdo_scale,
+                                    qparams,
                                     use_avx2,
                                     &mut slots[slot],
                                 );
@@ -1577,6 +1580,7 @@ fn quantize_band_tdc_into(
                                 &coeffs,
                                 quant_resolution,
                                 slot_rdo_scale,
+                                qparams,
                                 use_avx2,
                                 &mut slots[slot],
                             );
@@ -1624,6 +1628,7 @@ fn quantize_band_into(
         csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
             * (1.0 / 256.0);
     let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+    let qparams = BandQuantParams::for_band(band.band);
 
     // 该子带在全局 blocks32 数组中的切片。
     let start = band.block32_start as usize;
@@ -1664,6 +1669,7 @@ fn quantize_band_into(
                                 pw,
                                 quant_resolution,
                                 slot_rdo_scale,
+                                qparams,
                                 use_avx2,
                                 &mut slots[slot],
                             );
@@ -1685,6 +1691,7 @@ fn quantize_band_into(
                             &coeffs,
                             quant_resolution,
                             slot_rdo_scale,
+                            qparams,
                             use_avx2,
                             &mut slots[slot],
                         );
@@ -1852,6 +1859,8 @@ fn prepare_pack_metas_with_ws(
             continue;
         }
         let base = block_index * 16;
+        let bl = &geometry.bands[geometry.blocks32[block_index].band as usize];
+        let qparams = BandQuantParams::for_band(bl.band);
         let mut ballot = 0u16;
         let mut active_codes = [0u32; 16];
         let mut active_slots = [0u8; 16];
@@ -1864,7 +1873,22 @@ fn prepare_pack_metas_with_ws(
             if block.code_word == 0 {
                 continue;
             }
-            let code_word = quantize_code_word(block.code_word, q);
+            let code_word = if !qparams.narrow_deadzone || q == 0 {
+                quantize_code_word(block.code_word, q)
+            } else {
+                let mut sub_max = [0u32; 8];
+                for s in 0..8usize {
+                    let sb = s * 8;
+                    let mut sm = 0u32;
+                    for k in 0..8usize {
+                        let promo = ((block.promote_low >> (sb + k)) & 1) != 0;
+                        sm = sm.max(qparams.quantize_mag(block.magnitude_at(sb + k), promo, q));
+                    }
+                    sub_max[s] = sm;
+                }
+                let scale_code = ((block.code_word >> 20) & 0xf) as u8;
+                code_word_from_subblock_max(&sub_max, scale_code)
+            };
             // 低 16 位控制字归零表示截断后所有 4x2 子块均无剩余位平面。
             if code_word & 0xffff == 0 {
                 continue;
@@ -1991,6 +2015,7 @@ fn update_cpu_ref_with_ws(
         }
 
         let base_code = base_quant_code(band_layout.level, band_layout.component, band_layout.band);
+        let qparams = BandQuantParams::for_band(band_layout.band);
         let block_scale = decode_quant(modify_quant_code(base_code, meta.q));
         let base_slot = bi * 16;
         let q = meta.q;
@@ -2016,7 +2041,8 @@ fn update_cpu_ref_with_ws(
                 let sub_y = sy0 + 2 * (subblock & 3);
                 let sb_off = subblock * 8;
                 for k in 0..8usize {
-                    let mag = block.magnitude_at(sb_off + k) >> q;
+                    let promo = ((block.promote_low >> (sb_off + k)) & 1) != 0;
+                    let mag = qparams.quantize_mag(block.magnitude_at(sb_off + k), promo, q);
                     if mag == 0 {
                         continue;
                     }
@@ -2026,7 +2052,7 @@ fn update_cpu_ref_with_ws(
                         continue;
                     }
                     let negative = ((block.signs >> (sb_off + k)) & 1) != 0;
-                    let signed = (mag as f32 + 0.5) * scale;
+                    let signed = qparams.reconstruct_abs(mag, scale);
                     let val = if negative { -signed } else { signed };
                     let idx = py * bw + px;
                     if meta.is_tdc {
@@ -2191,6 +2217,8 @@ mod avx2_pack {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn pack_planes_and_nz_avx2(
         magnitudes: &[u16; 64],
+        promote_low: u64,
+        narrow_deadzone: bool,
         code_word: u32,
         q: u32,
         mut dst: *mut u8,
@@ -2198,6 +2226,14 @@ mod avx2_pack {
         let q_bits = (code_word >> 16) & 0xf;
         let vq = _mm_cvtsi32_si128(q as i32);
         let vzero = _mm256_setzero_si256();
+        let vone = _mm256_set1_epi32(1);
+        let vthree = _mm256_set1_epi32(3);
+        let vthr = if narrow_deadzone && q >= 3 {
+            _mm256_set1_epi32((7u32 << (q - 3)) as i32)
+        } else {
+            vzero
+        };
+        let vbit_mask = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
         let mp = magnitudes.as_ptr();
         let mut nz_mask64 = 0u64;
 
@@ -2207,7 +2243,34 @@ mod avx2_pack {
                 continue;
             }
             let raw16 = _mm_loadu_si128(mp.add(subblock * 8) as *const __m128i);
-            let shifted = _mm256_srl_epi32(_mm256_cvtepu16_epi32(raw16), vq);
+            let raw32 = _mm256_cvtepu16_epi32(raw16);
+            let mut shifted = _mm256_srl_epi32(raw32, vq);
+            if narrow_deadzone && q > 0 {
+                let promo_mask = match q {
+                    1 => {
+                        let pbyte = ((promote_low >> (subblock * 8)) & 0xff) as i32;
+                        let vp = _mm256_cmpeq_epi32(
+                            _mm256_and_si256(_mm256_set1_epi32(pbyte), vbit_mask),
+                            vbit_mask,
+                        );
+                        _mm256_and_si256(_mm256_cmpeq_epi32(raw32, vone), vp)
+                    }
+                    2 => {
+                        let pbyte = ((promote_low >> (subblock * 8)) & 0xff) as i32;
+                        let vp = _mm256_cmpeq_epi32(
+                            _mm256_and_si256(_mm256_set1_epi32(pbyte), vbit_mask),
+                            vbit_mask,
+                        );
+                        _mm256_and_si256(_mm256_cmpeq_epi32(raw32, vthree), vp)
+                    }
+                    _ => {
+                        let is_zero_base = _mm256_cmpeq_epi32(shifted, vzero);
+                        let ge_thr = _mm256_cmpeq_epi32(_mm256_min_epu32(raw32, vthr), vthr);
+                        _mm256_and_si256(is_zero_base, ge_thr)
+                    }
+                };
+                shifted = _mm256_or_si256(shifted, _mm256_and_si256(promo_mask, vone));
+            }
             let is_zero = _mm256_cmpeq_epi32(shifted, vzero);
             let nz8 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(is_zero))) & 0xff) as u64;
             nz_mask64 |= nz8 << (subblock * 8);
@@ -2332,6 +2395,7 @@ fn write_block_into_slice(
     let mut nz_masks = [0u64; 16];
     let mut signs_arr = [0u64; 16];
 
+    let qparams = BandQuantParams::for_band(band.band);
     for i in 0..num_active {
         let code_word = meta.active_codes[i];
         let block = &blocks[base + meta.active_slots[i] as usize];
@@ -2343,6 +2407,8 @@ fn write_block_into_slice(
             let (next_ptr, nz_mask) = unsafe {
                 avx2_pack::pack_planes_and_nz_avx2(
                     &block.magnitudes,
+                    block.promote_low,
+                    qparams.narrow_deadzone,
                     code_word,
                     q,
                     dst.as_mut_ptr().add(pos),
@@ -2362,29 +2428,30 @@ fn write_block_into_slice(
             if planes == 0 {
                 continue;
             }
+            let sb = subblock * 8;
+            let pbyte = (block.promote_low >> sb) as u8;
             let (m0, m1, m2, m3, m4, m5, m6, m7) = if block.has_hi_mag == 0 {
-                let mags = &block.magnitudes[subblock * 8..subblock * 8 + 8];
+                let mags = &block.magnitudes[sb..sb + 8];
                 (
-                    (mags[0] as u32) >> q,
-                    (mags[1] as u32) >> q,
-                    (mags[2] as u32) >> q,
-                    (mags[3] as u32) >> q,
-                    (mags[4] as u32) >> q,
-                    (mags[5] as u32) >> q,
-                    (mags[6] as u32) >> q,
-                    (mags[7] as u32) >> q,
+                    qparams.quantize_mag(mags[0] as u32, (pbyte & 1) != 0, q),
+                    qparams.quantize_mag(mags[1] as u32, (pbyte & 2) != 0, q),
+                    qparams.quantize_mag(mags[2] as u32, (pbyte & 4) != 0, q),
+                    qparams.quantize_mag(mags[3] as u32, (pbyte & 8) != 0, q),
+                    qparams.quantize_mag(mags[4] as u32, (pbyte & 16) != 0, q),
+                    qparams.quantize_mag(mags[5] as u32, (pbyte & 32) != 0, q),
+                    qparams.quantize_mag(mags[6] as u32, (pbyte & 64) != 0, q),
+                    qparams.quantize_mag(mags[7] as u32, (pbyte & 128) != 0, q),
                 )
             } else {
-                let sb = subblock * 8;
                 (
-                    block.magnitude_at(sb) >> q,
-                    block.magnitude_at(sb + 1) >> q,
-                    block.magnitude_at(sb + 2) >> q,
-                    block.magnitude_at(sb + 3) >> q,
-                    block.magnitude_at(sb + 4) >> q,
-                    block.magnitude_at(sb + 5) >> q,
-                    block.magnitude_at(sb + 6) >> q,
-                    block.magnitude_at(sb + 7) >> q,
+                    qparams.quantize_mag(block.magnitude_at(sb), (pbyte & 1) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 1), (pbyte & 2) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 2), (pbyte & 4) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 3), (pbyte & 8) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 4), (pbyte & 16) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 5), (pbyte & 32) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 6), (pbyte & 64) != 0, q),
+                    qparams.quantize_mag(block.magnitude_at(sb + 7), (pbyte & 128) != 0, q),
                 )
             };
             let nz8 = (u64::from(m0 != 0))

@@ -64,6 +64,8 @@ layout(push_constant) uniform Registers {
     uint block32_start; // 当前子带在全帧线性 32x32 块索引中的起始编号
     uint blocks_x_32;   // 当前子带横向 32x32 块数
     uint block_count;   // 全帧 32x32 块总数（offsets[block_count] 存码流总字节数）
+    float recon_bias_m1;// m == 1 时的重建偏置（LL=0.5，高频细节带=0.25）
+    float recon_bias_hi;// m >= 2 时的重建偏置（LL=0.5，高频细节带=0.45）
 } pc;
 
 // 工作组共享缓存：供前 16 线程解包块级头信息后广播给全部 128 线程，并做跨子组符号位前缀和。
@@ -250,12 +252,14 @@ void main() {
                 }
             }
 
-            // 死区零值保持 0.0，非零整数幅值按区间中点 (m + 0.5) 乘以总步长重建。
+            // 死区零值保持 0.0，非零整数幅值按子带分档质心 (m + bias) 乘以总步长重建。
             float scale = base_quant * decode_quant_scale(qs >> 4u);
             bvec4 nz0 = notEqual(m_lo, uvec4(0u));
             bvec4 nz1 = notEqual(m_hi, uvec4(0u));
-            v0 = mix(vec4(0.0), (vec4(m_lo) + 0.5) * scale, nz0);
-            v1 = mix(vec4(0.0), (vec4(m_hi) + 0.5) * scale, nz1);
+            vec4 bias0 = mix(vec4(pc.recon_bias_hi), vec4(pc.recon_bias_m1), equal(m_lo, uvec4(1u)));
+            vec4 bias1 = mix(vec4(pc.recon_bias_hi), vec4(pc.recon_bias_m1), equal(m_hi, uvec4(1u)));
+            v0 = mix(vec4(0.0), (vec4(m_lo) + bias0) * scale, nz0);
+            v1 = mix(vec4(0.0), (vec4(m_hi) + bias1) * scale, nz1);
             significant_count = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
                               + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
         }

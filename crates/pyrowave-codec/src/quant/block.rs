@@ -21,6 +21,166 @@
 
 use crate::quant::scale::{block_adaptive_scale, decode_quant_scale, floor_log2_u32};
 
+/// 单个子带的死区量化与反量化重建参数。
+///
+/// - **LL 子带（`band == 0`）**：系数在量化区间内近似均匀分布，保持双倍死区（`z = 1.0`）
+///   与区间中点重建（`p = 0.50`），避免平滑灰阶出现 DC 漂移；
+/// - **高频细节子带（`band != 0`，HL / LH / HH）**：系数服从重尾广义高斯/拉普拉斯分布，
+///   采用 7/8（`z = 0.875`）零进位缩窄死区阈值配合分档质心重建（`m == 1` 取 `p1 = 0.25`，
+///   `m >= 2` 取 `p+ = 0.45`），将死区跳变悬崖从 `0 ↔ 1.50 Δ_q` 压低至 `0 ↔ 1.25 Δ_q`，
+///   抑制边缘吉布斯振铃过冲与运动时域闪烁，且高位平面零进位。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandQuantParams {
+    /// 是否启用 7/8（0.875）零进位缩窄死区阈值。
+    pub narrow_deadzone: bool,
+    /// `m == 1` 时的重建偏置 `p1`（重建值为 `(1 + p1) * scale`）。
+    pub recon_bias_m1: f32,
+    /// `m >= 2` 时的重建偏置 `p+`（重建值为 `(m + p+) * scale`）。
+    pub recon_bias_hi: f32,
+}
+
+impl BandQuantParams {
+    /// LL 子带（`band == 0`）参数：双倍硬死区 `z = 1.0` + 中点重建 `p = 0.50`。
+    pub const LL: Self = Self {
+        narrow_deadzone: false,
+        recon_bias_m1: 0.5,
+        recon_bias_hi: 0.5,
+    };
+
+    /// 高频细节子带（`band != 0`）参数：零进位 `z = 0.875` 死区 + 分档质心 `(0.25, 0.45)`。
+    pub const DETAIL: Self = Self {
+        narrow_deadzone: true,
+        recon_bias_m1: 0.25,
+        recon_bias_hi: 0.45,
+    };
+
+    /// 根据子带号（`0 = LL`，`1..=3 = HL/LH/HH`）返回对应的量化/反量化参数。
+    #[inline]
+    pub const fn for_band(band: usize) -> Self {
+        if band == 0 {
+            Self::LL
+        } else {
+            Self::DETAIL
+        }
+    }
+
+    /// 死区空块早退阈值（LL 为 `1.0`，细节带为 `0.875`）。
+    #[inline]
+    pub const fn deadzone_threshold(self) -> f32 {
+        if self.narrow_deadzone {
+            0.875
+        } else {
+            1.0
+        }
+    }
+
+    /// 计算 `q = 0` 存储幅值与低档位（`q = 1 / 2`）提升标记位。
+    ///
+    /// 在 `narrow_deadzone == true` 下：
+    /// - `|v| ∈ [0.875, 1.0)` 提升为 `m0 = 1` 且 `promote_low = false`；
+    /// - `|v| ∈ [1.75, 2.0)` 保持 `m0 = 1` 且 `promote_low = true`（供 `q = 1` 精确判定）；
+    /// - `|v| ∈ [3.5, 4.0)` 保持 `m0 = 3` 且 `promote_low = true`（供 `q = 2` 精确判定）；
+    /// - `q >= 3` 时 `0.875 * 2^q = 7 * 2^(q-3)` 为精确整数，仅凭 `m0` 即可精确判定。
+    #[inline]
+    pub fn quantize_q0(self, abs_val: f32) -> (u32, bool) {
+        let raw = abs_val.min(4_294_967_040.0).trunc() as u32;
+        if !self.narrow_deadzone {
+            return (raw, false);
+        }
+        if raw == 0 {
+            (u32::from(abs_val >= 0.875), false)
+        } else {
+            let promote = (raw == 1 && abs_val >= 1.75) || (raw == 3 && abs_val >= 3.5);
+            (raw, promote)
+        }
+    }
+
+    /// 根据 `q = 0` 存储幅值与低档提升标记，精确求截断档位 `q ∈ 0..=15` 下的量化幅值。
+    #[inline]
+    pub fn quantize_mag(self, m0: u32, promote_low: bool, q: u32) -> u32 {
+        if q == 0 {
+            return m0;
+        }
+        let base = m0 >> q;
+        if !self.narrow_deadzone || base != 0 {
+            return base;
+        }
+        match q {
+            1 => u32::from(m0 == 1 && promote_low),
+            2 => u32::from(m0 == 3 && promote_low),
+            _ => u32::from(m0 >= (7u32 << (q - 3))),
+        }
+    }
+
+    /// 按子带分档质心偏置反量化非负整数幅值。
+    #[inline]
+    pub fn reconstruct_abs(self, qmag: u32, scale: f32) -> f32 {
+        if qmag == 0 {
+            return 0.0;
+        }
+        let bias = if qmag == 1 {
+            self.recon_bias_m1
+        } else {
+            self.recon_bias_hi
+        };
+        (qmag as f32 + bias) * scale
+    }
+}
+
+/// 根据某截断档位 `q` 下的 8 个子块实际最大幅值构造 24-bit 控制字（保留原 `scale_code`）。
+#[inline]
+pub(crate) fn code_word_from_subblock_max(sub_max: &[u32; SUBBLOCKS_PER_BLOCK], scale_code: u8) -> u32 {
+    let mut max_mag = 0u32;
+    for &m in sub_max {
+        max_mag = max_mag.max(m);
+    }
+    if max_mag == 0 {
+        return 0;
+    }
+    let msb = floor_log2_u32(max_mag);
+    let quality_planes = msb.saturating_sub(2);
+    let mut cw = (quality_planes << 16) | ((scale_code as u32 & 0xf) << 20);
+    for (s, &sm) in sub_max.iter().enumerate() {
+        let shifted = sm >> quality_planes;
+        let pc = if shifted > 0 {
+            floor_log2_u32(shifted) + 1
+        } else {
+            0
+        };
+        cw |= pc << (2 * s);
+    }
+    cw
+}
+
+/// 计算给定 8 个子块实际最大幅值对应的位平面字节总数。
+#[inline]
+fn plane_bytes_for_sub_max_q(sub_max: &[u32; SUBBLOCKS_PER_BLOCK]) -> u32 {
+    let mut max_mag = 0u32;
+    for &m in sub_max {
+        max_mag = max_mag.max(m);
+    }
+    if max_mag == 0 {
+        return 0;
+    }
+    let msb = floor_log2_u32(max_mag);
+    let has_quality = msb >= 3;
+    let quality = if has_quality { msb - 2 } else { 0 };
+    let mut bytes = 0u32;
+    for &sm in sub_max {
+        let mut b4 = sm;
+        let mut early = u32::from(b4 > 0);
+        if has_quality {
+            early = quality + 1;
+            b4 >>= quality;
+        }
+        if b4 > 0 {
+            early += floor_log2_u32(b4) + 1;
+        }
+        bytes += early.saturating_sub(1);
+    }
+    bytes
+}
+
 /// 每个 8x8 块包含的 4x2 子块数。
 pub const SUBBLOCKS_PER_BLOCK: usize = 8;
 /// 每个 4x2 子块包含的系数数。
@@ -198,6 +358,8 @@ pub(crate) struct CompactQuantBlock {
     pub distortion_f16: [u16; RD_POINTS],
     /// 64 个按 payload 顺序存放的幅值低 16 位。
     pub magnitudes: [u16; 64],
+    /// 细节带 7/8 缩窄死区在低档位（`q = 1 / 2`）的 64-bit 提升位图（每系数 1 bit）。
+    pub promote_low: u64,
     /// 幅值高 2 位（bit 16..17）的 2-bit 紧凑表：每字节打包 4 个系数，仅在 `has_hi_mag != 0` 时有效。
     pub hi_mag: [u8; 16],
 }
@@ -213,6 +375,7 @@ impl Default for CompactQuantBlock {
             cost_bits: [0; RD_POINTS],
             distortion_f16: [0; RD_POINTS],
             magnitudes: [0; 64],
+            promote_low: 0,
             hi_mag: [0; 16],
         }
     }
@@ -271,6 +434,7 @@ pub(crate) fn quantize_block_compact_scalar(
     coeffs: &[f32; 64],
     quant_resolution: f32,
     rdo_distortion_scale: f32,
+    params: BandQuantParams,
     out: &mut CompactQuantBlock,
 ) {
     // 1) 乘频带基础量化分辨率并寻找块最大绝对值。
@@ -282,8 +446,8 @@ pub(crate) fn quantize_block_compact_scalar(
         max_scaled = max_scaled.max(value.abs());
     }
 
-    // 死区空块早退：max_scaled < 1.0 时自适应缩放为 1.0，所有系数向零截断后恒为 0。
-    if !max_scaled.is_finite() || max_scaled < 1.0 {
+    // 死区空块早退：LL 阈值 1.0，细节带 7/8 缩窄死区阈值 0.875。
+    if !max_scaled.is_finite() || max_scaled < params.deadzone_threshold() {
         out.write_empty();
         return;
     }
@@ -297,11 +461,12 @@ pub(crate) fn quantize_block_compact_scalar(
         0.0
     };
 
-    // 3) 按 8 个 4×2 子块（左列 0..3、右列 4..7，子块内偶/奇索引交错两行）重排并截断量化，
-    //    同步统计子块能量、子块最大幅值以及最高有效位直方图。
+    // 3) 按 8 个 4×2 子块（左列 0..3、右列 4..7，子块内偶/奇索引交错两行）重排并量化，
+    //    同步统计子块能量、子块最大幅值、低档位提升位图以及最高有效位直方图。
     let mut abs_payload = [0.0f32; 64];
     let mut mag_u32 = [0u32; 64];
     let mut signs = 0u64;
+    let mut promote_low = 0u64;
     let mut subblock_max = [0u32; SUBBLOCKS_PER_BLOCK];
     let mut sub_energy = [0.0f32; SUBBLOCKS_PER_BLOCK];
     let mut msb_hist = [0u32; RD_POINTS];
@@ -326,11 +491,14 @@ pub(crate) fn quantize_block_compact_scalar(
             abs_payload[dst_base + k] = abs_val;
             energy += abs_val * abs_val;
 
-            let magnitude = abs_val.trunc().min(u32::MAX as f32) as u32;
+            let (magnitude, promo) = params.quantize_q0(abs_val);
             mag_u32[dst_base + k] = magnitude;
             out.magnitudes[dst_base + k] = magnitude as u16;
             if value < 0.0 {
                 signs |= 1u64 << (dst_base + k);
+            }
+            if promo {
+                promote_low |= 1u64 << (dst_base + k);
             }
             if magnitude != 0 {
                 let b = floor_log2_u32(magnitude).min(RD_POINTS as u32 - 1) as usize;
@@ -344,6 +512,7 @@ pub(crate) fn quantize_block_compact_scalar(
     }
 
     out.signs = signs;
+    out.promote_low = promote_low;
     if max_magnitude == 0 {
         out.write_empty();
         return;
@@ -388,62 +557,119 @@ pub(crate) fn quantize_block_compact_scalar(
         code_word |= plane_code << (2 * subblock);
     }
 
-    // 5) 计算 q = 0..=msb 的率失真曲线：8 子块各自累加后再按固定二叉树规约，与 GPU quant.comp 逐 ULP 一致。
+    // 5) 计算 q = 0..15 的率失真曲线：8 子块各自累加后再按固定二叉树规约，与 GPU `quant.comp` 逐 ULP 一致。
     let inv_squared = inv_quant * inv_quant;
     let factor = rdo_distortion_scale * inv_squared;
-    let q_limit = msb.min(RD_POINTS as u32 - 1);
 
     out.cost_bits[0] = (plane_bytes_at(0, msb, &subblock_max) * 8 + msb_hist[0]) as u16;
     out.distortion_f16[0] = 0;
 
-    for q in 1..=q_limit {
-        let qi = q as usize;
-        out.cost_bits[qi] = (plane_bytes_at(q, msb, &subblock_max) * 8 + msb_hist[qi]) as u16;
+    if !params.narrow_deadzone {
+        let q_limit = msb.min(RD_POINTS as u32 - 1);
+        for q in 1..=q_limit {
+            let qi = q as usize;
+            out.cost_bits[qi] = (plane_bytes_at(q, msb, &subblock_max) * 8 + msb_hist[qi]) as u16;
 
-        let scale_q = (1u64 << q) as f32;
-        let mut sub_err = [0.0f32; SUBBLOCKS_PER_BLOCK];
-        for s in 0..SUBBLOCKS_PER_BLOCK {
-            if (subblock_max[s] >> q) == 0 {
-                // 该子块所有系数截断为 0，重建误差平方和即预计算的能量总和。
-                sub_err[s] = sub_energy[s];
-                continue;
+            let scale_q = (1u64 << q) as f32;
+            let mut sub_err = [0.0f32; SUBBLOCKS_PER_BLOCK];
+            for s in 0..SUBBLOCKS_PER_BLOCK {
+                if (subblock_max[s] >> q) == 0 {
+                    sub_err[s] = sub_energy[s];
+                    continue;
+                }
+                let base = s * COEFFS_PER_SUBBLOCK;
+                let abs_s = &abs_payload[base..base + COEFFS_PER_SUBBLOCK];
+                let mag_s = &mag_u32[base..base + COEFFS_PER_SUBBLOCK];
+                let mut lane_sum = 0.0f32;
+                for k in 0..COEFFS_PER_SUBBLOCK {
+                    let qmag = mag_s[k] >> q;
+                    let reconstructed = params.reconstruct_abs(qmag, scale_q);
+                    let error = abs_s[k] - reconstructed;
+                    lane_sum += error * error;
+                }
+                sub_err[s] = lane_sum;
             }
-            let base = s * COEFFS_PER_SUBBLOCK;
-            let abs_s = &abs_payload[base..base + COEFFS_PER_SUBBLOCK];
-            let mag_s = &mag_u32[base..base + COEFFS_PER_SUBBLOCK];
-            let mut lane_sum = 0.0f32;
-            for k in 0..COEFFS_PER_SUBBLOCK {
-                let qmag = mag_s[k] >> q;
-                let reconstructed = if qmag != 0 {
-                    // 解码端死区中点重建：(qmag + 0.5) * 2^q。
-                    (qmag as f32 + 0.5) * scale_q
-                } else {
-                    0.0
-                };
-                let error = abs_s[k] - reconstructed;
-                lane_sum += error * error;
+            let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
+                + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
+            out.distortion_f16[qi] = round_f16_bits((sum * factor).min(60_000.0));
+        }
+
+        let discard_index = (msb + 1) as usize;
+        if discard_index < RD_POINTS {
+            let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
+                + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
+            let discard = round_f16_bits((sum * factor).min(60_000.0));
+            for q in discard_index..RD_POINTS {
+                out.cost_bits[q] = 0;
+                out.distortion_f16[q] = discard;
             }
-            sub_err[s] = lane_sum;
         }
-        let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
-            + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
-        out.distortion_f16[qi] = round_f16_bits((sum * factor).min(60_000.0));
-    }
-
-    // 6) q >= msb + 1 代表整块置零（零码率成本、失真等于整块能量），填充剩余 RD 档位。
-    let discard_index = (msb + 1) as usize;
-    if discard_index < RD_POINTS {
-        let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
-            + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
-        let discard = round_f16_bits((sum * factor).min(60_000.0));
-        for q in discard_index..RD_POINTS {
-            out.cost_bits[q] = 0;
-            out.distortion_f16[q] = discard;
+        out.code_word = code_word;
+        out.num_planes = (msb + 1).min(u8::MAX as u32) as u8;
+    } else {
+        // 7/8 缩窄死区：最远可能延展到 `q = msb + 1`（`q = msb + 2` 必然全零）。
+        let q_max_check = (msb + 1).min(RD_POINTS as u32 - 1);
+        let mut last_nonzero_q = 0u32;
+        for q in 1..=q_max_check {
+            let qi = q as usize;
+            let scale_q = (1u64 << q) as f32;
+            let mut sub_max_q = [0u32; SUBBLOCKS_PER_BLOCK];
+            let mut sub_err = [0.0f32; SUBBLOCKS_PER_BLOCK];
+            let mut sign_bits_q = 0u32;
+            let mut max_q = 0u32;
+            for s in 0..SUBBLOCKS_PER_BLOCK {
+                let base = s * COEFFS_PER_SUBBLOCK;
+                let abs_s = &abs_payload[base..base + COEFFS_PER_SUBBLOCK];
+                let mag_s = &mag_u32[base..base + COEFFS_PER_SUBBLOCK];
+                let mut sm = 0u32;
+                let mut lane_sum = 0.0f32;
+                for k in 0..COEFFS_PER_SUBBLOCK {
+                    let promo = ((promote_low >> (base + k)) & 1) != 0;
+                    let qmag = params.quantize_mag(mag_s[k], promo, q);
+                    if qmag != 0 {
+                        sign_bits_q += 1;
+                        sm = sm.max(qmag);
+                    }
+                    let reconstructed = params.reconstruct_abs(qmag, scale_q);
+                    let error = abs_s[k] - reconstructed;
+                    lane_sum += error * error;
+                }
+                sub_max_q[s] = sm;
+                max_q = max_q.max(sm);
+                sub_err[s] = lane_sum;
+            }
+            if max_q == 0 {
+                break;
+            }
+            last_nonzero_q = q;
+            let pb = plane_bytes_for_sub_max_q(&sub_max_q);
+            out.cost_bits[qi] = (pb * 8 + sign_bits_q) as u16;
+            let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
+                + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
+            out.distortion_f16[qi] = round_f16_bits((sum * factor).min(60_000.0));
         }
-    }
 
-    out.code_word = code_word;
-    out.num_planes = (msb + 1).min(u8::MAX as u32) as u8;
+        let num_planes = if msb + 1 >= RD_POINTS as u32 {
+            // 超高动态范围（msb >= 15）：判断 msb + 1 是否仍存在提升非零系数
+            let q_ext = msb + 1;
+            let has_ext = mag_u32.iter().any(|&m| m >= (7u32 << (q_ext - 3)));
+            if has_ext { msb + 2 } else { msb + 1 }
+        } else {
+            last_nonzero_q + 1
+        };
+        let discard_index = num_planes as usize;
+        if discard_index < RD_POINTS {
+            let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
+                + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
+            let discard = round_f16_bits((sum * factor).min(60_000.0));
+            for q in discard_index..RD_POINTS {
+                out.cost_bits[q] = 0;
+                out.distortion_f16[q] = discard;
+            }
+        }
+        out.code_word = code_word;
+        out.num_planes = num_planes.min(u8::MAX as u32) as u8;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -452,7 +678,7 @@ mod avx2_quant {
 
     use super::{
         block_adaptive_scale, floor_log2_u32, plane_bytes_at, quantize_block_compact_scalar,
-        round_f16_bits, CompactQuantBlock, RD_POINTS, SUBBLOCKS_PER_BLOCK,
+        round_f16_bits, BandQuantParams, CompactQuantBlock, RD_POINTS, SUBBLOCKS_PER_BLOCK,
     };
 
     /// 将 4 个行向量（各含左 4 列 + 右 4 列）在 128-bit lane 内原地转置为 4 个跨子块向量：
@@ -477,17 +703,51 @@ mod avx2_quant {
         ]
     }
 
+    /// AVX2 计算单向量 `q = 0` 存储幅值与低档位（`q = 1 / 2`）提升掩码（lane 值 `0` 或 `-1`）。
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn quantize_q0_vec(
+        abs_v: __m256,
+        narrow: bool,
+        vzero_i: __m256i,
+        vone_i: __m256i,
+        vthree_i: __m256i,
+        v0875: __m256,
+        v175: __m256,
+        v350: __m256,
+    ) -> (__m256i, __m256i) {
+        let raw = _mm256_cvttps_epi32(abs_v);
+        if !narrow {
+            return (raw, vzero_i);
+        }
+        let is_zero = _mm256_cmpeq_epi32(raw, vzero_i);
+        let ge_0875 = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(abs_v, v0875));
+        let q0_promo = _mm256_and_si256(is_zero, ge_0875);
+        let mag = _mm256_or_si256(raw, _mm256_and_si256(q0_promo, vone_i));
+
+        let p1 = _mm256_and_si256(
+            _mm256_cmpeq_epi32(raw, vone_i),
+            _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(abs_v, v175)),
+        );
+        let p2 = _mm256_and_si256(
+            _mm256_cmpeq_epi32(raw, vthree_i),
+            _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(abs_v, v350)),
+        );
+        (mag, _mm256_or_si256(p1, p2))
+    }
+
     /// AVX2 融合量化内核：直接从 8 行源平面（或连续 8×8 缓冲）寄存器内完成：
-    /// 1. 零拷贝空块早退（`max_scaled < 1.0` 直接返回，跳过全部重排/写幅值/RD）；
+    /// 1. 零拷贝空块早退（LL `< 1.0`、细节带 `< 0.875` 直接返回，跳过全部重排/写幅值/RD）；
     /// 2. 跨 8 子块并行（每 YMM 对应 8 个子块的同位置 `k`），严格保持每个子块内 `k=0..7`
     ///    的累加顺序与标量/GPU `quant.comp` 逐 ULP 一致；
-    /// 3. 利用每档 `q` 的非零掩码 `movemask + popcnt` 直接统计符号位数，彻底消除 64 次直方图写。
+    /// 3. 支持高频细节带 7/8 零进位缩窄死区与分档质心重建 `(0.25, 0.45)`。
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn quantize_block_rows_avx2(
         base_ptr: *const f32,
         row_stride: usize,
         quant_resolution: f32,
         rdo_distortion_scale: f32,
+        params: BandQuantParams,
         out: &mut CompactQuantBlock,
     ) {
         let vres = _mm256_set1_ps(quant_resolution);
@@ -532,12 +792,12 @@ mod avx2_quant {
                     8,
                 );
             }
-            quantize_block_compact_scalar(&coeffs, quant_resolution, rdo_distortion_scale, out);
+            quantize_block_compact_scalar(&coeffs, quant_resolution, rdo_distortion_scale, params, out);
             return;
         }
 
         // 空块早退：零拷贝、零写 magnitudes、零 RD 计算。
-        if max_scaled < 1.0 {
+        if max_scaled < params.deadzone_threshold() {
             out.write_empty();
             return;
         }
@@ -554,7 +814,7 @@ mod avx2_quant {
                     8,
                 );
             }
-            quantize_block_compact_scalar(&coeffs, quant_resolution, rdo_distortion_scale, out);
+            quantize_block_compact_scalar(&coeffs, quant_resolution, rdo_distortion_scale, params, out);
             return;
         }
 
@@ -565,7 +825,7 @@ mod avx2_quant {
             0.0
         };
 
-        // 2) 乘上块自适应缩放，同时得到按 payload 顺序的子块向量（用于写 magnitudes 与 signs）
+        // 2) 乘上块自适应缩放，同时得到按 payload 顺序的子块向量（用于写 magnitudes / signs / promote_low）
         // 以及按 k=0..7 转置的跨子块向量（用于 8-wide 无分支 RD 曲线与严格顺序累加）。
         let vqscale = _mm256_set1_ps(quant_scale);
         let v0 = _mm256_mul_ps(s0, vqscale);
@@ -579,12 +839,16 @@ mod avx2_quant {
 
         let vzero = _mm256_setzero_ps();
         let vzero_i = _mm256_setzero_si256();
+        let vone_i = _mm256_set1_epi32(1);
+        let vthree_i = _mm256_set1_epi32(3);
+        let v0875 = _mm256_set1_ps(0.875);
+        let v175 = _mm256_set1_ps(1.75);
+        let v350 = _mm256_set1_ps(3.5);
+        let narrow = params.narrow_deadzone;
 
-        // 按两行一组 (ra, rb) 交错解成 8 个 payload 顺序子块：
-        // `unpacklo/hi` 在 128-bit lane 内交错出 [a0,b0,a1,b1 | a4,b4,a5,b5] 与 [a2,b2,a3,b3 | a6,b6,a7,b7]，
-        // 再经 `permute2f128(0x20 / 0x31)` 拼成左子块 p (0..3) 与右子块 p+4 (4..7)。
         let pair_rows = [(v0, v1), (v2, v3), (v4, v5), (v6, v7)];
         let mut signs = 0u64;
+        let mut promote_low = 0u64;
         let mut sub_mags_i32 = [vzero_i; 8];
         let mut max_mag_v = vzero_i;
 
@@ -599,8 +863,30 @@ mod avx2_quant {
             signs |= sl_bits << (p * 8);
             signs |= sr_bits << ((p + 4) * 8);
 
-            let ml = _mm256_cvttps_epi32(_mm256_andnot_ps(vsign, sub_l));
-            let mr = _mm256_cvttps_epi32(_mm256_andnot_ps(vsign, sub_r));
+            let (ml, pl) = quantize_q0_vec(
+                _mm256_andnot_ps(vsign, sub_l),
+                narrow,
+                vzero_i,
+                vone_i,
+                vthree_i,
+                v0875,
+                v175,
+                v350,
+            );
+            let (mr, pr) = quantize_q0_vec(
+                _mm256_andnot_ps(vsign, sub_r),
+                narrow,
+                vzero_i,
+                vone_i,
+                vthree_i,
+                v0875,
+                v175,
+                v350,
+            );
+            if narrow {
+                promote_low |= (_mm256_movemask_ps(_mm256_castsi256_ps(pl)) as u64) << (p * 8);
+                promote_low |= (_mm256_movemask_ps(_mm256_castsi256_ps(pr)) as u64) << ((p + 4) * 8);
+            }
             sub_mags_i32[p] = ml;
             sub_mags_i32[p + 4] = mr;
             max_mag_v = _mm256_max_epu32(max_mag_v, _mm256_max_epu32(ml, mr));
@@ -615,6 +901,7 @@ mod avx2_quant {
         let max_magnitude = _mm_cvtsi128_si32(mm1) as u32;
 
         out.signs = signs;
+        out.promote_low = promote_low;
         if max_magnitude == 0 {
             out.write_empty();
             return;
@@ -628,7 +915,6 @@ mod avx2_quant {
             for pair in 0..4usize {
                 let a = sub_mags_i32[pair * 2];
                 let b = sub_mags_i32[pair * 2 + 1];
-                // packus_epi32 会饱和到 65535，此处已保证 <= 65535，与截断等价。
                 let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(a, b), 0xD8);
                 _mm256_storeu_si256(mp.add(pair * 16) as *mut __m256i, packed);
             }
@@ -655,7 +941,7 @@ mod avx2_quant {
             }
         }
 
-        // 3) 4×4 lane 内转置得到跨 8 子块的 abs_k[0..8] 与 mag_k[0..8]（lane s 对应 subblock s）。
+        // 3) 4×4 lane 内转置得到跨 8 子块的 abs_k[0..8]、mag_k[0..8] 与 promo_k[0..8]。
         let even_k = transpose_4x4_in_lanes(
             _mm256_andnot_ps(vsign, v0),
             _mm256_andnot_ps(vsign, v2),
@@ -672,6 +958,7 @@ mod avx2_quant {
             even_k[0], odd_k[0], even_k[1], odd_k[1], even_k[2], odd_k[2], even_k[3], odd_k[3],
         ];
         let mut mag_k = [vzero_i; 8];
+        let mut promo_k = [vzero_i; 8];
         let mut sub_energy_v = vzero;
         let mut sub_max_v = vzero_i;
         let mut sign_bits_q0 = 0u32;
@@ -680,8 +967,9 @@ mod avx2_quant {
             let ak = abs_k[k];
             // 保持非 FMA 两次舍入，与标量 `energy += abs_val * abs_val` 逐 ULP 一致。
             sub_energy_v = _mm256_add_ps(sub_energy_v, _mm256_mul_ps(ak, ak));
-            let mk = _mm256_cvttps_epi32(ak);
+            let (mk, pk) = quantize_q0_vec(ak, narrow, vzero_i, vone_i, vthree_i, v0875, v175, v350);
             mag_k[k] = mk;
+            promo_k[k] = pk;
             sub_max_v = _mm256_max_epu32(sub_max_v, mk);
             let is_zero = _mm256_cmpeq_epi32(mk, vzero_i);
             sign_bits_q0 += (!(_mm256_movemask_ps(_mm256_castsi256_ps(is_zero))) & 0xff).count_ones();
@@ -709,58 +997,140 @@ mod avx2_quant {
             code_word |= plane_code << (2 * subblock);
         }
 
-        // 4) 跨 8 子块并行计算 q=0..=msb 的成本与加权失真曲线（每 lane 严格 k=0..7 累加）。
+        // 4) 跨 8 子块并行计算 q=0..qmax 的成本与加权失真曲线（每 lane 严格 k=0..7 累加）。
         let inv_squared = inv_quant * inv_quant;
         let factor = rdo_distortion_scale * inv_squared;
-        let q_limit = msb.min(RD_POINTS as u32 - 1);
 
         out.cost_bits[0] = (plane_bytes_at(0, msb, &subblock_max) * 8 + sign_bits_q0) as u16;
         out.distortion_f16[0] = 0;
 
-        let vhalf = _mm256_set1_ps(0.5);
+        let vbias_m1 = _mm256_set1_ps(params.recon_bias_m1);
+        let vbias_hi = _mm256_set1_ps(params.recon_bias_hi);
         let mut sub_err = [0.0f32; SUBBLOCKS_PER_BLOCK];
-        for q in 1..=q_limit {
-            let qi = q as usize;
-            let vq = _mm_cvtsi32_si128(q as i32);
-            let vscale_q = _mm256_set1_ps((1u64 << q) as f32);
-            let mut lane_sum = vzero;
-            let mut sign_bits_q = 0u32;
 
-            for k in 0..8usize {
-                let qmag = _mm256_srl_epi32(mag_k[k], vq);
-                let is_zero = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qmag, vzero_i));
-                sign_bits_q += (!(_mm256_movemask_ps(is_zero)) & 0xff).count_ones();
-                let rec = _mm256_andnot_ps(
-                    is_zero,
-                    _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(qmag), vhalf), vscale_q),
-                );
-                let err = _mm256_sub_ps(abs_k[k], rec);
-                // 保持非 FMA 两次舍入，与标量 `lane_sum += error * error` 逐 ULP 一致。
-                lane_sum = _mm256_add_ps(lane_sum, _mm256_mul_ps(err, err));
+        if !narrow {
+            let q_limit = msb.min(RD_POINTS as u32 - 1);
+            for q in 1..=q_limit {
+                let qi = q as usize;
+                let vq = _mm_cvtsi32_si128(q as i32);
+                let vscale_q = _mm256_set1_ps((1u64 << q) as f32);
+                let mut lane_sum = vzero;
+                let mut sign_bits_q = 0u32;
+
+                for k in 0..8usize {
+                    let qmag = _mm256_srl_epi32(mag_k[k], vq);
+                    let is_zero = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qmag, vzero_i));
+                    sign_bits_q += (!(_mm256_movemask_ps(is_zero)) & 0xff).count_ones();
+                    let is_one = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qmag, vone_i));
+                    let vbias = _mm256_blendv_ps(vbias_hi, vbias_m1, is_one);
+                    let rec = _mm256_andnot_ps(
+                        is_zero,
+                        _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(qmag), vbias), vscale_q),
+                    );
+                    let err = _mm256_sub_ps(abs_k[k], rec);
+                    lane_sum = _mm256_add_ps(lane_sum, _mm256_mul_ps(err, err));
+                }
+
+                out.cost_bits[qi] = (plane_bytes_at(q, msb, &subblock_max) * 8 + sign_bits_q) as u16;
+                _mm256_storeu_ps(sub_err.as_mut_ptr(), lane_sum);
+                let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
+                    + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
+                out.distortion_f16[qi] = round_f16_bits((sum * factor).min(60_000.0));
             }
 
-            out.cost_bits[qi] = (plane_bytes_at(q, msb, &subblock_max) * 8 + sign_bits_q) as u16;
-            _mm256_storeu_ps(sub_err.as_mut_ptr(), lane_sum);
-            let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
-                + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
-            out.distortion_f16[qi] = round_f16_bits((sum * factor).min(60_000.0));
-        }
-
-        let discard_index = (msb + 1) as usize;
-        if discard_index < RD_POINTS {
-            let mut sub_energy = [0.0f32; SUBBLOCKS_PER_BLOCK];
-            _mm256_storeu_ps(sub_energy.as_mut_ptr(), sub_energy_v);
-            let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
-                + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
-            let discard = round_f16_bits((sum * factor).min(60_000.0));
-            for q in discard_index..RD_POINTS {
-                out.cost_bits[q] = 0;
-                out.distortion_f16[q] = discard;
+            let discard_index = (msb + 1) as usize;
+            if discard_index < RD_POINTS {
+                let mut sub_energy = [0.0f32; SUBBLOCKS_PER_BLOCK];
+                _mm256_storeu_ps(sub_energy.as_mut_ptr(), sub_energy_v);
+                let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
+                    + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
+                let discard = round_f16_bits((sum * factor).min(60_000.0));
+                for q in discard_index..RD_POINTS {
+                    out.cost_bits[q] = 0;
+                    out.distortion_f16[q] = discard;
+                }
             }
-        }
+            out.code_word = code_word;
+            out.num_planes = (msb + 1).min(u8::MAX as u32) as u8;
+        } else {
+            let q_max_check = (msb + 1).min(RD_POINTS as u32 - 1);
+            let mut last_nonzero_q = 0u32;
+            let mut sub_max_q = [0u32; SUBBLOCKS_PER_BLOCK];
+            for q in 1..=q_max_check {
+                let qi = q as usize;
+                let vq = _mm_cvtsi32_si128(q as i32);
+                let vscale_q = _mm256_set1_ps((1u64 << q) as f32);
+                let vthr = if q >= 3 {
+                    _mm256_set1_epi32((7u32 << (q - 3)) as i32)
+                } else {
+                    vzero_i
+                };
+                let mut lane_sum = vzero;
+                let mut sign_bits_q = 0u32;
+                let mut sub_max_q_v = vzero_i;
 
-        out.code_word = code_word;
-        out.num_planes = (msb + 1).min(u8::MAX as u32) as u8;
+                for k in 0..8usize {
+                    let mk = mag_k[k];
+                    let base = _mm256_srl_epi32(mk, vq);
+                    let base_is_zero = _mm256_cmpeq_epi32(base, vzero_i);
+                    let promo_mask = match q {
+                        1 => _mm256_and_si256(_mm256_cmpeq_epi32(mk, vone_i), promo_k[k]),
+                        2 => _mm256_and_si256(_mm256_cmpeq_epi32(mk, vthree_i), promo_k[k]),
+                        _ => {
+                            let ge_thr = _mm256_cmpeq_epi32(_mm256_min_epu32(mk, vthr), vthr);
+                            _mm256_and_si256(base_is_zero, ge_thr)
+                        }
+                    };
+                    let qmag = _mm256_or_si256(base, _mm256_and_si256(promo_mask, vone_i));
+                    sub_max_q_v = _mm256_max_epu32(sub_max_q_v, qmag);
+
+                    let is_zero = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qmag, vzero_i));
+                    sign_bits_q += (!(_mm256_movemask_ps(is_zero)) & 0xff).count_ones();
+                    let is_one = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qmag, vone_i));
+                    let vbias = _mm256_blendv_ps(vbias_hi, vbias_m1, is_one);
+                    let rec = _mm256_andnot_ps(
+                        is_zero,
+                        _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(qmag), vbias), vscale_q),
+                    );
+                    let err = _mm256_sub_ps(abs_k[k], rec);
+                    lane_sum = _mm256_add_ps(lane_sum, _mm256_mul_ps(err, err));
+                }
+
+                if sign_bits_q == 0 {
+                    break;
+                }
+                last_nonzero_q = q;
+                _mm256_storeu_si256(sub_max_q.as_mut_ptr() as *mut __m256i, sub_max_q_v);
+                let pb = super::plane_bytes_for_sub_max_q(&sub_max_q);
+                out.cost_bits[qi] = (pb * 8 + sign_bits_q) as u16;
+                _mm256_storeu_ps(sub_err.as_mut_ptr(), lane_sum);
+                let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
+                    + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
+                out.distortion_f16[qi] = round_f16_bits((sum * factor).min(60_000.0));
+            }
+
+            let num_planes = if msb + 1 >= RD_POINTS as u32 {
+                let q_ext = msb + 1;
+                let has_ext = max_magnitude >= (7u32 << (q_ext - 3));
+                if has_ext { msb + 2 } else { msb + 1 }
+            } else {
+                last_nonzero_q + 1
+            };
+            let discard_index = num_planes as usize;
+            if discard_index < RD_POINTS {
+                let mut sub_energy = [0.0f32; SUBBLOCKS_PER_BLOCK];
+                _mm256_storeu_ps(sub_energy.as_mut_ptr(), sub_energy_v);
+                let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
+                    + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
+                let discard = round_f16_bits((sum * factor).min(60_000.0));
+                for q in discard_index..RD_POINTS {
+                    out.cost_bits[q] = 0;
+                    out.distortion_f16[q] = discard;
+                }
+            }
+            out.code_word = code_word;
+            out.num_planes = num_planes.min(u8::MAX as u32) as u8;
+        }
     }
 }
 
@@ -774,6 +1144,7 @@ pub(crate) unsafe fn quantize_block_strided_compact_into(
     row_stride: usize,
     quant_resolution: f32,
     rdo_distortion_scale: f32,
+    params: BandQuantParams,
     use_avx2: bool,
     out: &mut CompactQuantBlock,
 ) {
@@ -784,6 +1155,7 @@ pub(crate) unsafe fn quantize_block_strided_compact_into(
             row_stride,
             quant_resolution,
             rdo_distortion_scale,
+            params,
             out,
         );
         return;
@@ -797,7 +1169,7 @@ pub(crate) unsafe fn quantize_block_strided_compact_into(
             8,
         );
     }
-    quantize_block_compact_scalar(&coeffs, quant_resolution, rdo_distortion_scale, out);
+    quantize_block_compact_scalar(&coeffs, quant_resolution, rdo_distortion_scale, params, out);
 }
 
 /// 量化一个已补零的 8x8 块并写入 `CompactQuantBlock`（支持 AVX2 加速）。
@@ -806,6 +1178,7 @@ pub(crate) fn quantize_block_compact_into(
     coeffs: &[f32; 64],
     quant_resolution: f32,
     rdo_distortion_scale: f32,
+    params: BandQuantParams,
     use_avx2: bool,
     out: &mut CompactQuantBlock,
 ) {
@@ -818,13 +1191,14 @@ pub(crate) fn quantize_block_compact_into(
                 8,
                 quant_resolution,
                 rdo_distortion_scale,
+                params,
                 out,
             );
         }
         return;
     }
     let _ = use_avx2;
-    quantize_block_compact_scalar(coeffs, quant_resolution, rdo_distortion_scale, out);
+    quantize_block_compact_scalar(coeffs, quant_resolution, rdo_distortion_scale, params, out);
 }
 
 /// 量化一个 8x8 块并直接写入 `out`（避免 400 B 返回拷贝；空块只清零必要头字段）。
@@ -1006,6 +1380,159 @@ pub fn quantize_block_into(
     out.num_planes = (msb + 1).min(u8::MAX as u32);
 }
 
+/// 嵌套位平面版 8x8 块量化（供 HT-PyroPaCo v2 等单趟嵌套位平面编码器使用）：
+/// - `q = 0` 按子带启用 7/8 缩窄死区阈值（高频细节带 `band != 0`）；
+/// - `q >= 1` 保持嵌套位平面截断 `m >> q`，并按分档质心 `(0.25, 0.45)` / `0.5` 估算 RD 失真。
+pub fn quantize_block_nested_for_band_into(
+    coeffs: &[f32; 64],
+    quant_resolution: f32,
+    rdo_distortion_scale: f32,
+    band: usize,
+    out: &mut QuantizedBlock,
+) {
+    let params = BandQuantParams::for_band(band);
+    let mut scaled = [0.0f32; 64];
+    let mut max_scaled = 0.0f32;
+    for (dst, &src) in scaled.iter_mut().zip(coeffs) {
+        let value = src * quant_resolution;
+        *dst = value;
+        max_scaled = max_scaled.max(value.abs());
+    }
+    if !max_scaled.is_finite() || max_scaled < params.deadzone_threshold() {
+        out.code_word = 0;
+        out.num_planes = 0;
+        out.cost_bits[0] = 0;
+        out.distortion[0] = 0.0;
+        return;
+    }
+
+    let (quant_scale_code, quant_scale) = block_adaptive_scale(max_scaled);
+    let overall_quant_scale = quant_resolution * quant_scale;
+    let inv_quant = if overall_quant_scale > 0.0 {
+        1.0 / overall_quant_scale
+    } else {
+        0.0
+    };
+
+    let mut abs_payload = [0.0f32; 64];
+    let mut signs = 0u64;
+    let mut subblock_max = [0u32; SUBBLOCKS_PER_BLOCK];
+    let mut sub_energy = [0.0f32; SUBBLOCKS_PER_BLOCK];
+    let mut msb_hist = [0u32; RD_POINTS];
+    let mut max_magnitude = 0u32;
+
+    for subblock in 0..SUBBLOCKS_PER_BLOCK {
+        let base_x = 4 * (subblock >> 2);
+        let base_y = 2 * (subblock & 3);
+        let row0 = base_y * 8 + base_x;
+        let row1 = row0 + 8;
+        let dst_base = subblock * COEFFS_PER_SUBBLOCK;
+        let mut sub_max = 0u32;
+        let mut energy = 0.0f32;
+        for k in 0..COEFFS_PER_SUBBLOCK {
+            let raster = if (k & 1) == 0 {
+                row0 + (k >> 1)
+            } else {
+                row1 + (k >> 1)
+            };
+            let value = scaled[raster] * quant_scale;
+            let abs_val = value.abs();
+            abs_payload[dst_base + k] = abs_val;
+            energy += abs_val * abs_val;
+
+            let (magnitude, _) = params.quantize_q0(abs_val);
+            out.magnitudes[dst_base + k] = magnitude;
+            if value < 0.0 {
+                signs |= 1u64 << (dst_base + k);
+            }
+            if magnitude != 0 {
+                let b = floor_log2_u32(magnitude).min(RD_POINTS as u32 - 1) as usize;
+                msb_hist[b] += 1;
+                sub_max = sub_max.max(magnitude);
+            }
+        }
+        subblock_max[subblock] = sub_max;
+        sub_energy[subblock] = energy;
+        max_magnitude = max_magnitude.max(sub_max);
+    }
+
+    out.signs = signs;
+    if max_magnitude == 0 {
+        out.code_word = 0;
+        out.num_planes = 0;
+        out.cost_bits[0] = 0;
+        out.distortion[0] = 0.0;
+        return;
+    }
+
+    for q in (0..RD_POINTS - 1).rev() {
+        msb_hist[q] += msb_hist[q + 1];
+    }
+
+    let msb = floor_log2_u32(max_magnitude);
+    let quality_planes = msb.saturating_sub(2);
+    let mut code_word = quality_planes << 16;
+    code_word |= (quant_scale_code as u32 & 0xf) << 20;
+    for (subblock, &sub_max) in subblock_max.iter().enumerate() {
+        let shifted = sub_max >> quality_planes;
+        let plane_code = if shifted > 0 {
+            floor_log2_u32(shifted) + 1
+        } else {
+            0
+        };
+        code_word |= plane_code << (2 * subblock);
+    }
+
+    let inv_squared = inv_quant * inv_quant;
+    let factor = rdo_distortion_scale * inv_squared;
+    let q_limit = msb.min(RD_POINTS as u32 - 1);
+
+    out.cost_bits[0] = plane_bytes_at(0, msb, &subblock_max) * 8 + msb_hist[0];
+    out.distortion[0] = 0.0;
+
+    for q in 1..=q_limit {
+        let qi = q as usize;
+        out.cost_bits[qi] = plane_bytes_at(q, msb, &subblock_max) * 8 + msb_hist[qi];
+
+        let scale_q = (1u64 << q) as f32;
+        let mut sub_err = [0.0f32; SUBBLOCKS_PER_BLOCK];
+        for s in 0..SUBBLOCKS_PER_BLOCK {
+            if (subblock_max[s] >> q) == 0 {
+                sub_err[s] = sub_energy[s];
+                continue;
+            }
+            let base = s * COEFFS_PER_SUBBLOCK;
+            let abs_s = &abs_payload[base..base + COEFFS_PER_SUBBLOCK];
+            let mag_s = &out.magnitudes[base..base + COEFFS_PER_SUBBLOCK];
+            let mut lane_sum = 0.0f32;
+            for k in 0..COEFFS_PER_SUBBLOCK {
+                let qmag = mag_s[k] >> q;
+                let reconstructed = params.reconstruct_abs(qmag, scale_q);
+                let error = abs_s[k] - reconstructed;
+                lane_sum += error * error;
+            }
+            sub_err[s] = lane_sum;
+        }
+        let sum = ((sub_err[0] + sub_err[1]) + (sub_err[2] + sub_err[3]))
+            + ((sub_err[4] + sub_err[5]) + (sub_err[6] + sub_err[7]));
+        out.distortion[qi] = round_f16((sum * factor).min(60_000.0));
+    }
+
+    let discard_index = (msb + 1) as usize;
+    if discard_index < RD_POINTS {
+        let sum = ((sub_energy[0] + sub_energy[1]) + (sub_energy[2] + sub_energy[3]))
+            + ((sub_energy[4] + sub_energy[5]) + (sub_energy[6] + sub_energy[7]));
+        let discard = round_f16((sum * factor).min(60_000.0));
+        for q in discard_index..RD_POINTS {
+            out.cost_bits[q] = 0;
+            out.distortion[q] = discard;
+        }
+    }
+
+    out.code_word = code_word;
+    out.num_planes = (msb + 1).min(u8::MAX as u32);
+}
+
 /// 量化一个 8x8 块。
 ///
 /// `coeffs` 是 8x8 内部的行优先顺序；越界系数必须由调用方补 0。
@@ -1055,10 +1582,60 @@ fn plane_bytes_at(q: u32, msb: u32, subblock_max: &[u32; SUBBLOCKS_PER_BLOCK]) -
     plane_bytes
 }
 
-/// 反量化一个系数（测试/校验用）。
+/// 按指定子带（`0 = LL`，`1..=3 = HL/LH/HH`）参数量化一个 8x8 块（含 7/8 细节死区与分档质心 RD）。
+pub fn quantize_block_for_band(
+    coeffs: &[f32; 64],
+    quant_resolution: f32,
+    rdo_distortion_scale: f32,
+    band: usize,
+) -> QuantizedBlock {
+    let params = BandQuantParams::for_band(band);
+    let mut cmp = CompactQuantBlock::default();
+    quantize_block_compact_scalar(coeffs, quant_resolution, rdo_distortion_scale, params, &mut cmp);
+    let mut out = QuantizedBlock {
+        magnitudes: [0; 64],
+        signs: cmp.signs,
+        code_word: cmp.code_word,
+        num_planes: cmp.num_planes as u32,
+        cost_bits: [0; RD_POINTS],
+        distortion: [0.0; RD_POINTS],
+    };
+    if cmp.code_word != 0 {
+        for k in 0..64 {
+            out.magnitudes[k] = cmp.magnitude_at(k);
+        }
+        for q in 0..RD_POINTS {
+            out.cost_bits[q] = cmp.cost_bits[q] as u32;
+            out.distortion[q] = f16_bits_to_f32(cmp.distortion_f16[q]);
+        }
+    }
+    out
+}
+
+/// 按子带反量化一个系数（LL 用中点 `0.5`，高频细节带用分档质心 `0.25 / 0.45`）。
+#[inline]
+pub fn dequantize_coefficient_for_band(
+    magnitude: u32,
+    negative: bool,
+    block_scale: f32,
+    quant_scale_code: u8,
+    band: usize,
+) -> f32 {
+    if magnitude == 0 {
+        return 0.0;
+    }
+    let scale = block_scale * decode_quant_scale(quant_scale_code);
+    let value = BandQuantParams::for_band(band).reconstruct_abs(magnitude, scale);
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
+/// 反量化一个系数（测试/校验用，LL 标准中点重建）。
 ///
-/// 与解码器一致：非零幅值加 0.5 做死区中点重建，再乘块基础 32x32 scale
-/// 和 8x8 缩放码。
+/// 非零幅值加 0.5 做死区中点重建，再乘块基础 32x32 scale 和 8x8 缩放码。
 #[inline]
 pub fn dequantize_coefficient(
     magnitude: u32,
@@ -1066,16 +1643,7 @@ pub fn dequantize_coefficient(
     block_scale: f32,
     quant_scale_code: u8,
 ) -> f32 {
-    // 0 直接还原为 0，不加死区偏移。
-    if magnitude == 0 {
-        return 0.0;
-    }
-    let value = (magnitude as f32 + 0.5) * block_scale * decode_quant_scale(quant_scale_code);
-    if negative {
-        -value
-    } else {
-        value
-    }
+    dequantize_coefficient_for_band(magnitude, negative, block_scale, quant_scale_code, 0)
 }
 
 #[cfg(test)]
@@ -1152,7 +1720,14 @@ mod tests {
             quantize_block_into(coeffs, *qres, *rdo, &mut ref_blk);
 
             let mut cmp_blk = CompactQuantBlock::default();
-            quantize_block_compact_into(coeffs, *qres, *rdo, has_avx2(), &mut cmp_blk);
+            quantize_block_compact_into(
+                coeffs,
+                *qres,
+                *rdo,
+                BandQuantParams::LL,
+                has_avx2(),
+                &mut cmp_blk,
+            );
 
             assert_eq!(cmp_blk.code_word, ref_blk.code_word, "case {idx} code_word");
             assert_eq!(cmp_blk.num_planes as u32, ref_blk.num_planes, "case {idx} num_planes");
@@ -1170,6 +1745,53 @@ mod tests {
                     );
                 }
             }
+
+            // 同时验证高频细节带（z = 0.875 缩窄死区 + 分档质心）下 AVX2 与标量逐位一致。
+            let mut det_scalar = CompactQuantBlock::default();
+            quantize_block_compact_scalar(coeffs, *qres, *rdo, BandQuantParams::DETAIL, &mut det_scalar);
+            let mut det_avx2 = CompactQuantBlock::default();
+            quantize_block_compact_into(
+                coeffs,
+                *qres,
+                *rdo,
+                BandQuantParams::DETAIL,
+                has_avx2(),
+                &mut det_avx2,
+            );
+            assert_eq!(det_avx2.code_word, det_scalar.code_word, "detail case {idx} code_word");
+            assert_eq!(det_avx2.num_planes, det_scalar.num_planes, "detail case {idx} num_planes");
+            if det_scalar.code_word != 0 {
+                assert_eq!(det_avx2.signs, det_scalar.signs, "detail case {idx} signs");
+                assert_eq!(det_avx2.promote_low, det_scalar.promote_low, "detail case {idx} promote_low");
+                for k in 0..64 {
+                    assert_eq!(det_avx2.magnitude_at(k), det_scalar.magnitude_at(k), "detail case {idx} mag[{k}]");
+                }
+                for q in 0..RD_POINTS {
+                    assert_eq!(det_avx2.cost_bits[q], det_scalar.cost_bits[q], "detail case {idx} cost[{q}]");
+                    assert_eq!(det_avx2.distortion_f16[q], det_scalar.distortion_f16[q], "detail case {idx} dist[{q}]");
+                }
+            }
         }
+
+        // 专门覆盖 0.875 / 1.75 / 3.5 / 7.0 / 14.0 死区阈值边界
+        let edge_coeffs: [f32; 64] = std::array::from_fn(|i| match i % 8 {
+            0 => 0.87,
+            1 => 0.875,
+            2 => -1.74,
+            3 => -1.75,
+            4 => 3.49,
+            5 => 3.50,
+            6 => -6.99,
+            _ => 7.00,
+        });
+        let mut s_blk = CompactQuantBlock::default();
+        quantize_block_compact_scalar(&edge_coeffs, 1.0, 1.0, BandQuantParams::DETAIL, &mut s_blk);
+        let mut a_blk = CompactQuantBlock::default();
+        quantize_block_compact_into(&edge_coeffs, 1.0, 1.0, BandQuantParams::DETAIL, has_avx2(), &mut a_blk);
+        assert_eq!(a_blk.code_word, s_blk.code_word);
+        assert_eq!(a_blk.num_planes, s_blk.num_planes);
+        assert_eq!(a_blk.promote_low, s_blk.promote_low);
+        assert_eq!(a_blk.cost_bits, s_blk.cost_bits);
+        assert_eq!(a_blk.distortion_f16, s_blk.distortion_f16);
     }
 }

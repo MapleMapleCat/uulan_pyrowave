@@ -1993,7 +1993,7 @@ impl GpuContext {
             vk::DescriptorType::STORAGE_BUFFER,
         ])?;
         self.quant_pipeline_layout =
-            self.create_pipeline_layout(self.quant_set_layout, 64)?;
+            self.create_pipeline_layout(self.quant_set_layout, 80)?;
 
         // Dequant / UpdateRef: binding 0..=1 = storage buffer, binding 2 = storage image, binding 3 = frame_params + 32 B push constant
         self.dequant_set_layout = self.create_typed_set_layout(&[

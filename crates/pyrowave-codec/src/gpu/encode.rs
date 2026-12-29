@@ -275,7 +275,7 @@ struct StaticOp {
     /// `vkCmdDispatch` 的工作组三维网格尺寸 `[x, y, z]`。
     groups: [u32; 3],
     /// 预打包的 Push Constants 原始 32 位字缓冲（最多 64 B）。
-    push_constants: [u32; 16],
+    push_constants: [u32; 20],
     /// 实际需要通过 `vkCmdPushConstants` 推送的字节数（0 表示不推送）。
     push_bytes: u32,
     /// 是否在本条 dispatch 前插入 `COMPUTE_SHADER` 内存屏障以等待前序写操作完成。
@@ -425,7 +425,7 @@ impl GpuEncoder {
         let slot_count = block_count as u64 * 16;
         let slot_meta_bytes = slot_count * std::mem::size_of::<GpuSlotMeta>() as u64;
         let slot_stats_bytes = slot_count * std::mem::size_of::<GpuSlotStats>() as u64;
-        let payload_bytes = slot_count * 152 + 8;
+        let payload_bytes = slot_count * 168 + 8;
         let rdo_ops_bytes = 128u64 * geometry.blocks_aligned as u64 * 2u64;
         let bucket_bytes = 128u64 * 16u64 * 4u64;
         let bitstream_capacity = (block_count * 2560).max(1 << 20);
@@ -466,14 +466,20 @@ impl GpuEncoder {
             false,
         )?;
 
-        // 预计算每个 32×32 块所属子带的基础量化码，并在初始化阶段一次性上传至设备本地只读 SSBO。
+        // 预计算每个 32×32 块所属子带的基础量化码，并在 bit 8 标记是否为高频细节带（启用 7/8 缩窄死区）。
         let mut base_code_table = Vec::with_capacity(block_count);
         for band in &geometry.bands {
             let code =
                 base_quant_code_for_precision(band.level, band.component, band.band, precision);
+            let flags = if crate::quant::block::BandQuantParams::for_band(band.band).narrow_deadzone
+            {
+                0x100u32
+            } else {
+                0u32
+            };
             base_code_table.resize(
                 base_code_table.len() + band.block32_count as usize,
-                code as u32,
+                code as u32 | flags,
             );
         }
         debug_assert_eq!(base_code_table.len(), block_count);
@@ -620,7 +626,7 @@ impl GpuEncoder {
                 // [0..2] `resolution`（有效采样分辨率，首级为真实平面尺寸以配合镜像补边，后续级为对齐尺寸）
                 // [2..4] `inv_resolution`（归一化 UV 步长 `1.0 / resolution`）
                 // [4..6] `aligned_resolution`（输出对齐尺寸，每 WG 处理 32×32 → 16×16×4 子带）
-                let mut pc = [0u32; 16];
+                let mut pc = [0u32; 20];
                 pc[0] = res_w;
                 pc[1] = res_h;
                 pc[2] = (1.0f32 / res_w as f32).to_bits();
@@ -673,7 +679,8 @@ impl GpuEncoder {
             let blocks_x32 = band.width.div_ceil(32);
             let blocks_y32 = band.height.div_ceil(32);
 
-            let mut pc = [0u32; 16];
+            let qparams = crate::quant::block::BandQuantParams::for_band(band.band);
+            let mut pc = [0u32; 20];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.blocks_x_8 as u32;
@@ -688,6 +695,9 @@ impl GpuEncoder {
             pc[11] = perceptual.mask_min.to_bits();
             pc[12] = perceptual.mask_thresh.to_bits();
             pc[13] = perceptual.edge_boost.to_bits();
+            pc[14] = qparams.recon_bias_m1.to_bits();
+            pc[15] = qparams.recon_bias_hi.to_bits();
+            pc[16] = u32::from(qparams.narrow_deadzone);
 
             static_ops.push(StaticOp {
                 kind: PipelineKind::Quant,
@@ -696,7 +706,7 @@ impl GpuEncoder {
                 slot: OpSlot::Quant(band_idx),
                 groups: [blocks_x32 as u32, blocks_y32 as u32, 1],
                 push_constants: pc,
-                push_bytes: 56,
+                push_bytes: 68,
                 barrier_before: first_quant,
                 wait_transfer_before: first_quant,
                 timestamp: 0,
@@ -712,7 +722,7 @@ impl GpuEncoder {
         //      反求截断红线并用 `atomicMax` 写出每块最终 `quant`。
         //    `rdo_analyze`/`rdo_resolve` Push Constants（16 B）：
         //    [0] `block_count`、[1] `shamt`（subdivision 位移）、[2] `per_subdivision`、[3] `blocks_aligned`。
-        let mut rdo_pc = [0u32; 16];
+        let mut rdo_pc = [0u32; 20];
         rdo_pc[0] = block_count as u32;
         rdo_pc[1] = shamt;
         rdo_pc[2] = per_subdivision;
@@ -736,7 +746,7 @@ impl GpuEncoder {
             shared_set: vk::DescriptorSet::null(),
             slot: OpSlot::Rdo,
             groups: [1, 1, 1],
-            push_constants: [0; 16],
+            push_constants: [0; 20],
             push_bytes: 0,
             barrier_before: true,
             wait_transfer_before: false,
@@ -765,7 +775,7 @@ impl GpuEncoder {
             shared_set: vk::DescriptorSet::null(),
             slot: OpSlot::Pack,
             groups: [(block_count.div_ceil(4).max(1)) as u32, 1, 1],
-            push_constants: [0; 16],
+            push_constants: [0; 20],
             push_bytes: 0,
             barrier_before: true,
             wait_transfer_before: false,
@@ -779,12 +789,15 @@ impl GpuEncoder {
         for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
             let blocks_x_32 = band.width.div_ceil(32).max(1) as u32;
             let blocks_y_32 = band.height.div_ceil(32).max(1) as u32;
-            let mut pc = [0u32; 16];
+            let qparams = crate::quant::block::BandQuantParams::for_band(band.band);
+            let mut pc = [0u32; 20];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.block32_start;
             pc[3] = blocks_x_32;
             pc[4] = block_count as u32;
+            pc[5] = qparams.recon_bias_m1.to_bits();
+            pc[6] = qparams.recon_bias_hi.to_bits();
             let kind = if ref_pyramid.level_is_f16(band.level) {
                 PipelineKind::UpdateRefR16f
             } else {
@@ -797,7 +810,7 @@ impl GpuEncoder {
                 slot: OpSlot::UpdateRef(band_idx),
                 groups: [blocks_x_32, blocks_y_32, 1],
                 push_constants: pc,
-                push_bytes: 20,
+                push_bytes: 28,
                 barrier_before: first_upd,
                 wait_transfer_before: false,
                 timestamp: 0,

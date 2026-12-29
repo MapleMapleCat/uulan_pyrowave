@@ -342,12 +342,15 @@ impl GpuDecoder {
         for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
             let blocks_x_32 = band.width.div_ceil(32).max(1) as u32;
             let blocks_y_32 = band.height.div_ceil(32).max(1) as u32;
+            let qparams = crate::quant::block::BandQuantParams::for_band(band.band);
             let mut pc = [0u32; 12];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.block32_start;
             pc[3] = blocks_x_32;
             pc[4] = block_count as u32;
+            pc[5] = qparams.recon_bias_m1.to_bits();
+            pc[6] = qparams.recon_bias_hi.to_bits();
             let kind = if pyramid.level_is_f16(band.level) {
                 PipelineKind::DequantR16f
             } else {
@@ -360,7 +363,7 @@ impl GpuDecoder {
                 slot: DecodeOpSlot::Dequant(band_idx),
                 groups: [blocks_x_32, blocks_y_32, 1],
                 push_constants: pc,
-                push_bytes: 20,
+                push_bytes: 28,
                 barrier_before: false,
                 timestamp: 0,
                 perf: tag_perf(kind),

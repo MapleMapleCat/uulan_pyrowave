@@ -156,8 +156,12 @@ void store_v1_subblock(
 ) {
     bvec4 nz0 = notEqual(m_lo, uvec4(0u));
     bvec4 nz1 = notEqual(m_hi, uvec4(0u));
-    vec4 v0 = mix(vec4(0.0), (vec4(m_lo) + 0.5) * scale, nz0);
-    vec4 v1 = mix(vec4(0.0), (vec4(m_hi) + 0.5) * scale, nz1);
+    float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.25;
+    float bias_hi = (pc.band_type == 0u) ? 0.5 : 0.45;
+    vec4 b0 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_lo, uvec4(1u)));
+    vec4 b1 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_hi, uvec4(1u)));
+    vec4 v0 = mix(vec4(0.0), (vec4(m_lo) + b0) * scale, nz0);
+    vec4 v1 = mix(vec4(0.0), (vec4(m_hi) + b1) * scale, nz1);
     uint cursor = 0u;
     v0.x = apply_sign_branchless(v0.x, uint(nz0.x), sign_word, cursor);
     v0.y = apply_sign_branchless(v0.y, uint(nz0.y), sign_word, cursor);
@@ -364,8 +368,12 @@ void decode_ht_slot_to_image(
             }
             bvec4 nz0 = notEqual(m_lo, uvec4(0u));
             bvec4 nz1 = notEqual(m_hi, uvec4(0u));
-            vec4 v0 = mix(vec4(0.0), (vec4(m_lo) + 0.5) * scale, nz0);
-            vec4 v1 = mix(vec4(0.0), (vec4(m_hi) + 0.5) * scale, nz1);
+            float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.25;
+            float bias_hi = (pc.band_type == 0u) ? 0.5 : 0.45;
+            vec4 b0 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_lo, uvec4(1u)));
+            vec4 b1 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_hi, uvec4(1u)));
+            vec4 v0 = mix(vec4(0.0), (vec4(m_lo) + b0) * scale, nz0);
+            vec4 v1 = mix(vec4(0.0), (vec4(m_hi) + b1) * scale, nz1);
             v0.x = apply_sign_branchless(v0.x, uint(nz0.x), half_signs, sign_cursor);
             v0.y = apply_sign_branchless(v0.y, uint(nz0.y), half_signs, sign_cursor);
             v0.z = apply_sign_branchless(v0.z, uint(nz0.z), half_signs, sign_cursor);

@@ -242,6 +242,10 @@ void main() {
 
     uvec4 m0 = uvec4(trunc(min(av0, vec4(65535.0))));
     uvec4 m1 = uvec4(trunc(min(av1, vec4(65535.0))));
+    if (pc.band_type != 0u) {
+        m0 |= uvec4(equal(m0, uvec4(0u))) & uvec4(greaterThanEqual(av0, vec4(0.875)));
+        m1 |= uvec4(equal(m1, uvec4(0u))) & uvec4(greaterThanEqual(av1, vec4(0.875)));
+    }
     uvec4 um4 = max(m0, m1);
     uvec2 um2 = max(um4.xy, um4.zw);
     uint sub_max = max(um2.x, um2.y);
@@ -346,8 +350,12 @@ void main() {
         uint high = head;
         if (q != 0u) {
             float scale_q = exp2(float(q));
-            vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + 0.5) * scale_q, notEqual(qm0, uvec4(0u)));
-            vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + 0.5) * scale_q, notEqual(qm1, uvec4(0u)));
+            float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.25;
+            float bias_hi = (pc.band_type == 0u) ? 0.5 : 0.45;
+            vec4 b0 = mix(vec4(bias_hi), vec4(bias_m1), equal(qm0, uvec4(1u)));
+            vec4 b1 = mix(vec4(bias_hi), vec4(bias_m1), equal(qm1, uvec4(1u)));
+            vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + b0) * scale_q, notEqual(qm0, uvec4(0u)));
+            vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + b1) * scale_q, notEqual(qm1, uvec4(0u)));
             vec4 err0 = av0 - rec0;
             vec4 err1 = av1 - rec1;
             vec4 sq0 = err0 * err0;

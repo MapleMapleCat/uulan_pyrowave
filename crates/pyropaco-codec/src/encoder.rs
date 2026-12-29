@@ -17,7 +17,7 @@ use uulan_pyrowave::dwt::{forward_component, Band, WaveletComponent};
 use uulan_pyrowave::error::{Error, Result};
 use uulan_pyrowave::format::{ChromaSubsampling, Plane, VideoInfo, YcbcrFrame};
 use uulan_pyrowave::geometry::Geometry;
-use uulan_pyrowave::quant::block::{quantize_block_into, QuantizedBlock};
+use uulan_pyrowave::quant::block::{quantize_block_nested_for_band_into, QuantizedBlock};
 use uulan_pyrowave::quant::csf;
 use uulan_pyrowave::quant::scale::{base_quant_code, decode_quant};
 use uulan_pyrowave::rdo::{self, Block32Rate};
@@ -740,10 +740,11 @@ impl Encoder {
                                     .copy_from_slice(&plane.data[row..row + max_lx]);
                             }
                         }
-                        quantize_block_into(
+                        quantize_block_nested_for_band_into(
                             &coeffs,
                             quant_res,
                             rdo_scale * spatial_mults[slot],
+                            band.band,
                             &mut slots[slot],
                         );
                         if slots[slot].code_word != 0 {

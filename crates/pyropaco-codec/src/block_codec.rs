@@ -18,7 +18,7 @@ use uulan_pyrowave::bitstream::{BlockHeader, BLOCK_HEADER_SIZE};
 use uulan_pyrowave::dwt::Band;
 use uulan_pyrowave::error::{Error, Result};
 use uulan_pyrowave::geometry::{BandLayout, Block32Layout};
-use uulan_pyrowave::quant::block::{dequantize_coefficient, QuantizedBlock, RD_POINTS};
+use uulan_pyrowave::quant::block::{dequantize_coefficient_for_band, QuantizedBlock, RD_POINTS};
 use uulan_pyrowave::quant::scale::{
     base_quant_code, decode_quant, modify_quant_code, quantize_code_word,
 };
@@ -643,6 +643,7 @@ pub fn decode_block32_into_plane(
         FLAG_MODE_V1_RAW => decode_v1_fallback(
             payload,
             header.ballot,
+            band.band,
             block_scale,
             header.is_tdc && is_tdc_frame,
             bx0,
@@ -831,7 +832,7 @@ fn decode_ht_slot(
                 != 0;
             let px = sx + lx;
             if py < plane.height && px < plane.width {
-                let val = dequantize_coefficient(m, neg, block_scale, qsc);
+                let val = dequantize_coefficient_for_band(m, neg, block_scale, qsc, band_type);
                 if accumulate {
                     plane.data[row + px] += val;
                 } else {
@@ -892,9 +893,11 @@ fn decode_ht_v2(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_v1_fallback(
     payload: &[u8],
     ballot: u16,
+    band_type: usize,
     block_scale: f32,
     accumulate: bool,
     bx0: usize,
@@ -965,7 +968,7 @@ fn decode_v1_fallback(
                 let px = sb_x + (k >> 1);
                 let py = sb_y + (k & 1);
                 if py < plane.height && px < plane.width {
-                    let val = dequantize_coefficient(m, neg, block_scale, qsc);
+                    let val = dequantize_coefficient_for_band(m, neg, block_scale, qsc, band_type);
                     if accumulate {
                         plane.data[py * plane.width + px] += val;
                     } else {
