@@ -2,7 +2,7 @@
 //!
 //! 完整 GPU 流水线（全过程零 CPU 介入）：
 //! 输入上传 / 外部 GPU 零拷贝 → 5 级前向 CDF 9/7 DWT（复用 `dwt.comp`）→
-//! 融合块自适应量化 + O(1) HT-v2 码率估计 + 寄存器位平面转置（`ht_quant.comp`）→
+//! 融合块自适应量化 + HT 与 Raw 精确计费 + 寄存器位平面转置（`ht_quant.comp`）→
 //! 3 阶段 GPU RDO（复用 `rdo_analyze/finalize/resolve.comp`）→
 //! 16-lane subgroup HT-PyroPaCo v2 熵打包（`ht_pack.comp`）→
 //! 可选 TDC 闭环参考金字塔更新（`ht_dequant.comp` `UPDATE_REF=1`）→ 回读。
@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use uulan_pyrowave::error::{Error, Result};
 use uulan_pyrowave::format::{ChromaSubsampling, YcbcrFrame};
 use uulan_pyrowave::geometry::{ComponentGeometry, Geometry, DECOMPOSITION_LEVELS};
@@ -55,8 +56,8 @@ enum InputMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpKind {
-    DwtDc,
-    Dwt,
+    DwtDc(Precision),
+    Dwt(Precision),
     Quant,
     RdoAnalyze,
     RdoFinalize,
@@ -284,7 +285,7 @@ impl GpuEncoder {
                 .descriptor_count(total_sets + 16),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(total_sets * 12 + 32),
+                .descriptor_count(total_sets * 13 + 32),
         ];
         let desc_pool = unsafe {
             device.create_descriptor_pool(
@@ -317,6 +318,14 @@ impl GpuEncoder {
 
         for level in 0..DECOMPOSITION_LEVELS {
             let mut first_in_level = true;
+            // Mixed 模式下：level 0..1 输出为 R16_SFLOAT（FP32 SLM + 出口 RNE），
+            // level 2..4 输出为 R32_SFLOAT，直接切到纯 Fp32 管线，零 FP16 截断。
+            let level_precision =
+                if precision == Precision::Mixed && !pyramid.level_is_f16(level) {
+                    Precision::Fp32
+                } else {
+                    precision
+                };
             for c in 0..3 {
                 let comp = &geometry.components[c];
                 if level < comp.first_level {
@@ -331,7 +340,7 @@ impl GpuEncoder {
                         OpSlot::FirstLevelDwt(c),
                         comp.width as u32,
                         comp.height as u32,
-                        OpKind::DwtDc,
+                        OpKind::DwtDc(level_precision),
                     )
                 } else {
                     let set = shared_dwt_sets.next().expect("shared dwt set");
@@ -343,7 +352,13 @@ impl GpuEncoder {
                         vk::ImageLayout::GENERAL,
                         pyramid.layer_views[c][level].view,
                     );
-                    (set, OpSlot::Shared, aligned_w, aligned_h, OpKind::Dwt)
+                    (
+                        set,
+                        OpSlot::Shared,
+                        aligned_w,
+                        aligned_h,
+                        OpKind::Dwt(level_precision),
+                    )
                 };
                 let mut pc = [0u32; 12];
                 pc[0] = res_w;
@@ -509,7 +524,7 @@ impl GpuEncoder {
         if let Some(op) = static_ops
             .iter_mut()
             .rev()
-            .find(|o| matches!(o.kind, OpKind::Dwt | OpKind::DwtDc))
+            .find(|o| matches!(o.kind, OpKind::Dwt(_) | OpKind::DwtDc(_)))
         {
             op.timestamp = 1;
         }
@@ -667,7 +682,6 @@ impl GpuEncoder {
                 vk::BufferUsageFlags::TRANSFER_DST,
                 true,
             )?;
-
             let pack_params = VkBuf::new(ctx.clone(), 16, ssbo_rw, false)?;
             let pack_params_upload = VkBuf::new(
                 ctx.clone(),
@@ -744,6 +758,7 @@ impl GpuEncoder {
                     &block_modes,
                     &prev_nonzero,
                     &tdc_params,
+                    &shared.enc_lut,
                 );
             }
 
@@ -795,6 +810,7 @@ impl GpuEncoder {
                     &block_modes,
                     &prev_nonzero,
                     &pack_params,
+                    &slot_stats,
                 ],
             );
 
@@ -1013,8 +1029,8 @@ impl GpuEncoder {
 
     fn pipeline_for(&self, kind: OpKind) -> vk::Pipeline {
         match kind {
-            OpKind::DwtDc => self.shared.dwt_dc(self.precision),
-            OpKind::Dwt => self.shared.dwt(self.precision),
+            OpKind::DwtDc(p) => self.shared.dwt_dc(p),
+            OpKind::Dwt(p) => self.shared.dwt(p),
             OpKind::Quant => self.shared.p_quant,
             OpKind::RdoAnalyze => self.shared.p_rdo_analyze,
             OpKind::RdoFinalize => self.shared.p_rdo_finalize,
@@ -1084,10 +1100,11 @@ impl GpuEncoder {
         let idx = self.active_context;
         self.ensure_context_idle(idx)?;
 
-        for c in 0..3 {
-            let w = self.components[c].width;
-            let h = self.components[c].height;
-            let dst = self.contexts[idx].input_staging[c].as_bytes_mut();
+        let layout = &self.components;
+        let upload = |(c, buf): (usize, &mut VkBuf)| {
+            let w = layout[c].width;
+            let h = layout[c].height;
+            let dst = buf.as_bytes_mut();
             if strides[c] == w {
                 dst[..w * h].copy_from_slice(&planes[c][..w * h]);
             } else {
@@ -1097,6 +1114,14 @@ impl GpuEncoder {
                     dst[d..d + w].copy_from_slice(&planes[c][s..s + w]);
                 }
             }
+            buf.flush_all();
+        };
+        // 大帧的三个平面使用互不重叠的映射缓冲区，并行上传。小帧避免调度开销。
+        let staging = &mut self.contexts[idx].input_staging;
+        if layout[0].width * layout[0].height >= 4 * 1024 * 1024 {
+            staging.par_iter_mut().enumerate().for_each(upload);
+        } else {
+            staging.iter_mut().enumerate().for_each(upload);
         }
 
         self.record_upload_planar(idx)?;
@@ -1134,6 +1159,7 @@ impl GpuEncoder {
                 }
             }
         }
+        self.contexts[idx].input_staging[0].flush_all();
         let uv_row_bytes = self.components[1].width * 2;
         let uvh = self.components[1].height;
         {
@@ -1151,6 +1177,7 @@ impl GpuEncoder {
                 }
             }
         }
+        self.contexts[idx].uv_staging.as_ref().unwrap().flush_all();
 
         self.record_upload_nv12(idx)?;
         self.prepare_and_submit(idx, InputMode::Nv12, target_words, sequence, None, None)?;
@@ -1604,7 +1631,7 @@ impl GpuEncoder {
         );
         self.contexts[idx]
             .rdo_params_upload
-            .write_slice(0, &[target_words, 0u32, 0u32, 0u32]);
+            .write_slice(0, &[target_words]);
         self.contexts[idx].tdc_params_upload.write_slice(
             0,
             &[
@@ -1621,46 +1648,45 @@ impl GpuEncoder {
             self.record_compute_cmd(idx, mode, tdc.track_ref, acquire, release)?;
         }
 
-        // 预拷贝预期码流字节数（留 64 KiB 余量避免二次拷贝）
-        let pre_copy = ((target_words as u64 * 4 + 65536).max(256 * 1024))
-            .min(self.bitstream_capacity as u64);
-        self.contexts[idx].last_copy_bytes = pre_copy;
+        // 只有帧头的极小预算也要给 Vulkan 一个非零的复制区间。
+        let pre_copy = (u64::from(target_words.max(1)) * 4).min(self.bitstream_capacity as u64);
         let device = self.ctx.device();
         let c = &self.contexts[idx];
-        unsafe {
-            device
-                .reset_command_buffer(c.copy_cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| Error::Gpu(format!("reset copy_cmd: {e:?}")))?;
-            device
-                .begin_command_buffer(
+        // 固定预算下复用每个上下文已录制的传输命令。
+        if c.last_copy_bytes != pre_copy {
+            unsafe {
+                device
+                    .reset_command_buffer(c.copy_cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| Error::Gpu(format!("reset copy_cmd: {e:?}")))?;
+                device
+                    .begin_command_buffer(c.copy_cmd, &vk::CommandBufferBeginInfo::default())
+                    .map_err(|e| Error::Gpu(format!("begin copy_cmd: {e:?}")))?;
+                device.cmd_copy_buffer(
                     c.copy_cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| Error::Gpu(format!("begin copy_cmd: {e:?}")))?;
-            device.cmd_copy_buffer(
-                c.copy_cmd,
-                c.bitstream.buffer,
-                c.bitstream_staging.buffer,
-                &[vk::BufferCopy::default().size(pre_copy)],
-            );
-            let host_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            device.cmd_pipeline_barrier(
-                c.copy_cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &host_b,
-                &[],
-                &[],
-            );
-            device
-                .end_command_buffer(c.copy_cmd)
-                .map_err(|e| Error::Gpu(format!("end copy_cmd: {e:?}")))?;
+                    c.bitstream.buffer,
+                    c.bitstream_staging.buffer,
+                    &[vk::BufferCopy::default().size(pre_copy)],
+                );
+                let host_b = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                device.cmd_pipeline_barrier(
+                    c.copy_cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &host_b,
+                    &[],
+                    &[],
+                );
+                device
+                    .end_command_buffer(c.copy_cmd)
+                    .map_err(|e| Error::Gpu(format!("end copy_cmd: {e:?}")))?;
+            }
+            self.contexts[idx].last_copy_bytes = pre_copy;
         }
 
+        let c = &self.contexts[idx];
         let cmds_storage: [vk::CommandBuffer; 3];
         let cmds: &[vk::CommandBuffer] = if mode == InputMode::External {
             cmds_storage = [c.compute_cmd, c.copy_cmd, vk::CommandBuffer::null()];
@@ -1694,7 +1720,7 @@ impl GpuEncoder {
         self.last_ht_blocks = counter[2];
         self.last_v1_blocks = counter[3];
 
-        // 极少数场景实际码流超出预拷贝窗口时执行一次增量补拷
+        // 预算小于必要的 CLEAR 等固定开销时，按原 API 返回完整码流。
         let copied = self.contexts[idx].last_copy_bytes as usize;
         if used_bytes > copied {
             let extra = (used_bytes - copied) as u64;
@@ -1779,6 +1805,7 @@ fn bind_quant_set(
     block_modes: &VkBuf,
     prev_nonzero: &VkBuf,
     tdc_params: &VkBuf,
+    enc_lut: &VkBuf,
 ) {
     let i_band = [vk::DescriptorImageInfo::default()
         .sampler(border_sampler)
@@ -1809,6 +1836,9 @@ fn bind_quant_set(
     let b8 = [vk::DescriptorBufferInfo::default()
         .buffer(tdc_params.buffer)
         .range(tdc_params.size)];
+    let b9 = [vk::DescriptorBufferInfo::default()
+        .buffer(enc_lut.buffer)
+        .range(enc_lut.size)];
 
     let writes = [
         vk::WriteDescriptorSet::default()
@@ -1856,6 +1886,11 @@ fn bind_quant_set(
             .dst_binding(8)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&b8),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(9)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&b9),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }

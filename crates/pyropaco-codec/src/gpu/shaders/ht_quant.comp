@@ -1,15 +1,8 @@
 #version 450
-// HT-PyroPaCo v2 融合量化 + O(1) `nz(q)` 码率估计 + 紧致位平面转置输出内核：`ht_quant.comp`
-//
-// 核心特性：
-// 1. 直接融合 4-bit 块自适应量化、死区截断、TDC L2 能量门控与 16 档失真计算；
-// 2. 利用寄存器内已有的 `nz(q) = sign_bits(q)` O(1) 估计每档 HT-v2 码率并写入 64 B `SlotStats`，
-//    直接对接复用 PyroWave 原生 3 阶段 GPU RDO（0.0 ms 额外代价，彻底消除 `paco_cost.comp`！）；
-// 3. 通过 8-lane `subgroupClusteredOr` 在寄存器内零 SLM/零 barrier 转置位平面与符号，
-//    按活跃槽动态分配紧凑 `planes_payload`（~4 MB vs 69.5 MB，16× 更低显存带宽！）。
-//
-// 调度：local_size_x = 128（16 槽 × 8 子块 = 1 个 32x32 块），dispatch(bx32, by32, 1)。
-
+// 128 线程 = 16 槽 × 8 个 4x2 子块。一次 MSB→LSB 扫描同时生成位平面、
+// 精确 HT 字节数、Raw 的符号位数和失真。截断只删除低位，保留层的上下文不变。
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -49,6 +42,7 @@ layout(std430, binding = 8) readonly buffer TdcParams {
     uint refresh_end;
     float hysteresis;
 } tdc_params;
+layout(std430, binding = 9) readonly buffer EncLutBuf { uint16_t tbl[]; } enc_lut;
 
 shared float s_intra_e[16];
 shared float s_diff_e[16];
@@ -66,6 +60,20 @@ layout(push_constant) uniform Registers {
     vec2 inv_res;
     uint band_type;
 } pc;
+
+// 每个 4x2 子块含左右两个 2x2 Quad，位序与 extract_quad4 相同。
+uint quad_bits(uvec4 v) {
+    return (v.x & 1u) | ((v.z & 1u) << 1u) | ((v.y & 1u) << 2u) | ((v.w & 1u) << 3u);
+}
+
+uint code_len(uint i) {
+    return uint(enc_lut.tbl[i]) >> 8u;
+}
+
+uint quad_len(uint old4, uint new4) {
+    uint base = old4 == 0u ? 320u + pc.band_type * 16u : 384u + old4 * 16u;
+    return code_len(base + new4);
+}
 
 float cluster_add8f(float v) {
     v += subgroupShuffleXor(v, 1u);
@@ -183,7 +191,8 @@ void main() {
             if (use_tdc) {
                 mode = (any_act != 0u) ? 1u : 2u;
             } else if (any_act != 0u) {
-                mode = 0u;
+                // bit 2 与 v1 共用，表示该 Intra 块截空时须写 CLEAR。
+                mode = prev_nonzero.nz[block_index] != 0u ? 4u : 0u;
             } else {
                 mode = (prev_nonzero.nz[block_index] != 0u) ? 3u : 2u;
             }
@@ -224,107 +233,71 @@ void main() {
         return;
     }
 
-    // 1) 统计 q = 0..msb 的 nz(q)、v1_cost(q) 与 fp16 失真。
-    uint planes = quality + plane_code;
-    uint sign_bits0 = uint(m0.x != 0u) + uint(m0.y != 0u) + uint(m0.z != 0u) + uint(m0.w != 0u)
-                    + uint(m1.x != 0u) + uint(m1.y != 0u) + uint(m1.z != 0u) + uint(m1.w != 0u);
-    uint total0 = subgroupClusteredAdd(planes | (sign_bits0 << 16u), SUB);
-
-    uint nz_q[16];
-    uint v1_c[16];
-    uint dist_hi[16];
-    if (sub == 0u) {
-        uint pb0 = total0 & 0xffffu;
-        uint sb0 = total0 >> 16u;
-        nz_q[0] = sb0;
-        v1_c[0] = pb0 * 8u + sb0;
-        dist_hi[0] = num_planes << 16u;
-    }
-
-    float overall = pc.quant_resolution * quant_scale;
-    float inv_quant = overall > 0.0 ? 1.0 / overall : 0.0;
+    // Raw 的最高三层每层各有 0..8 个 4x2 子块，其余每层固定 8 字节。
+    // words[0] 高 16 位 = [msb:4 | 第三层:4 | 第二层:4 | 第一层:4]。
+    int gap = int(msb) - findMSB(sub_max);
+    uint counts = subgroupClusteredAdd(uint(gap == 0) | (uint(gap <= 1) << 4u)
+                                      | (uint(gap <= 2) << 8u), SUB);
+    uint head = (msb << 28u) | (counts << 16u);
+    float inv_quant = 1.0 / (pc.quant_resolution * quant_scale);
     float factor = pc.rdo_scale * inv_quant * inv_quant;
+    uint shift = ((sub & 1u) * 16u) + ((sub >> 2u) * 4u);
+    bool is_hi = (sub & 2u) != 0u;
+    uint tile = (sub >> 2u) | (sub & 2u);
+    uint old0 = 0u, old1 = 0u;
+    uint ht_bits = 0u;
 
-    for (uint q = 1u; q <= msb; ++q) {
+    for (int p = int(msb); p >= 0; --p) {
+        uint q = uint(p);
+        uint depth = msb - q;
         uvec4 qm0 = m0 >> q;
         uvec4 qm1 = m1 >> q;
-        bvec4 nz0 = notEqual(qm0, uvec4(0u));
-        bvec4 nz1 = notEqual(qm1, uvec4(0u));
-        uint sign_bits = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w)
-                       + uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+        uint a = quad_bits(qm0);
+        uint b = quad_bits(qm1);
+        uint rows = (a & 3u) | ((b & 3u) << 2u) | ((a & 12u) << 6u) | ((b & 12u) << 8u);
+        uint pw = rows << shift;
+        uint lo = subgroupClusteredOr(is_hi ? 0u : pw, SUB);
+        uint hi = subgroupClusteredOr(is_hi ? pw : 0u, SUB);
 
-        float scale_q = exp2(float(q));
-        vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + 0.5) * scale_q, nz0);
-        vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + 0.5) * scale_q, nz1);
-        vec4 err0 = av0 - rec0;
-        vec4 err1 = av1 - rec1;
-        vec4 sq0 = err0 * err0;
-        vec4 sq1 = err1 * err1;
-        float lane_err = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
-
-        uint b4 = sub_max >> q;
-        int msb_shift = int(msb) - int(q);
-        uint early = b4 > 0u ? 1u : 0u;
-        if (msb_shift >= 3) {
-            uint sub_quality = uint(msb_shift - 2);
-            early = sub_quality + 1u;
-            b4 >>= sub_quality;
+        // 相邻两条 lane 组成一个 4x4 tile，偶数 lane 计一次 qmask。
+        uint new0 = a & ~old0, new1 = b & ~old1;
+        uint vlc = quad_len(old0, new0) + quad_len(old1, new1);
+        old0 |= a;
+        old1 |= b;
+        uint qm = (uint(new0 != 0u) | (uint(new1 != 0u) << 1u)) << ((sub & 1u) * 2u);
+        qm |= subgroupShuffleXor(qm, 1u);
+        // 8 条 lane 相加后低 8 位最多 16*6+4*6=120，中间 8 位最多 64，
+        // 高位是四个不重叠的 tile 标志，字段之间无进位。
+        uint total = vlc | (uint(bitCount(old0 | (old1 << 4u))) << 8u);
+        if ((sub & 1u) == 0u) {
+            total += code_len(192u + (pc.band_type * 2u + uint(depth > 0u)) * 16u + qm);
+            total |= uint(qm != 0u) << (16u + tile);
         }
-        if (b4 > 0u) {
-            early += uint(findMSB(b4)) + 1u;
+        total = subgroupClusteredAdd(total, SUB);
+        uint high = head;
+        if (q != 0u) {
+            float scale_q = exp2(float(q));
+            vec4 rec0 = mix(vec4(0.0), (vec4(qm0) + 0.5) * scale_q, notEqual(qm0, uvec4(0u)));
+            vec4 rec1 = mix(vec4(0.0), (vec4(qm1) + 0.5) * scale_q, notEqual(qm1, uvec4(0u)));
+            vec4 err0 = av0 - rec0;
+            vec4 err1 = av1 - rec1;
+            vec4 sq0 = err0 * err0;
+            vec4 sq1 = err1 * err1;
+            float lane_err = ((((((sq0.x + sq0.y) + sq0.z) + sq0.w) + sq1.x) + sq1.y) + sq1.z) + sq1.w;
+            high = packHalf2x16(vec2(0.0, min(cluster_add8f(lane_err) * factor, 60000.0)));
         }
-        uint plane_bytes = early > 0u ? early - 1u : 0u;
-
-        uint total_c = subgroupClusteredAdd(plane_bytes | (sign_bits << 16u), SUB);
-        float total_d = cluster_add8f(lane_err);
         if (sub == 0u) {
-            uint pb = total_c & 0xffffu;
-            uint sb = total_c >> 16u;
-            nz_q[q] = sb;
-            v1_c[q] = pb * 8u + sb;
-            dist_hi[q] = packHalf2x16(vec2(0.0, min(total_d * factor, 60000.0)));
+            planes_payload.data[slot_base + 1u + q] = uvec2(lo, hi);
+            uint nz = (total >> 8u) & 255u;
+            // 本层旧非零写细化位，新非零在末尾补符号位，两者之和正好等于 nz。
+            ht_bits += nz + (total & 255u)
+                + code_len((pc.band_type * 3u + min(depth, 2u)) * 16u + (total >> 16u));
+            uint ht_bytes = min((ht_bits + 7u) >> 3u, 129u);
+            slot_stats.stats[out_index].words[q] = high | (ht_bytes << 8u) | nz;
         }
     }
 
-    // 2) O(1) `nz(q)` HT-v2 码率估计（仅 sub==0 在寄存器内完成，零额外访存），并直接写出 `SlotStats`。
-    if (sub == 0u) {
-        float alpha = (pc.band_type == 0u) ? 0.90 : ((pc.band_type <= 2u) ? 0.93 : 0.96);
-        uint eff_c[16];
-        float cum_bits = 0.0;
-        uint prev = 0u;
-        for (int bi = int(msb); bi >= 0; --bi) {
-            uint b = uint(bi);
-            uint cur = nz_q[b];
-            float new_sig = float(cur > prev ? (cur - prev) : 0u);
-            float n_insig = float(64u > prev ? (64u - prev) : 0u);
-            float h_sig = 0.0;
-            if (new_sig > 0.0 && new_sig < n_insig) {
-                float p = new_sig / n_insig;
-                float q1 = 1.0 - p;
-                h_sig = alpha * n_insig * (-p * log2(p) - q1 * log2(q1));
-            } else if (new_sig == 0.0 && n_insig > 0.0) {
-                h_sig = 1.5;
-            }
-            cum_bits += float(prev) + h_sig;
-            prev = cur;
-
-            uint v1_tot = v1_c[b] + 24u;
-            uint payload_bits = uint(ceil(cum_bits)) + cur + 4u;
-            uint ht_tot = (payload_bits <= 512u) ? (16u + payload_bits) : v1_tot;
-            uint best_tot = min(v1_tot, ht_tot);
-            // rdo_analyze.comp 会为非零槽统一加 24 bit，此处扣回 24 使其精确对齐实际槽开销。
-            eff_c[b] = (best_tot > 25u) ? (best_tot - 24u) : 1u;
-        }
-        // 严格单调化，保证 rdo_analyze.comp 中 `s_words[q-1] - s_words[q]` 永不下溢。
-        for (uint q = 1u; q <= msb; ++q) {
-            eff_c[q] = min(eff_c[q], eff_c[q - 1u]);
-        }
-        for (uint q = 0u; q <= msb; ++q) {
-            slot_stats.stats[out_index].words[q] = dist_hi[q] | (eff_c[q] & 0xffffu);
-        }
-    }
-
-    // 3) 整槽丢弃失真（q = num_planes <= 15）。
+    // 整槽丢弃失真（q = num_planes <= 15）。
     if (num_planes <= 15u) {
         vec4 sq0 = v0 * v0;
         vec4 sq1 = v1 * v1;
@@ -335,10 +308,6 @@ void main() {
                 packHalf2x16(vec2(0.0, min(total_e * factor, 60000.0)));
         }
     }
-
-    // 4) 8-lane 寄存器级位平面转置（零 SLM / 零 barrier）并紧凑写出符号 + num_planes 个 uvec2。
-    uint shift = ((sub & 1u) * 16u) + ((sub >> 2u) * 4u);
-    bool is_hi = (sub & 2u) != 0u;
 
     uint sr0 = (uint(v0.x < 0.0) << 0u) | (uint(v0.z < 0.0) << 1u)
              | (uint(v1.x < 0.0) << 2u) | (uint(v1.z < 0.0) << 3u);
@@ -351,18 +320,5 @@ void main() {
         slot_cw.cw[out_index] = code_word;
         slot_off.off[out_index] = slot_base;
         planes_payload.data[slot_base] = uvec2(signs_lo, signs_hi);
-    }
-
-    for (uint p = 0u; p < num_planes; ++p) {
-        uint r0 = (((m0.x >> p) & 1u) << 0u) | (((m0.z >> p) & 1u) << 1u)
-                | (((m1.x >> p) & 1u) << 2u) | (((m1.z >> p) & 1u) << 3u);
-        uint r1 = (((m0.y >> p) & 1u) << 0u) | (((m0.w >> p) & 1u) << 1u)
-                | (((m1.y >> p) & 1u) << 2u) | (((m1.w >> p) & 1u) << 3u);
-        uint pw = (r0 | (r1 << 8u)) << shift;
-        uint pl_lo = subgroupClusteredOr(is_hi ? 0u : pw, SUB);
-        uint pl_hi = subgroupClusteredOr(is_hi ? pw : 0u, SUB);
-        if (sub == 0u) {
-            planes_payload.data[slot_base + 1u + p] = uvec2(pl_lo, pl_hi);
-        }
     }
 }

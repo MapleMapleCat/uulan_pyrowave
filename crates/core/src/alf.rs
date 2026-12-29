@@ -95,7 +95,8 @@ pub fn packetize_pyrowave(bitstream: &[u8], max_payload: usize) -> Option<AlfPla
     let total_blocks = w1 & 0x00ff_ffff;
     let level4_end = pyrowave_level4_end(width, height);
 
-    let mut packets: Vec<AlfPacket> = Vec::with_capacity(bitstream.len().div_ceil(max_payload).max(1));
+    let mut packets: Vec<AlfPacket> =
+        Vec::with_capacity(bitstream.len().div_ceil(max_payload).max(1));
 
     // Packet 0 always starts at offset 0 with the 8-byte SequenceHeader and is marked critical.
     let mut cur = AlfPacket {
@@ -317,9 +318,7 @@ mod tests {
     }
 
     fn push_block(buf: &mut Vec<u8>, seq: u8, block_index: u32, words: u16) {
-        let word0 = 0x0001u32
-            | (((words & 0x0fff) as u32) << 16)
-            | (((seq as u32) & 0x7) << 28);
+        let word0 = 0x0001u32 | (((words & 0x0fff) as u32) << 16) | (((seq as u32) & 0x7) << 28);
         let word1 = 10u32 | ((block_index & 0x00ff_ffff) << 8);
         buf.extend_from_slice(&word0.to_le_bytes());
         buf.extend_from_slice(&word1.to_le_bytes());
@@ -392,12 +391,33 @@ mod tests {
     #[test]
     fn uso_batch_seg_size_enforces_fill_and_mtu_bounds() {
         let pkts = vec![
-            AlfPacket { start: 0, end: 1200, blocks: 4, critical: false, has_seq_hdr: false },
-            AlfPacket { start: 1200, end: 2350, blocks: 4, critical: false, has_seq_hdr: false },
-            AlfPacket { start: 2350, end: 2450, blocks: 1, critical: false, has_seq_hdr: false },
+            AlfPacket {
+                start: 0,
+                end: 1200,
+                blocks: 4,
+                critical: false,
+                has_seq_hdr: false,
+            },
+            AlfPacket {
+                start: 1200,
+                end: 2350,
+                blocks: 4,
+                critical: false,
+                has_seq_hdr: false,
+            },
+            AlfPacket {
+                start: 2350,
+                end: 2450,
+                blocks: 1,
+                critical: false,
+                has_seq_hdr: false,
+            },
         ];
         // First two are ~1200 B & ~1150 B: high fill -> approved with seg_size = 32 + 2 + 1200 = 1234.
-        assert_eq!(compute_uso_batch_seg_size(&pkts, 0, 2, 1400), Some(PYRO_BLK_HEADER + 2 + 1200));
+        assert_eq!(
+            compute_uso_batch_seg_size(&pkts, 0, 2, 1400),
+            Some(PYRO_BLK_HEADER + 2 + 1200)
+        );
         // Exceeds tight MTU -> rejected.
         assert_eq!(compute_uso_batch_seg_size(&pkts, 0, 2, 1200), None);
         // Mixing a 1150 B packet with a tiny 100 B packet drops fill below 70% -> rejected.

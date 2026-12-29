@@ -99,7 +99,8 @@ impl Block32Rate {
     ///
     /// 与 [`Self::analyze`] 的区别在于将循环内外翻转并在 `q >= num_planes` 段复用“整块丢弃”率点，
     /// 既减少重复 `f16 -> f32` 解码，又保证非空块按 0..16 原顺序累加、逐 ULP 等价。
-    pub(crate) fn analyze_compact(blocks: &[CompactQuantBlock]) -> Self {
+    /// `clear_if_empty` 仅用于 TDC 帧中须覆盖旧参考的 Intra 块。非空档位已包含块头。
+    pub(crate) fn analyze_compact(blocks: &[CompactQuantBlock], clear_if_empty: bool) -> Self {
         debug_assert!(blocks.len() <= 16);
         let mut bits = [0u32; 16];
         let mut dist = [0.0f32; 16];
@@ -138,6 +139,9 @@ impl Block32Rate {
         }
 
         let mut rate = Self::default();
+        if clear_if_empty {
+            rate.words.fill((crate::bitstream::BLOCK_HEADER_SIZE / 4) as u32);
+        }
         if !any_nonempty {
             return rate;
         }

@@ -394,12 +394,27 @@ impl GpuDecoder {
                 }
                 let is_final = level == comp.first_level;
                 let (kind, shared_set, slot) = if is_final {
+                    // 末级直接写入 R8_UNORM：Mixed 下与 Fp32 一致走纯 FP32 合成输出。
+                    let final_precision = if precision == Precision::Mixed {
+                        Precision::Fp32
+                    } else {
+                        precision
+                    };
                     (
-                        PipelineKind::IdwtFinal(precision),
+                        PipelineKind::IdwtFinal(final_precision),
                         vk::DescriptorSet::null(),
                         DecodeOpSlot::FinalIdwt(component),
                     )
                 } else {
+                    // 中间级写回上一级 `ll_views[component][level - 1]`：
+                    // Mixed 模式下，目标为 R32_SFLOAT（level 4→3、3→2）直接走 Fp32 管线，
+                    // 目标为 R16_SFLOAT（level 2→1、1→0）走 Mixed（FP32 SLM + 出口 RNE）。
+                    let dst_precision =
+                        if precision == Precision::Mixed && !pyramid.level_is_f16(level - 1) {
+                            Precision::Fp32
+                        } else {
+                            precision
+                        };
                     let set = shared_idwt_sets.next().expect("shared idwt set");
                     ws.bind_dwt_set(
                         set,
@@ -408,7 +423,7 @@ impl GpuDecoder {
                         vk::ImageLayout::GENERAL,
                         pyramid.ll_views[component][level - 1].view,
                     );
-                    (PipelineKind::Idwt(precision), set, DecodeOpSlot::SharedIdwt)
+                    (PipelineKind::Idwt(dst_precision), set, DecodeOpSlot::SharedIdwt)
                 };
                 static_ops.push(StaticDecodeOp {
                     kind,

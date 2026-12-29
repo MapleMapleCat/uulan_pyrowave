@@ -61,6 +61,12 @@ use crate::quant::scale::{
 };
 use crate::rdo::{self, Block32Rate, RdoScratch};
 
+/// 完整帧字节预算扣除 sequence 头后，向下取整到 32 位字。
+#[inline]
+fn payload_budget_words(target_bytes: usize) -> usize {
+    target_bytes.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE) / 4
+}
+
 /// 一个已经完整打包的 32x32 块包（含 8 字节头）。
 #[derive(Clone, Debug)]
 pub struct EncodedBlock {
@@ -655,13 +661,9 @@ impl Encoder {
     ) -> Result<SequenceHeader> {
         self.validate_nv12(y, y_stride, uv, uv_stride, target_bytes)?;
         let sequence = self.sequence;
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
-
         #[cfg(feature = "vulkan")]
         {
+            let target_words = payload_budget_words(target_bytes) as u32;
             let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
@@ -711,13 +713,9 @@ impl Encoder {
     ) -> Result<SequenceHeader> {
         self.validate_planes(planes, strides, target_bytes)?;
         let sequence = self.sequence;
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
-
         #[cfg(feature = "vulkan")]
         {
+            let target_words = payload_budget_words(target_bytes) as u32;
             let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
@@ -774,13 +772,9 @@ impl Encoder {
             });
         }
         let sequence = self.sequence;
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
-
         #[cfg(feature = "vulkan")]
         {
+            let target_words = payload_budget_words(target_bytes) as u32;
             let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
@@ -834,10 +828,7 @@ impl Encoder {
             });
         }
         let sequence = self.sequence;
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
+        let target_words = payload_budget_words(target_bytes) as u32;
         let tdc_frame = self.gpu_tdc_frame();
         let mut guard = self
             .gpu
@@ -882,10 +873,7 @@ impl Encoder {
             });
         }
         let sequence = self.sequence;
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
+        let target_words = payload_budget_words(target_bytes) as u32;
         let tdc_frame = self.gpu_tdc_frame();
         let mut guard = self
             .gpu
@@ -988,13 +976,9 @@ impl Encoder {
         sequence: u8,
     ) -> Result<EncodedFrame> {
         // 预算先向下 4 字节对齐，再扣除 8 字节 sequence 头换算为 payload 32 位字预算。
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
-
         #[cfg(feature = "vulkan")]
         {
+            let target_words = payload_budget_words(target_bytes) as u32;
             let tdc_frame = self.gpu_tdc_frame();
             let mut guard = self
                 .gpu
@@ -1283,13 +1267,9 @@ impl Encoder {
         sequence: u8,
     ) -> Result<EncodedFrame> {
         // sequence 头在 payload 预算之外；payload 按 32 位字对齐。
-        let aligned_target = target_bytes & !3;
-        let payload_target_bytes =
-            aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
-        let target_words = (payload_target_bytes / 4) as u32;
-
         #[cfg(feature = "vulkan")]
         {
+            let target_words = payload_budget_words(target_bytes) as u32;
             let tdc_frame = self.gpu_tdc_frame();
             // GPU 路径：锁一直持有到读取压缩码流/meta 结束。
             let mut guard = self
@@ -1775,6 +1755,7 @@ fn prepare_pack_metas_with_ws(
 
     // 按 32x32 块粒度并行聚合 16 个 8x8 子块的 RD 率点；TDC 帧的 SKIP/CLEAR 块不参与 RDO。
     let modes = ws.block_modes.as_slice();
+    let prev_nonzero = ws.prev_nonzero.as_slice();
     ws.rates
         .par_iter_mut()
         .zip(ws.blocks.par_chunks_exact(16))
@@ -1783,20 +1764,19 @@ fn prepare_pack_metas_with_ws(
             if is_tdc_frame && matches!(modes[bi], BLOCK_MODE_SKIP | BLOCK_MODE_CLEAR) {
                 *rate = Block32Rate::default();
             } else {
-                *rate = Block32Rate::analyze_compact(chunk);
+                let clear_if_empty =
+                    is_tdc_frame && modes[bi] == BLOCK_MODE_INTRA && prev_nonzero[bi] != 0;
+                *rate = Block32Rate::analyze_compact(chunk, clear_if_empty);
             }
         });
 
     // 预算边界对齐：向下取整到 4 字节，扣除 sequence 头与显式 CLEAR 块的固定 2 字/块。
-    let aligned_target = target_bytes & !3;
-    let payload_target_bytes =
-        aligned_target.saturating_sub(crate::bitstream::SEQUENCE_HEADER_SIZE);
     let clear_words: u64 = if is_tdc_frame {
         modes.iter().filter(|&&m| m == BLOCK_MODE_CLEAR).count() as u64 * 2
     } else {
         0
     };
-    let target_words = ((payload_target_bytes / 4) as u64).saturating_sub(clear_words);
+    let target_words = (payload_budget_words(target_bytes) as u64).saturating_sub(clear_words);
     let (quant, _, _, _) = rdo::resolve_with_scratch(
         &ws.rates,
         geometry.block_index_shamt,
@@ -1809,8 +1789,6 @@ fn prepare_pack_metas_with_ws(
     let mut running_offset = crate::bitstream::SEQUENCE_HEADER_SIZE;
     let blocks = ws.blocks.as_slice();
     let rates = ws.rates.as_slice();
-    let modes = ws.block_modes.as_slice();
-    let prev_nonzero = ws.prev_nonzero.as_slice();
 
     for block_index in 0..block_count {
         let mode = if is_tdc_frame {
@@ -1821,7 +1799,10 @@ fn prepare_pack_metas_with_ws(
         if mode == BLOCK_MODE_SKIP {
             continue;
         }
-        if mode == BLOCK_MODE_CLEAR {
+        let q = quant[block_index] as u32;
+        let words = rates[block_index].words[q as usize];
+        // 显式 CLEAR 的开销已预扣；RDO 截空的 Intra 块按仅含块头的率点计费。
+        if mode == BLOCK_MODE_CLEAR || words == (BLOCK_HEADER_SIZE / 4) as u32 {
             ws.pack_metas.push(BlockPackMeta {
                 block_index: block_index as u32,
                 q: 0,
@@ -1840,26 +1821,7 @@ fn prepare_pack_metas_with_ws(
             continue;
         }
 
-        let q = quant[block_index] as u32;
-        // O(1) 跳过 RDO 截断后为空的 32x32 块；若为 TDC 帧中的 Intra 块且上一帧非零，发 8B CLEAR 防止旧帧残留。
-        if rates[block_index].words[q as usize] == 0 {
-            if is_tdc_frame && mode == BLOCK_MODE_INTRA && prev_nonzero[block_index] != 0 {
-                ws.pack_metas.push(BlockPackMeta {
-                    block_index: block_index as u32,
-                    q: 0,
-                    ballot: 0,
-                    num_active: 0,
-                    raw_size: BLOCK_HEADER_SIZE as u16,
-                    padded_size: BLOCK_HEADER_SIZE as u16,
-                    payload_words: 2,
-                    total_sign_bits: 0,
-                    is_tdc: false,
-                    out_offset: running_offset,
-                    active_slots: [0; 16],
-                    active_codes: [0; 16],
-                });
-                running_offset += BLOCK_HEADER_SIZE;
-            }
+        if words == 0 {
             continue;
         }
         let base = block_index * 16;

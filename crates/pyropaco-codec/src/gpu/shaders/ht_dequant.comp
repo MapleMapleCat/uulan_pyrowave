@@ -1,7 +1,14 @@
 #version 450
 // HT-PyroPaCo v2 直写 2D Tiled 小波金字塔解码反量化着色器：`ht_dequant.comp`
 // 编译 4 个变体：COEFF_FMT={r16f, r32f} × UPDATE_REF={0 (解码端), 1 (编码端 TDC 闭环参考更新)}。
+// 支持两种块模式：0=整块 v1 Raw，1=整块 HT-v2（单槽上限 128 B，零块内分支发散）。
 // 调度：local_size_x = 64（横向 4 块/WG × 16 线程/块），dispatch(ceil(blocks_x_32 / 4), blocks_y_32, 1)。
+//
+// 性能优化：
+// - HT 路径：以写一次位平面缓存 `s_planes` 替代 `s_mag` 逐系数 SLM RMW（零清零、SLM 事务降 ~15–20×），
+//   配合批量 `bitin_read_n`、全零行/半槽跳过、`uvec4` 向量化组装与无分支 IEEE-754 符号异或；
+// - v1 回退路径：`bs32` 4 字节批量加载 + `uvec4` 向量化移位 + 批量符号读取；
+// - `BitIn` 带包尾边界保护，损坏码流绝不越界读出缓冲区。
 
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -47,8 +54,8 @@ layout(push_constant) uniform Registers {
     uint band_type;
 } pc;
 
-shared uint s_dec[400];    // 1,600 B（25 上下文 × 64 B，空 WG 零加载秒退）
-shared uint s_mag[32][65]; // 8,320 B（每槽 64 × u16 幅值，零 bank conflict）
+shared uint s_dec[400];       // 1,600 B（25 上下文 × 64 B，纯 v1 WG 零加载跳过）
+shared uint s_planes[32][65]; // 8,320 B（HT: 最多 16 平面 × 2 u32 写一次；v1-0x00: 8 子块 × 4 u32，零 bank conflict）
 shared uint s_wg_any_ht;
 
 uint cluster16_inclusive_add(uint v, uint lane16) {
@@ -74,14 +81,20 @@ struct BitIn {
     uint b_off;
     uint w0;
     uint w1;
+    uint w_end;
 };
 
-BitIn bitin_init(uint global_bit) {
+uint load_bs32_safe(uint idx, uint w_end) {
+    return (idx < w_end) ? bs32.data[idx] : 0u;
+}
+
+BitIn bitin_init(uint global_bit, uint packet_end) {
     BitIn r;
     r.w_idx = global_bit >> 5u;
     r.b_off = global_bit & 31u;
-    r.w0 = bs32.data[r.w_idx];
-    r.w1 = bs32.data[r.w_idx + 1u];
+    r.w_end = (packet_end + 3u) >> 2u;
+    r.w0 = load_bs32_safe(r.w_idx, r.w_end);
+    r.w1 = load_bs32_safe(r.w_idx + 1u, r.w_end);
     return r;
 }
 
@@ -97,18 +110,25 @@ void bitin_consume(inout BitIn r, uint len) {
         r.b_off -= 32u;
         r.w_idx++;
         r.w0 = r.w1;
-        r.w1 = bs32.data[r.w_idx + 1u];
+        r.w1 = load_bs32_safe(r.w_idx + 1u, r.w_end);
     }
 }
 
-uint bitin_read1(inout BitIn r) {
-    uint b = (r.w0 >> r.b_off) & 1u;
-    bitin_consume(r, 1u);
-    return b;
+// 批量读取 1..=32 位（单次 refill 检查，替代逐位循环分支）。
+uint bitin_read_n(inout BitIn r, uint n) {
+    uint v = r.w0 >> r.b_off;
+    if (r.b_off + n > 32u) {
+        v |= r.w1 << (32u - r.b_off);
+    }
+    uint mask = (n == 32u) ? 0xffffffffu : ((1u << n) - 1u);
+    bitin_consume(r, n);
+    return v & mask;
 }
 
-void mag_or(uint lid, uint idx, uint bit_mask) {
-    s_mag[idx >> 1u][lid] |= (bit_mask << ((idx & 1u) * 16u));
+float apply_sign_branchless(float v, uint nz, uint sign_word, inout uint cursor) {
+    uint flip = ((sign_word >> cursor) & nz) << 31u;
+    cursor += nz;
+    return uintBitsToFloat(floatBitsToUint(v) ^ flip);
 }
 
 void clear_block32(ivec2 blk_origin, uint slot) {
@@ -122,6 +142,258 @@ void clear_slot8(ivec2 slot_origin) {
     for (int y = 0; y < 8; ++y) {
         for (int x = 0; x < 8; ++x) {
             imageStore(uCoeff, slot_origin + ivec2(x, y), vec4(0.0));
+        }
+    }
+}
+
+void store_v1_subblock(
+    ivec2 base,
+    uvec4 m_lo,
+    uvec4 m_hi,
+    float scale,
+    uint sign_word,
+    bool accumulate
+) {
+    bvec4 nz0 = notEqual(m_lo, uvec4(0u));
+    bvec4 nz1 = notEqual(m_hi, uvec4(0u));
+    vec4 v0 = mix(vec4(0.0), (vec4(m_lo) + 0.5) * scale, nz0);
+    vec4 v1 = mix(vec4(0.0), (vec4(m_hi) + 0.5) * scale, nz1);
+    uint cursor = 0u;
+    v0.x = apply_sign_branchless(v0.x, uint(nz0.x), sign_word, cursor);
+    v0.y = apply_sign_branchless(v0.y, uint(nz0.y), sign_word, cursor);
+    v0.z = apply_sign_branchless(v0.z, uint(nz0.z), sign_word, cursor);
+    v0.w = apply_sign_branchless(v0.w, uint(nz0.w), sign_word, cursor);
+    v1.x = apply_sign_branchless(v1.x, uint(nz1.x), sign_word, cursor);
+    v1.y = apply_sign_branchless(v1.y, uint(nz1.y), sign_word, cursor);
+    v1.z = apply_sign_branchless(v1.z, uint(nz1.z), sign_word, cursor);
+    v1.w = apply_sign_branchless(v1.w, uint(nz1.w), sign_word, cursor);
+
+    if (accumulate) {
+        if (nz0.x) { ivec2 p = base + ivec2(0, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.x)); }
+        if (nz0.y) { ivec2 p = base + ivec2(0, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.y)); }
+        if (nz0.z) { ivec2 p = base + ivec2(1, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.z)); }
+        if (nz0.w) { ivec2 p = base + ivec2(1, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.w)); }
+        if (nz1.x) { ivec2 p = base + ivec2(2, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.x)); }
+        if (nz1.y) { ivec2 p = base + ivec2(2, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.y)); }
+        if (nz1.z) { ivec2 p = base + ivec2(3, 0); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.z)); }
+        if (nz1.w) { ivec2 p = base + ivec2(3, 1); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.w)); }
+    } else {
+        imageStore(uCoeff, base + ivec2(0, 0), vec4(v0.x));
+        imageStore(uCoeff, base + ivec2(0, 1), vec4(v0.y));
+        imageStore(uCoeff, base + ivec2(1, 0), vec4(v0.z));
+        imageStore(uCoeff, base + ivec2(1, 1), vec4(v0.w));
+        imageStore(uCoeff, base + ivec2(2, 0), vec4(v1.x));
+        imageStore(uCoeff, base + ivec2(2, 1), vec4(v1.y));
+        imageStore(uCoeff, base + ivec2(3, 0), vec4(v1.z));
+        imageStore(uCoeff, base + ivec2(3, 1), vec4(v1.w));
+    }
+}
+
+void unpack_v1_subblock_planes(
+    uint byte_offset,
+    uint planes,
+    uint packet_end,
+    out uvec4 m_lo,
+    out uvec4 m_hi
+) {
+    m_lo = uvec4(0u);
+    m_hi = uvec4(0u);
+    uint safe_planes = (byte_offset < packet_end) ? min(planes, packet_end - byte_offset) : 0u;
+    if (safe_planes > 0u) {
+        uint w_idx = byte_offset >> 2u;
+        uint b_in_w = byte_offset & 3u;
+        uint word = bs32.data[w_idx] >> (b_in_w * 8u);
+        uint rem_in_word = 4u - b_in_w;
+        for (uint p = 0u; p < safe_planes; ++p) {
+            if (rem_in_word == 0u) {
+                word = bs32.data[++w_idx];
+                rem_in_word = 4u;
+            }
+            uint b = word & 0xffu;
+            word >>= 8u;
+            rem_in_word--;
+            m_lo = (m_lo << 1u) | ((uvec4(b) >> uvec4(0u, 1u, 2u, 3u)) & 1u);
+            m_hi = (m_hi << 1u) | ((uvec4(b) >> uvec4(4u, 5u, 6u, 7u)) & 1u);
+        }
+        if (safe_planes < planes) {
+            uint pad_shift = planes - safe_planes;
+            m_lo <<= pad_shift;
+            m_hi <<= pad_shift;
+        }
+    }
+}
+
+// 解码单个 HT-v2 槽位（供 flags == 0x01 与 flags == 0x02 共享）。
+void decode_ht_slot_to_image(
+    uint lid,
+    uint slot_byte_off,
+    uint slot_bytes,
+    uint meta_b,
+    float block_scale,
+    bool accumulate,
+    ivec2 slot_origin
+) {
+    uint mp = (meta_b & 0xfu) + 1u;
+    uint qsc = (meta_b >> 4u) & 0xfu;
+    uint slot_end = slot_byte_off + slot_bytes;
+
+    BitIn rdr = bitin_init(slot_byte_off * 8u, slot_end);
+    uint sig_lo = 0u;
+    uint sig_hi = 0u;
+
+    for (int pi = int(mp) - 1; pi >= 0; pi--) {
+        uint p = uint(pi);
+        uint rel_depth = (mp - 1u) - p;
+
+        // (a) 批量读行内细化位（全零直接跳过循环，零 SLM RMW）
+        uint ref_lo = 0u;
+        uint n_ref0 = uint(bitCount(sig_lo));
+        if (n_ref0 != 0u) {
+            uint rb = bitin_read_n(rdr, n_ref0);
+            uint m0 = sig_lo;
+            while (rb != 0u) {
+                uint idx = uint(findLSB(m0));
+                m0 &= m0 - 1u;
+                if ((rb & 1u) != 0u) ref_lo |= (1u << idx);
+                rb >>= 1u;
+            }
+        }
+        uint ref_hi = 0u;
+        uint n_ref1 = uint(bitCount(sig_hi));
+        if (n_ref1 != 0u) {
+            uint rb = bitin_read_n(rdr, n_ref1);
+            uint m1 = sig_hi;
+            while (rb != 0u) {
+                uint idx = uint(findLSB(m1));
+                m1 &= m1 - 1u;
+                if ((rb & 1u) != 0u) ref_hi |= (1u << idx);
+                rb >>= 1u;
+            }
+        }
+
+        // (b) 4x4 零跳过 + 2x2 Quad 6-bit 查表（无分支位插入，零 SLM RMW）
+        uint te = dec_lut_lookup(pc.band_type * 3u + min(rel_depth, 2u), bitin_peek6(rdr));
+        uint tm = te & 0xfu;
+        bitin_consume(rdr, te >> 4u);
+
+        uint new_lo = 0u;
+        uint new_hi = 0u;
+        while (tm != 0u) {
+            uint t = uint(findLSB(tm));
+            tm &= tm - 1u;
+            uint tx = t & 1u;
+            uint ty = t >> 1u;
+            uint qe = dec_lut_lookup(12u + pc.band_type * 2u + uint(rel_depth > 0u), bitin_peek6(rdr));
+            uint qm = qe & 0xfu;
+            bitin_consume(rdr, qe >> 4u);
+
+            while (qm != 0u) {
+                uint qq = uint(findLSB(qm));
+                qm &= qm - 1u;
+                uint qx = qq & 1u;
+                uint qy = qq >> 1u;
+                uint old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qx, qy);
+                uint k_insig = 4u - uint(bitCount(old4));
+                uint pat = 0u;
+                if (k_insig == 4u) {
+                    uint pe = dec_lut_lookup(20u + pc.band_type, bitin_peek6(rdr));
+                    pat = pe & 0xfu;
+                    bitin_consume(rdr, pe >> 4u);
+                } else if (k_insig == 3u) {
+                    uint pe = dec_lut_lookup(24u, bitin_peek6(rdr));
+                    uint sym = pe & 0xfu;
+                    bitin_consume(rdr, pe >> 4u);
+                    pat = unpack_insig_bits(sym, old4);
+                } else if (k_insig == 2u) {
+                    uint p2 = bitin_peek6(rdr);
+                    uint sym;
+                    if ((p2 & 1u) == 0u) { sym = 1u; bitin_consume(rdr, 1u); }
+                    else { sym = 2u + ((p2 >> 1u) & 1u); bitin_consume(rdr, 2u); }
+                    pat = unpack_insig_bits(sym, old4);
+                } else {
+                    pat = (~old4) & 0xfu;
+                }
+                uint sh = qy * 16u + (tx * 4u + qx * 2u);
+                uint bits = ((pat & 3u) | ((pat & 12u) << 6u)) << sh;
+                if (ty == 0u) new_lo |= bits; else new_hi |= bits;
+            }
+        }
+        s_planes[p * 2u][lid] = new_lo | ref_lo;
+        s_planes[p * 2u + 1u][lid] = new_hi | ref_hi;
+        sig_lo |= new_lo;
+        sig_hi |= new_hi;
+    }
+
+    // (c) 按上/下半槽批量读取符号位 + 逐行 uvec4 向量化组装直写金字塔
+    float scale = block_scale * decode_quant_scale(qsc);
+    for (uint half_i = 0u; half_i < 2u; ++half_i) {
+        uint sig = (half_i == 0u) ? sig_lo : sig_hi;
+        uint n_half = uint(bitCount(sig));
+        if (n_half == 0u) {
+            if (!accumulate) {
+                for (int ry = 0; ry < 4; ++ry) {
+                    int y = int(half_i * 4u) + ry;
+                    for (int x = 0; x < 8; ++x) {
+                        imageStore(uCoeff, slot_origin + ivec2(x, y), vec4(0.0));
+                    }
+                }
+            }
+            continue;
+        }
+        uint half_signs = bitin_read_n(rdr, n_half);
+        uint sign_cursor = 0u;
+
+        for (uint ry = 0u; ry < 4u; ++ry) {
+            int y = int(half_i * 4u + ry);
+            uint row_sig = (sig >> (ry * 8u)) & 0xffu;
+            if (row_sig == 0u) {
+                if (!accumulate) {
+                    for (int x = 0; x < 8; ++x) {
+                        imageStore(uCoeff, slot_origin + ivec2(x, y), vec4(0.0));
+                    }
+                }
+                continue;
+            }
+            uvec4 m_lo = uvec4(0u);
+            uvec4 m_hi = uvec4(0u);
+            uint shift_y = ry * 8u;
+            for (int pi = int(mp) - 1; pi >= 0; pi--) {
+                uint b = (s_planes[uint(pi) * 2u + half_i][lid] >> shift_y) & 0xffu;
+                m_lo = (m_lo << 1u) | ((uvec4(b) >> uvec4(0u, 1u, 2u, 3u)) & 1u);
+                m_hi = (m_hi << 1u) | ((uvec4(b) >> uvec4(4u, 5u, 6u, 7u)) & 1u);
+            }
+            bvec4 nz0 = notEqual(m_lo, uvec4(0u));
+            bvec4 nz1 = notEqual(m_hi, uvec4(0u));
+            vec4 v0 = mix(vec4(0.0), (vec4(m_lo) + 0.5) * scale, nz0);
+            vec4 v1 = mix(vec4(0.0), (vec4(m_hi) + 0.5) * scale, nz1);
+            v0.x = apply_sign_branchless(v0.x, uint(nz0.x), half_signs, sign_cursor);
+            v0.y = apply_sign_branchless(v0.y, uint(nz0.y), half_signs, sign_cursor);
+            v0.z = apply_sign_branchless(v0.z, uint(nz0.z), half_signs, sign_cursor);
+            v0.w = apply_sign_branchless(v0.w, uint(nz0.w), half_signs, sign_cursor);
+            v1.x = apply_sign_branchless(v1.x, uint(nz1.x), half_signs, sign_cursor);
+            v1.y = apply_sign_branchless(v1.y, uint(nz1.y), half_signs, sign_cursor);
+            v1.z = apply_sign_branchless(v1.z, uint(nz1.z), half_signs, sign_cursor);
+            v1.w = apply_sign_branchless(v1.w, uint(nz1.w), half_signs, sign_cursor);
+
+            if (accumulate) {
+                if (nz0.x) { ivec2 p = slot_origin + ivec2(0, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.x)); }
+                if (nz0.y) { ivec2 p = slot_origin + ivec2(1, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.y)); }
+                if (nz0.z) { ivec2 p = slot_origin + ivec2(2, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.z)); }
+                if (nz0.w) { ivec2 p = slot_origin + ivec2(3, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v0.w)); }
+                if (nz1.x) { ivec2 p = slot_origin + ivec2(4, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.x)); }
+                if (nz1.y) { ivec2 p = slot_origin + ivec2(5, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.y)); }
+                if (nz1.z) { ivec2 p = slot_origin + ivec2(6, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.z)); }
+                if (nz1.w) { ivec2 p = slot_origin + ivec2(7, y); imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v1.w)); }
+            } else {
+                imageStore(uCoeff, slot_origin + ivec2(0, y), vec4(v0.x));
+                imageStore(uCoeff, slot_origin + ivec2(1, y), vec4(v0.y));
+                imageStore(uCoeff, slot_origin + ivec2(2, y), vec4(v0.z));
+                imageStore(uCoeff, slot_origin + ivec2(3, y), vec4(v0.w));
+                imageStore(uCoeff, slot_origin + ivec2(4, y), vec4(v1.x));
+                imageStore(uCoeff, slot_origin + ivec2(5, y), vec4(v1.y));
+                imageStore(uCoeff, slot_origin + ivec2(6, y), vec4(v1.z));
+                imageStore(uCoeff, slot_origin + ivec2(7, y), vec4(v1.w));
+            }
         }
     }
 }
@@ -213,13 +485,11 @@ void main() {
     }
 
     if (ballot == 0u) {
-        // 显式 CLEAR 块：清零整个 32x32 块。
         clear_block32(blk_origin, slot);
         return;
     }
 
     bool accumulate = is_tdc_frame && is_tdc_block;
-    bool is_ht = (flags == 1u);
     bool slot_active = ((ballot >> slot) & 1u) != 0u;
     uint na = uint(bitCount(ballot));
     uint rank = uint(bitCount(ballot & ((1u << slot) - 1u)));
@@ -227,160 +497,33 @@ void main() {
     float block_scale = decode_quant_step(qcode);
     ivec2 slot_origin = blk_origin + ivec2(int((slot & 3u) * 8u), int((slot >> 2u) * 8u));
 
-    if (is_ht) {
+    if (flags == 1u) {
+        // 整块 HT-v2
         uint slot_bytes = 0u;
-        uint mp = 0u;
-        uint qsc = 0u;
+        uint meta_b = 0u;
         bool hdr_ok = (base_b + 2u * na <= packet_end);
         if (slot_active && hdr_ok) {
-            uint b = uint(bs8.data[base_b + rank]);
-            mp = (b & 0xfu) + 1u;
-            qsc = (b >> 4u) & 0xfu;
+            meta_b = uint(bs8.data[base_b + rank]);
             slot_bytes = uint(bs8.data[base_b + na + rank]);
         }
         uint byte_inc = cluster16_inclusive_add(slot_bytes, slot);
         uint slot_byte_off = base_b + 2u * na + (byte_inc - slot_bytes);
 
-        if (!slot_active) {
+        if (!slot_active || !hdr_ok || slot_byte_off + slot_bytes > packet_end) {
             if (!accumulate) clear_slot8(slot_origin);
             return;
         }
-        if (!hdr_ok || slot_byte_off + slot_bytes > packet_end) {
-            if (!accumulate) clear_slot8(slot_origin);
-            return;
-        }
-
-        for (uint j = 0u; j < 32u; j++) s_mag[j][lid] = 0u;
-
-        BitIn rdr = bitin_init(slot_byte_off * 8u);
-        uint sig_lo = 0u;
-        uint sig_hi = 0u;
-
-        for (int pi = int(mp) - 1; pi >= 0; pi--) {
-            uint p = uint(pi);
-            uint pbit = 1u << p;
-            uint rel_depth = (mp - 1u) - p;
-
-            // (a) 行内细化位
-            uint m0 = sig_lo;
-            while (m0 != 0u) {
-                uint idx = uint(findLSB(m0));
-                m0 &= m0 - 1u;
-                if (bitin_read1(rdr) != 0u) mag_or(lid, idx, pbit);
-            }
-            uint m1 = sig_hi;
-            while (m1 != 0u) {
-                uint idx = uint(findLSB(m1));
-                m1 &= m1 - 1u;
-                if (bitin_read1(rdr) != 0u) mag_or(lid, 32u + idx, pbit);
-            }
-
-            // (b) 4x4 零跳过 + 2x2 Quad 6-bit 查表
-            uint te = dec_lut_lookup(pc.band_type * 3u + min(rel_depth, 2u), bitin_peek6(rdr));
-            uint tm = te & 0xfu;
-            bitin_consume(rdr, te >> 4u);
-
-            uint new_lo = 0u;
-            uint new_hi = 0u;
-            while (tm != 0u) {
-                uint t = uint(findLSB(tm));
-                tm &= tm - 1u;
-                uint tx = t & 1u;
-                uint ty = t >> 1u;
-                uint qe = dec_lut_lookup(12u + pc.band_type * 2u + uint(rel_depth > 0u), bitin_peek6(rdr));
-                uint qm = qe & 0xfu;
-                bitin_consume(rdr, qe >> 4u);
-
-                while (qm != 0u) {
-                    uint qq = uint(findLSB(qm));
-                    qm &= qm - 1u;
-                    uint qx = qq & 1u;
-                    uint qy = qq >> 1u;
-                    uint old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qx, qy);
-                    uint k_insig = 4u - uint(bitCount(old4));
-                    uint pat = 0u;
-                    if (k_insig == 4u) {
-                        uint pe = dec_lut_lookup(20u + pc.band_type, bitin_peek6(rdr));
-                        pat = pe & 0xfu;
-                        bitin_consume(rdr, pe >> 4u);
-                    } else if (k_insig == 3u) {
-                        uint pe = dec_lut_lookup(24u, bitin_peek6(rdr));
-                        uint sym = pe & 0xfu;
-                        bitin_consume(rdr, pe >> 4u);
-                        pat = unpack_insig_bits(sym, old4);
-                    } else if (k_insig == 2u) {
-                        uint p2 = bitin_peek6(rdr);
-                        uint sym;
-                        if ((p2 & 1u) == 0u) { sym = 1u; bitin_consume(rdr, 1u); }
-                        else { sym = 2u + ((p2 >> 1u) & 1u); bitin_consume(rdr, 2u); }
-                        pat = unpack_insig_bits(sym, old4);
-                    } else {
-                        pat = (~old4) & 0xfu;
-                    }
-                    uint x0 = tx * 4u + qx * 2u;
-                    uint y0 = ty * 4u + qy * 2u;
-                    uint lo2 = pat & 3u;
-                    uint hi2 = (pat >> 2u) & 3u;
-                    if (lo2 != 0u) {
-                        uint wval = (((lo2 & 1u) != 0u) ? pbit : 0u) | (((lo2 & 2u) != 0u) ? (pbit << 16u) : 0u);
-                        s_mag[(y0 * 8u + x0) >> 1u][lid] |= wval;
-                        uint sh0 = (y0 & 3u) * 8u;
-                        if (y0 < 4u) new_lo |= (lo2 << x0) << sh0; else new_hi |= (lo2 << x0) << sh0;
-                    }
-                    if (hi2 != 0u) {
-                        uint y1 = y0 + 1u;
-                        uint wval = (((hi2 & 1u) != 0u) ? pbit : 0u) | (((hi2 & 2u) != 0u) ? (pbit << 16u) : 0u);
-                        s_mag[(y1 * 8u + x0) >> 1u][lid] |= wval;
-                        uint sh1 = (y1 & 3u) * 8u;
-                        if (y1 < 4u) new_lo |= (hi2 << x0) << sh1; else new_hi |= (hi2 << x0) << sh1;
-                    }
-                }
-            }
-            sig_lo |= new_lo;
-            sig_hi |= new_hi;
-        }
-
-        // (c) 紧接流尾读符号位并直写 2D Tiled 小波金字塔（全 f32 精度，支持 R16F 与 R32F）
-        float scale = block_scale * decode_quant_scale(qsc);
-        if (accumulate) {
-            for (uint j = 0u; j < 32u; j++) {
-                uint w = s_mag[j][lid];
-                if (w != 0u) {
-                    int y = int(j >> 2u);
-                    int x0 = int((j & 3u) * 2u);
-                    uint m0 = w & 0xffffu;
-                    uint m1 = w >> 16u;
-                    if (m0 != 0u) {
-                        float v0 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m0) + 0.5) * scale;
-                        ivec2 p0 = slot_origin + ivec2(x0, y);
-                        imageStore(uCoeff, p0, vec4(imageLoad(uCoeff, p0).x + v0));
-                    }
-                    if (m1 != 0u) {
-                        float v1 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m1) + 0.5) * scale;
-                        ivec2 p1 = slot_origin + ivec2(x0 + 1, y);
-                        imageStore(uCoeff, p1, vec4(imageLoad(uCoeff, p1).x + v1));
-                    }
-                }
-            }
-        } else {
-            for (uint j = 0u; j < 32u; j++) {
-                uint w = s_mag[j][lid];
-                int y = int(j >> 2u);
-                int x0 = int((j & 3u) * 2u);
-                float v0 = 0.0;
-                float v1 = 0.0;
-                if (w != 0u) {
-                    uint m0 = w & 0xffffu;
-                    uint m1 = w >> 16u;
-                    if (m0 != 0u) v0 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m0) + 0.5) * scale;
-                    if (m1 != 0u) v1 = (bitin_read1(rdr) != 0u ? -1.0 : 1.0) * (float(m1) + 0.5) * scale;
-                }
-                imageStore(uCoeff, slot_origin + ivec2(x0, y), vec4(v0));
-                imageStore(uCoeff, slot_origin + ivec2(x0 + 1, y), vec4(v1));
-            }
-        }
+        decode_ht_slot_to_image(
+            lid,
+            slot_byte_off,
+            slot_bytes,
+            meta_b,
+            block_scale,
+            accumulate,
+            slot_origin
+        );
     } else {
-        // v1 Raw 回退路径（全并行 16-lane subgroup 偏移）
+        // 整块 v1 Raw 回退（bs32 批量加载 + uvec4 向量化 + 批量符号读取，零 SLM 清零）
         uint cw = 0u;
         uint pb = 0u;
         bool hdr_ok = (base_b + 3u * na <= packet_end);
@@ -396,64 +539,59 @@ void main() {
         uint tot_pb = cluster16_broadcast(pb_inc, 15u);
 
         uint nz = 0u;
+        uint active_sb_mask = 0u;
         bool data_ok = hdr_ok && (base_b + na * 3u + tot_pb <= packet_end);
         if (slot_active && data_ok) {
-            for (uint j = 0u; j < 32u; j++) s_mag[j][lid] = 0u;
             uint q_bits = (cw >> 16u) & 0xfu;
-            for (uint sb = 0u; sb < 8u; sb++) {
+            for (uint sb = 0u; sb < 8u; ++sb) {
                 uint planes = q_bits + ((cw >> (2u * sb)) & 3u);
-                uint bx8 = 4u * (sb >> 2u);
-                uint by8 = 2u * (sb & 3u);
-                uint sm[8] = {0u,0u,0u,0u,0u,0u,0u,0u};
-                for (uint pi = 0u; pi < planes; pi++) {
-                    uint bv = uint(bs8.data[ppos++]);
-                    for (uint kk = 0u; kk < 8u; kk++) sm[kk] = (sm[kk] << 1u) | ((bv >> kk) & 1u);
-                }
-                for (uint kk = 0u; kk < 8u; kk++) {
-                    if (sm[kk] != 0u) {
-                        uint x = bx8 + (kk >> 1u);
-                        uint y = by8 + (kk & 1u);
-                        mag_or(lid, y * 8u + x, sm[kk]);
-                        nz++;
-                    }
-                }
+                if (planes == 0u) continue;
+                active_sb_mask |= (1u << sb);
+                uvec4 m_lo;
+                uvec4 m_hi;
+                unpack_v1_subblock_planes(ppos, planes, packet_end, m_lo, m_hi);
+                ppos += planes;
+                s_planes[sb * 4u + 0u][lid] = m_lo.x | (m_lo.y << 16u);
+                s_planes[sb * 4u + 1u][lid] = m_lo.z | (m_lo.w << 16u);
+                s_planes[sb * 4u + 2u][lid] = m_hi.x | (m_hi.y << 16u);
+                s_planes[sb * 4u + 3u][lid] = m_hi.z | (m_hi.w << 16u);
+                uvec4 nz0 = uvec4(notEqual(m_lo, uvec4(0u)));
+                uvec4 nz1 = uvec4(notEqual(m_hi, uvec4(0u)));
+                nz += (nz0.x + nz0.y + nz0.z + nz0.w) + (nz1.x + nz1.y + nz1.z + nz1.w);
             }
         }
         uint nz_inc = cluster16_inclusive_add(nz, slot);
         uint sbit_off = (base_b + na * 3u + tot_pb) * 8u + (nz_inc - nz);
 
-        if (!slot_active) {
-            if (!accumulate) clear_slot8(slot_origin);
-            return;
-        }
-        if (!data_ok) {
+        if (!slot_active || !data_ok) {
             if (!accumulate) clear_slot8(slot_origin);
             return;
         }
 
         float scale = block_scale * decode_quant_scale((cw >> 20u) & 0xfu);
-        BitIn sr = bitin_init(sbit_off);
-        for (uint sb = 0u; sb < 8u; sb++) {
-            uint bx8 = 4u * (sb >> 2u);
-            uint by8 = 2u * (sb & 3u);
-            for (uint kk = 0u; kk < 8u; kk++) {
-                uint lx = kk >> 1u;
-                uint ly = kk & 1u;
-                uint idx = (by8 + ly) * 8u + bx8 + lx;
-                uint w = s_mag[idx >> 1u][lid];
-                uint m = ((idx & 1u) == 0u) ? (w & 0xffffu) : (w >> 16u);
-                ivec2 p = slot_origin + ivec2(int(bx8 + lx), int(by8 + ly));
-                if (m != 0u) {
-                    float v = (bitin_read1(sr) != 0u ? -1.0 : 1.0) * (float(m) + 0.5) * scale;
-                    if (accumulate) {
-                        imageStore(uCoeff, p, vec4(imageLoad(uCoeff, p).x + v));
-                    } else {
-                        imageStore(uCoeff, p, vec4(v));
+        BitIn sr = bitin_init(sbit_off, packet_end);
+        for (uint sb = 0u; sb < 8u; ++sb) {
+            ivec2 base = slot_origin + ivec2(int(4u * (sb >> 2u)), int(2u * (sb & 3u)));
+            if ((active_sb_mask & (1u << sb)) == 0u) {
+                if (!accumulate) {
+                    for (int lx = 0; lx < 4; ++lx) {
+                        imageStore(uCoeff, base + ivec2(lx, 0), vec4(0.0));
+                        imageStore(uCoeff, base + ivec2(lx, 1), vec4(0.0));
                     }
-                } else if (!accumulate) {
-                    imageStore(uCoeff, p, vec4(0.0));
                 }
+                continue;
             }
+            uint p0 = s_planes[sb * 4u + 0u][lid];
+            uint p1 = s_planes[sb * 4u + 1u][lid];
+            uint p2 = s_planes[sb * 4u + 2u][lid];
+            uint p3 = s_planes[sb * 4u + 3u][lid];
+            uvec4 m_lo = uvec4(p0 & 0xffffu, p0 >> 16u, p1 & 0xffffu, p1 >> 16u);
+            uvec4 m_hi = uvec4(p2 & 0xffffu, p2 >> 16u, p3 & 0xffffu, p3 >> 16u);
+            uvec4 nz0 = uvec4(notEqual(m_lo, uvec4(0u)));
+            uvec4 nz1 = uvec4(notEqual(m_hi, uvec4(0u)));
+            uint nz_sb = (nz0.x + nz0.y + nz0.z + nz0.w) + (nz1.x + nz1.y + nz1.z + nz1.w);
+            uint sw = (nz_sb != 0u) ? bitin_read_n(sr, nz_sb) : 0u;
+            store_v1_subblock(base, m_lo, m_hi, scale, sw, accumulate);
         }
     }
 }

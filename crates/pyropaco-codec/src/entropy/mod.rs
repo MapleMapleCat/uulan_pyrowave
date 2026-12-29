@@ -38,6 +38,38 @@ pub const HT_ENC_U16: [u16; 400] = [
     0x0000, 0x0200, 0x0301, 0x0407, 0x0202, 0x0305, 0x0303, 0x040f, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
 ];
 
+/// 将部分显著的 Quad 也展开成一次查表，计费与写码共用完全相同的码字。
+/// old == 0 使用原来按子带区分的 320..384，old > 0 使用 384 + old * 16 + new。
+pub(crate) static HT_CODES: [u16; 640] = {
+    let mut t = [0u16; 640];
+    let mut i = 0;
+    while i < 400 {
+        t[i] = HT_ENC_U16[i];
+        i += 1;
+    }
+    while i < t.len() {
+        let old = (i - 384) >> 4;
+        let new = i & 15;
+        if new != 0 && old & new == 0 {
+            let mut mask = !old & 15;
+            let mut sym = 0;
+            let mut k = 0;
+            while mask != 0 {
+                sym |= ((new >> mask.trailing_zeros()) & 1) << k;
+                mask &= mask - 1;
+                k += 1;
+            }
+            t[i] = match k {
+                3 => HT_ENC_U16[384 + sym],
+                2 => [0, 0x0100, 0x0201, 0x0203][sym],
+                _ => 0, // 只剩一个位置时，无须再写图案。
+            };
+        }
+        i += 1;
+    }
+    t
+};
+
 /// 静态 6-bit 限长 VLC 解码查表（1,600 B = 25 上下文 × 64 字节，与 [`HT_ENC_U16`] 严格互逆）。
 #[rustfmt::skip]
 pub const HT_DEC_U32: [u32; 400] = [

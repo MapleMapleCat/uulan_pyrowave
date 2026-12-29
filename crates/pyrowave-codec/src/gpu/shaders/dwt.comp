@@ -17,7 +17,8 @@
 //
 // 设计要点（对齐原版 PyroWave PRECISION=0/1/2 三档精度架构）：
 // - PRECISION=2（Fp32）：全 FP32 算术与共享内存，严格保持与 CPU f32 逐位一致；
-// - PRECISION=1（Mixed）：FP32 算术 + FP16 共享内存（packHalf2x16/unpackHalf2x16，无需 shaderFloat16）；
+// - PRECISION=1（Mixed）：FP32 算术与共享内存（配合 level 0..1 R16_SFLOAT + level 2..4 R32_SFLOAT 混合金字塔，
+//   彻底消除共享内存 packHalf2x16 隐式截断，避免低频精度退化与平移混叠微闪，无需 shaderFloat16）；
 // - PRECISION=0（Fp16）：全 FP16 算术与共享内存（需 shaderFloat16）；
 // - 通过 `textureGather` + `MIRRORED_REPEAT` 采样器由硬件直接完成 2x2 抓取和
 //   整样本对称边界延拓（零 `sym()` 循环、零分支发散）；
@@ -26,7 +27,7 @@
 //   4 步 lifting 期间 0 次 SLM 访存、0 次 barrier、0 次非 2 的幂除模；
 // - specialization constant `DCShift` 在首级输入零分支融合 `clamp(0,1) - 0.5`。
 
-// 编译期精度档位：0=全 FP16，1=FP32 运算 + FP16 打包共享内存，2=全 FP32（默认）。
+// 编译期精度档位：0=全 FP16，1=Mixed（FP32 运算与共享内存，配合混合精度金字塔），2=全 FP32（默认）。
 #ifndef PRECISION
 #define PRECISION 2
 #endif
@@ -37,16 +38,12 @@
 #define VEC2 f16vec2
 #define VEC4 f16vec4
 #define SHARED_VEC2 f16vec2
-#elif PRECISION == 1
-#define FLOAT float
-#define VEC2 vec2
-#define VEC4 vec4
-// Mixed 模式下共享内存以 uint 存放 packHalf2x16 压缩后的两路半精度浮点，减半 SLM 带宽与容量占用。
-#define SHARED_VEC2 uint
 #else
 #define FLOAT float
 #define VEC2 vec2
 #define VEC4 vec4
+// Mixed (PRECISION=1) 与 Fp32 (PRECISION=2) 均使用 FP32 共享内存，避免每级多次 packHalf2x16 隐式截断
+// 破坏 level 2..4 R32_SFLOAT 低频金字塔精度与混叠抵消，同时省去 SLM 打包/解包指令开销。
 #define SHARED_VEC2 vec2
 #endif
 
@@ -83,23 +80,26 @@ const FLOAT INV_K = FLOAT( 0.8128931);
 // - 横轴 40 列额外 +1 填充为奇数跨距 41，使垂直访问与转置写回时各线程错开 32-bank，避免 SLM bank conflict。
 shared SHARED_VEC2 shared_block[(BLOCK_SIZE + 2 * APRON) / 2][(BLOCK_SIZE + 2 * APRON) + 1];
 
-// 从共享内存读取一对相邻行样本（Mixed 模式下透明解包 FP16）。
+// 从共享内存读取一对相邻行样本。
 VEC2 load_shared(uint y, uint x) {
-#if PRECISION == 1
-    return unpackHalf2x16(shared_block[y][x]);
-#else
     return shared_block[y][x];
-#endif
 }
 
-// 将一对相邻行样本写入共享内存（Mixed 模式下透明打包为 FP16）。
+// 将一对相邻行样本写入共享内存。
 void store_shared(uint y, uint x, VEC2 v) {
-#if PRECISION == 1
-    shared_block[y][x] = packHalf2x16(v);
-#else
     shared_block[y][x] = v;
-#endif
 }
+
+#if PRECISION == 1
+// 对 FP16 有限范围（|v| < 65504）执行无分支 IEEE-754 就近偶数舍入（RNE）到 FP16 网格：
+// 用整型位运算直接舍入并清零 f32 尾数低 13 位（±0.0 与次正规区均安全保真），
+// 避免驱动编译器折叠 unpackHalf2x16(packHalf2x16(v))，同时彻底消除硬件 imageStore f32→R16_SFLOAT 的 RTZ 向零偏置。
+vec2 round_f16_rne(vec2 v) {
+    uvec2 u = floatBitsToUint(v);
+    uvec2 rounded = (u + 0x0fffu + ((u >> 13u) & 1u)) & 0xffffe000u;
+    return uintBitsToFloat(mix(u, rounded, lessThan(u & 0x7fffffffu, uvec2(0x477fe000u))));
+}
+#endif
 
 // 将 0..63 的线性线程号解交织为 8x8 局部坐标（Z-order 友好排布），提升 2D 纹理缓存命中率。
 ivec2 unswizzle8x8(uint index) {
@@ -292,6 +292,12 @@ void main() {
         for (int x = local_coord.x * 2; x < BLOCK_SIZE; x += 16) {
             VEC2 v0 = load_shared(y, x + 0);
             VEC2 v1 = load_shared(y, x + 1);
+#if PRECISION == 1
+            // Mixed 模式写入 level 0..1 R16_SFLOAT：在最终写出边界执行一次无偏 IEEE-754 就近舍入（RNE），
+            // 避免硬件 imageStore 对 f32→R16_SFLOAT 采用向零截断（RTZ）引入系统性对比度偏置。
+            v0 = round_f16_rne(v0);
+            v1 = round_f16_rne(v1);
+#endif
 
             ivec2 base_image_coord =
                 ivec2(gl_WorkGroupID.xy) * BLOCK_SIZE_HALF + ivec2(x >> 1, y);

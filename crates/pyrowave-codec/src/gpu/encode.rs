@@ -314,7 +314,7 @@ pub struct GpuEncoder {
     pyramid: WaveletPyramid,
     /// TDC 持久化闭环参考小波金字塔（与 `pyramid` 同精度档位，保存上一帧重建系数 `Ŵ_{t-1}`）。
     ref_pyramid: WaveletPyramid,
-    /// 每 32×32 块本帧选定的 TDC 模式（`0=INTRA, 1=TDC, 2=SKIP, 3=CLEAR`）。
+    /// 低两位为块模式（`0=INTRA, 1=TDC, 2=SKIP, 3=CLEAR`），bit 2 表示 Intra 截空时须发 CLEAR。
     block_modes: GpuBuffer,
     /// 每 32×32 块在上一帧参考金字塔中是否非零（跨帧持久化，`pack.comp` 原地更新）。
     prev_nonzero: GpuBuffer,
@@ -575,6 +575,14 @@ impl GpuEncoder {
         //    - 仅在 `level > 0` 的本级首个分量前插 `barrier_before`，使同级三分量可并行执行。
         for level in 0..DECOMPOSITION_LEVELS {
             let mut first_in_level = true;
+            // Mixed 模式下：level 0..1 输出为 R16_SFLOAT，使用 Mixed（FP32 SLM + 出口 RNE）；
+            // level 2..4 输出为 R32_SFLOAT，直接切到纯 Fp32 管线，零 FP16 截断。
+            let level_precision =
+                if precision == Precision::Mixed && !pyramid.level_is_f16(level) {
+                    Precision::Fp32
+                } else {
+                    precision
+                };
             for component in 0..3 {
                 let comp = &geometry.components[component];
                 if level < comp.first_level {
@@ -589,7 +597,7 @@ impl GpuEncoder {
                         OpSlot::FirstLevelDwt(component),
                         comp.width as u32,
                         comp.height as u32,
-                        PipelineKind::DwtDc(precision),
+                        PipelineKind::DwtDc(level_precision),
                     )
                 } else {
                     let set = shared_dwt_sets.next().expect("shared dwt set");
@@ -605,7 +613,7 @@ impl GpuEncoder {
                         OpSlot::Shared,
                         aligned_w,
                         aligned_h,
-                        PipelineKind::Dwt(precision),
+                        PipelineKind::Dwt(level_precision),
                     )
                 };
                 // `dwt.comp` Push Constants（24 B）：

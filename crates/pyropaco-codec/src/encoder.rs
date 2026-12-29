@@ -1,7 +1,7 @@
 //! HT-PyroPaCo v2 帧编码器（统一 CPU / Vulkan Compute 后端接口，零冗余模式参数）。
 //!
 //! - 默认 `Acceleration::Auto`：启用 `vulkan` 特性时优先初始化端到端 Vulkan Compute 编码器
-//!   （DWT → 融合 Quant+O(1) HT 率估 → RDO → HT-PyroPaCo v2 Pack → 可选 TDC 闭环更新），
+//!   （DWT → 融合 Quant+HT 精确计费 → RDO → HT-PyroPaCo v2 Pack → 可选 TDC 闭环更新），
 //!   初始化失败时记录 [`Encoder::gpu_error`] 并静默降级至 CPU 路径；
 //! - CPU 与 GPU 路径使用完全相同的 HT-PyroPaCo v2 码流格式，支持交叉编解码（CPU 编 GPU 解 / GPU 编 CPU 解）。
 
@@ -21,11 +21,12 @@ use uulan_pyrowave::quant::block::{quantize_block_into, QuantizedBlock};
 use uulan_pyrowave::quant::csf;
 use uulan_pyrowave::quant::scale::{base_quant_code, decode_quant};
 use uulan_pyrowave::rdo::{self, Block32Rate};
-use uulan_pyrowave::{EncodedBlock, EncodedFrame, FrameEncoder, TdcConfig};
+#[cfg(feature = "vulkan")]
+use uulan_pyrowave::EncodedBlock;
+use uulan_pyrowave::{EncodedFrame, FrameEncoder, TdcConfig};
 
 use crate::block_codec::{
-    analyze_block32_rate, decode_block32_into_plane, pack_block32, pack_clear_block32,
-    FLAG_MODE_HT_V2,
+    analyze_block32_modes, decode_block32_into_plane, pack_clear_block32, pack_selected,
 };
 
 const BLOCK_MODE_INTRA: u8 = 0;
@@ -72,6 +73,8 @@ pub struct Encoder {
     last_stats: EncodeStats,
     ref_waves: Option<[WaveletComponent; 3]>,
     prev_nonzero: Vec<bool>,
+    // 仅在 CPU 编码时分配。几何在编码器生命周期内固定，边界外的槽始终为空。
+    cpu_slots: Vec<QuantizedBlock>,
     #[cfg(feature = "vulkan")]
     gpu: Mutex<Option<crate::gpu::GpuEncoder>>,
     #[cfg(feature = "vulkan")]
@@ -138,6 +141,7 @@ impl Encoder {
             last_stats: EncodeStats::default(),
             ref_waves: None,
             prev_nonzero: vec![false; block_count],
+            cpu_slots: Vec::new(),
             #[cfg(feature = "vulkan")]
             gpu: Mutex::new(gpu),
             #[cfg(feature = "vulkan")]
@@ -640,17 +644,20 @@ impl Encoder {
             .collect::<Result<Vec<_>>>()?;
 
         let block_count = geometry.block_count as usize;
-        let mut qblocks = vec![QuantizedBlock::default(); block_count * 16];
+        let qblocks = &mut self.cpu_slots;
+        qblocks.resize_with(block_count * 16, QuantizedBlock::default);
+        let mut ht_modes = vec![0u16; block_count];
         let mut modes = vec![BLOCK_MODE_INTRA; block_count];
 
         // 2) 并行块量化（含 TDC L2 能量门控）
         let ref_waves_opt = self.ref_waves.as_ref();
         let prev_nz = &self.prev_nonzero;
-        qblocks
-            .par_chunks_mut(16)
+        let rates: Vec<Block32Rate> = qblocks
+            .par_chunks_exact_mut(16)
             .zip(modes.par_iter_mut())
+            .zip(ht_modes.par_iter_mut())
             .enumerate()
-            .for_each(|(bi, (slots, mode_out))| {
+            .map(|(bi, ((slots, mode_out), mask))| {
                 let layout = &geometry.blocks32[bi];
                 let band = &geometry.bands[layout.band as usize];
                 let plane = band_plane(&waves[band.component], band.level, band.band);
@@ -745,19 +752,19 @@ impl Encoder {
                 } else {
                     *mode_out = BLOCK_MODE_INTRA;
                 }
-            });
 
-        // 3) 并行 O(1) `nz(q)` 率失真曲线构建
-        let rates: Vec<Block32Rate> = qblocks
-            .par_chunks_exact(16)
-            .enumerate()
-            .map(|(bi, slots)| {
-                if is_tdc_frame && matches!(modes[bi], BLOCK_MODE_SKIP | BLOCK_MODE_CLEAR) {
-                    Block32Rate::default()
-                } else {
-                    let band = &geometry.bands[geometry.blocks32[bi].band as usize];
-                    analyze_block32_rate(slots, band.band)
+                // 3) 趁 16 槽仍在本核缓存中直接生成精确率表。
+                if !any_active {
+                    return Block32Rate::default();
                 }
+                let (mut rate, choices) = analyze_block32_modes(slots, band.band);
+                *mask = choices;
+                if is_tdc_frame && *mode_out == BLOCK_MODE_INTRA && prev_nz[bi] {
+                    for words in &mut rate.words {
+                        *words = (*words).max(2);
+                    }
+                }
+                rate
             })
             .collect();
 
@@ -770,56 +777,37 @@ impl Encoder {
             0
         };
         let target_words = ((payload_target_bytes / 4) as u64).saturating_sub(clear_words);
-        let mut quant = rdo::resolve(
+        let rdo_res = rdo::resolve(
             &rates,
             geometry.block_index_shamt,
             geometry.blocks_aligned,
             target_words,
-        )
-        .quant;
-
-        // 5) 并行 HT-PyroPaCo v2 打包（自动块级 v1 Raw 回退）
-        let packed: Vec<Option<(EncodedBlock, bool, bool)>> = (0..block_count)
-            .into_par_iter()
-            .map(|bi| {
-                let mode = if is_tdc_frame {
-                    modes[bi]
-                } else {
-                    BLOCK_MODE_INTRA
-                };
-                if mode == BLOCK_MODE_SKIP {
-                    return None;
-                }
-                if mode == BLOCK_MODE_CLEAR {
+        );
+        // 5) 只编码所选档位和格式。显式 CLEAR 已预扣，截空的 Intra 块按 2 字计费。
+        let packed: Vec<_> = rdo_res
+            .quant
+            .par_iter()
+            .enumerate()
+            .map(|(bi, &q)| {
+                let mode = modes[bi];
+                let words = rates[bi].words[q as usize];
+                if mode == BLOCK_MODE_CLEAR || words == 2 {
                     return Some((pack_clear_block32(bi as u32, sequence), false, true));
                 }
-                let q = quant[bi] as u32;
-                if rates[bi].words[q as usize] == 0 {
-                    if is_tdc_frame && mode == BLOCK_MODE_INTRA && prev_nz[bi] {
-                        return Some((pack_clear_block32(bi as u32, sequence), false, true));
-                    }
+                if words == 0 {
                     return None;
                 }
                 let layout = &geometry.blocks32[bi];
-                let band = &geometry.bands[layout.band as usize];
-                let is_tdc = mode == BLOCK_MODE_TDC;
-                match pack_block32(
+                pack_selected(
                     &qblocks[bi * 16..(bi + 1) * 16],
-                    band,
+                    &geometry.bands[layout.band as usize],
                     bi as u32,
-                    q,
+                    q as u32,
                     sequence,
-                    is_tdc,
-                ) {
-                    Some((blk, used_ht)) => Some((blk, used_ht, false)),
-                    None => {
-                        if is_tdc_frame && mode == BLOCK_MODE_INTRA && prev_nz[bi] {
-                            Some((pack_clear_block32(bi as u32, sequence), false, true))
-                        } else {
-                            None
-                        }
-                    }
-                }
+                    mode == BLOCK_MODE_TDC,
+                    ht_modes[bi] & (1 << q) != 0,
+                )
+                .map(|(block, ht)| (block, ht, false))
             })
             .collect();
 
@@ -837,68 +825,7 @@ impl Encoder {
             blocks.push(blk);
         }
 
-        // 6) 硬预算保护收口（按高频块倒序逐块 +1 q 重打包直至落入预算）
-        let total_bytes: usize =
-            SEQUENCE_HEADER_SIZE + blocks.iter().map(|b| b.bytes.len()).sum::<usize>();
-        if total_bytes > target_bytes {
-            let mut excess = total_bytes - target_bytes;
-            let mut i = blocks.len();
-            while excess > 0 && i > 0 {
-                i -= 1;
-                let bi = blocks[i].block_index as usize;
-                if bi < geometry.critical_block_count() || quant[bi] >= 15 {
-                    continue;
-                }
-                let old_len = blocks[i].bytes.len();
-                if old_len <= 8 {
-                    continue;
-                }
-                let new_q = quant[bi] + 1;
-                quant[bi] = new_q;
-                let layout = &geometry.blocks32[bi];
-                let band = &geometry.bands[layout.band as usize];
-                let is_tdc = is_tdc_frame && modes[bi] == BLOCK_MODE_TDC;
-                match pack_block32(
-                    &qblocks[bi * 16..(bi + 1) * 16],
-                    band,
-                    bi as u32,
-                    new_q as u32,
-                    sequence,
-                    is_tdc,
-                ) {
-                    Some((new_blk, _)) => {
-                        let new_len = new_blk.bytes.len();
-                        if new_len < old_len {
-                            excess = excess.saturating_sub(old_len - new_len);
-                            blocks[i] = new_blk;
-                        }
-                    }
-                    None => {
-                        if is_tdc_frame && modes[bi] == BLOCK_MODE_INTRA && prev_nz[bi] {
-                            let clear_blk = pack_clear_block32(bi as u32, sequence);
-                            excess = excess.saturating_sub(old_len.saturating_sub(clear_blk.bytes.len()));
-                            blocks[i] = clear_blk;
-                        } else {
-                            excess = excess.saturating_sub(old_len);
-                            blocks.remove(i);
-                        }
-                    }
-                }
-            }
-            ht_blocks = 0;
-            v1_fallback_blocks = 0;
-            for blk in &blocks {
-                if blk.bytes.len() > 8 {
-                    if blk.bytes[8] == FLAG_MODE_HT_V2 {
-                        ht_blocks += 1;
-                    } else {
-                        v1_fallback_blocks += 1;
-                    }
-                }
-            }
-        }
-
-        // 7) TDC 闭环参考金字塔更新
+        // 6) TDC 闭环参考金字塔更新
         if self.options.tdc.enabled {
             let ref_waves = self.ref_waves.get_or_insert_with(|| {
                 [

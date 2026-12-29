@@ -22,8 +22,8 @@ use super::vk_util::{
 enum DecOpKind {
     DequantR16f,
     DequantR32f,
-    Idwt,
-    IdwtFinal,
+    Idwt(Precision),
+    IdwtFinal(Precision),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,12 +272,23 @@ impl GpuDecoder {
                 }
                 let is_final = level == comp.first_level;
                 let (kind, shared_set, slot) = if is_final {
+                    let final_precision = if precision == Precision::Mixed {
+                        Precision::Fp32
+                    } else {
+                        precision
+                    };
                     (
-                        DecOpKind::IdwtFinal,
+                        DecOpKind::IdwtFinal(final_precision),
                         vk::DescriptorSet::null(),
                         DecOpSlot::FinalIdwt(c),
                     )
                 } else {
+                    let dst_precision =
+                        if precision == Precision::Mixed && !pyramid.level_is_f16(level - 1) {
+                            Precision::Fp32
+                        } else {
+                            precision
+                        };
                     let set = shared_idwt_sets.next().expect("shared idwt set");
                     bind_dwt_set(
                         device,
@@ -287,7 +298,7 @@ impl GpuDecoder {
                         vk::ImageLayout::GENERAL,
                         pyramid.ll_views[c][level - 1].view,
                     );
-                    (DecOpKind::Idwt, set, DecOpSlot::SharedIdwt)
+                    (DecOpKind::Idwt(dst_precision), set, DecOpSlot::SharedIdwt)
                 };
                 static_ops.push(StaticDecOp {
                     kind,
@@ -314,7 +325,7 @@ impl GpuDecoder {
         if let Some(op) = static_ops
             .iter_mut()
             .rev()
-            .find(|o| matches!(o.kind, DecOpKind::Idwt | DecOpKind::IdwtFinal))
+            .find(|o| matches!(o.kind, DecOpKind::Idwt(_) | DecOpKind::IdwtFinal(_)))
         {
             op.timestamp = 2;
         }
@@ -584,8 +595,8 @@ impl GpuDecoder {
         match kind {
             DecOpKind::DequantR16f => self.shared.p_deq_r16f,
             DecOpKind::DequantR32f => self.shared.p_deq_r32f,
-            DecOpKind::Idwt => self.shared.idwt(self.precision),
-            DecOpKind::IdwtFinal => self.shared.idwt_final(self.precision),
+            DecOpKind::Idwt(p) => self.shared.idwt(p),
+            DecOpKind::IdwtFinal(p) => self.shared.idwt_final(p),
         }
     }
 
@@ -852,6 +863,7 @@ impl GpuDecoder {
             dst[..plen].copy_from_slice(payload);
             dst[plen..plen + 16].fill(0);
         }
+        c.payload_staging.flush_all();
         c.offsets_staging.write_slice(0, &offsets[..self.block_count]);
         c.offsets_staging
             .write_slice(self.block_count * 4, &[plen as u32]);

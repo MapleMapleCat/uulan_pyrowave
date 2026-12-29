@@ -175,8 +175,8 @@ void main() {
     uint sequence = params.params[4];
     uint is_tdc_frame = params.params[5];
     bool in_range = block_index < block_count;
-    uint mode = (in_range && is_tdc_frame != 0u) ? block_modes.modes[block_index] : 0u;
-    uint prev_nz = (in_range && is_tdc_frame != 0u) ? prev_nonzero.nz[block_index] : 0u;
+    uint flags = (in_range && is_tdc_frame != 0u) ? block_modes.modes[block_index] : 0u;
+    uint mode = flags & 3u;
 
     // A) 解析本 8x8 槽位在最终档位 q 下的控制字、位平面字节数与符号位数。
     //    TDC 帧中 SKIP(2) 与 CLEAR(3) 块强制所有槽位为空。
@@ -230,9 +230,7 @@ void main() {
 
     uint sign_bytes = (sign_total + 7u) / 8u;
     // TDC 帧中显式 CLEAR(mode==3) 或被 RDO 截空且上一帧非零的 Intra(mode==0) 块需发 8B 清零头。
-    bool emit_clear = in_range
-        && (is_tdc_frame != 0u)
-        && (mode == 3u || (mode == 0u && nactive == 0u && prev_nz != 0u));
+    bool emit_clear = mode == 3u || (nactive == 0u && (flags & 4u) != 0u);
     // 8 B 块头 + 每 active 槽 3 B（2 B 控制字 + 1 B qscale）+ 位平面 + 符号位，补齐到 32 位字。
     uint raw_bytes = emit_clear ? 8u : (8u + 3u * nactive + plane_total + sign_bytes);
     uint words = 0u;

@@ -1,5 +1,5 @@
 #version 450
-// HT-PyroPaCo v2 极速打包着色器（单遍自包含 + 16-lane subgroup + 4.1 KB SLM + TDC 全闭环）：`ht_pack.comp`
+// HT-PyroPaCo v2 单遍打包（先选择整块格式，仅为胜出模式写码）：`ht_pack.comp`
 // 调度：local_size_x = 64（4 块/WG × 16 线程/块），dispatch(ceil(block_count / 4), 1, 1)。
 
 #extension GL_EXT_shader_8bit_storage : require
@@ -13,8 +13,6 @@
 #include "paco_common.glsl"
 
 layout(local_size_x = 64) in;
-
-const uint MAX_SLOT_WORDS = 16u; // 64 B/槽（4.1 KB 无冲突 SLM，超限自动回退 v1 Raw）
 
 struct BlockMeta {
     uint offset_words;
@@ -42,12 +40,12 @@ layout(std430, binding = 11) readonly buffer PackParams {
     uint sequence;
     uint is_tdc_frame;
 } params;
+layout(std430, binding = 12) readonly buffer SlotStatsBuf { uint words[]; } stats;
 
-shared uint s_enc[400];
-shared uint s_slot_bs[MAX_SLOT_WORDS][65];
+// 仅 Raw 路径使用共享区，按槽拼接符号位。
+shared uint s_sign[4][32];
 shared uint s_wg_words[4];
 shared uint s_wg_base_w;
-shared uint s_wg_any_active;
 
 uint cluster16_inclusive_add(uint v, uint lane16) {
     uint t = subgroupShuffleUp(v, 1u); if (lane16 >= 1u) v += t;
@@ -69,50 +67,21 @@ uint cluster16_broadcast(uint v, uint src_lane16) {
     return subgroupShuffle(v, base + src_lane16);
 }
 
+// 选档后每个槽的长度、最终输出地址均已确定。直接按字节写入，不暂存整槽。
 struct SlotBitOut {
-    uint w_idx;
-    uint b_off;
-    uint w_acc;
-    bool ovf;
+    uint dst;
+    uint bits;
+    uint acc;
 };
 
-SlotBitOut sbo_init() {
-    SlotBitOut o;
-    o.w_idx = 0u;
-    o.b_off = 0u;
-    o.w_acc = 0u;
-    o.ovf = false;
-    return o;
-}
-
-void sbo_push(inout SlotBitOut o, uint lid, uint code, uint len) {
-    o.w_acc |= (code << o.b_off);
-    uint next = o.b_off + len;
-    if (next >= 32u) {
-        if (o.w_idx < MAX_SLOT_WORDS) {
-            s_slot_bs[o.w_idx][lid] = o.w_acc;
-            o.w_idx++;
-        } else {
-            o.ovf = true;
-        }
-        uint rem = next - 32u;
-        o.w_acc = (rem > 0u) ? (code >> (len - rem)) : 0u;
-        o.b_off = rem;
-    } else {
-        o.b_off = next;
+void sbo_push(inout SlotBitOut o, uint code, uint len) {
+    o.acc |= code << o.bits;
+    o.bits += len;
+    if (o.bits >= 8u) {
+        bs8.data[o.dst++] = uint8_t(o.acc);
+        o.acc >>= 8u;
+        o.bits -= 8u;
     }
-}
-
-uint sbo_finish_bytes(inout SlotBitOut o, uint lid) {
-    uint rem_bytes = (o.b_off + 7u) >> 3u;
-    if (o.b_off > 0u) {
-        if (o.w_idx < MAX_SLOT_WORDS) {
-            s_slot_bs[o.w_idx][lid] = o.w_acc;
-        } else {
-            o.ovf = true;
-        }
-    }
-    return o.w_idx * 4u + rem_bytes;
 }
 
 void main() {
@@ -123,187 +92,43 @@ void main() {
     bool valid = (bi < params.block_count);
     bool is_tdc_frame = (params.is_tdc_frame != 0u);
 
-    uint mode = (valid && is_tdc_frame) ? block_modes.modes[bi] : 0u;
-    bool is_skip = (!valid) || (is_tdc_frame && mode == 2u);
-    bool force_clear = valid && is_tdc_frame && (mode == 3u);
-    bool is_tdc_block = valid && is_tdc_frame && (mode == 1u);
+    uint flags = valid ? block_modes.modes[bi] : 0u;
+    uint mode = flags & 3u;
+    bool is_tdc_block = mode == 1u;
+    uint sid = bi * 16u + slot;
+    uint q = valid && mode < 2u ? quant_buf.quant[bi] : 0u;
+    uint raw_cw = valid && mode < 2u ? slot_cw.cw[sid] : 0u;
+    uint cw = quantize_code_word(raw_cw, q);
+    bool live = (cw & 65535u) != 0u;
+    uint ballot = cluster16_ballot(live);
+    bool emit_clear = mode == 3u || ((flags & 4u) != 0u && ballot == 0u);
+    uint na = uint(bitCount(ballot));
+    uint rank = uint(bitCount(ballot & ((1u << slot) - 1u)));
 
-    // 1) 紧凑合并空槽检测（仅读 1.58 MB slot_cw）
-    uint raw_cw = (!is_skip && !force_clear) ? slot_cw.cw[bi * 16u + slot] : 0u;
-    uint q = (!is_skip && !force_clear) ? quant_buf.quant[bi] : 0u;
-    uint cw = (raw_cw != 0u) ? quantize_code_word(raw_cw, q) : 0u;
-    uint max_p = 0u;
-    if ((cw & 0xffffu) != 0u) {
-        uint q_bits = (cw >> 16u) & 0xfu;
-        for (uint s = 0u; s < 8u; s++) {
-            max_p = max(max_p, q_bits + ((cw >> (2u * s)) & 3u));
-        }
-    } else {
-        cw = 0u;
-    }
-
-    uint ballot = cluster16_ballot(max_p > 0u);
-    // TDC 帧里 Intra 块被 RDO 全截断且上一帧非零时，也需发 8B CLEAR 块清零参考金字塔。
-    bool emit_clear = force_clear;
-    if (valid && is_tdc_frame && mode == 0u && ballot == 0u) {
-        uint pnz = 0u;
-        if (slot == 0u) pnz = prev_nonzero.nz[bi];
-        emit_clear = (cluster16_broadcast(pnz, 0u) != 0u);
-    }
-
-    if (lid == 0u) s_wg_any_active = 0u;
-    barrier();
-    if (slot == 0u && (ballot != 0u || emit_clear)) atomicOr(s_wg_any_active, 1u);
-    barrier();
-
-    if (s_wg_any_active == 0u) {
-        if (valid && slot == 0u) {
-            meta_buf.meta[bi].offset_words = 0u;
-            meta_buf.meta[bi].payload_words = 0u;
-            if (!is_tdc_frame) {
-                prev_nonzero.nz[bi] = 0u;
-            }
-        }
-        return;
-    }
-
-    for (uint i = lid; i < 400u; i += 64u) {
-        s_enc[i] = uint(enc_lut.tbl[i]);
-    }
-    barrier();
+    // HT 字节数和 Raw 平面字节数共用一次前缀和，各占 12 位，
+    // 符号位另算。129 表示当前槽超过 HT 格式的 128 字节上限。
+    uint lengths = live ? stats.words[sid * 16u + q] : 0u;
+    uint ht_slot_bytes = (lengths >> 8u) & 255u;
+    uint sign_bits = lengths & 255u;
+    uint pb = live ? plane_bytes_for_code(cw) : 0u;
+    uint sizes = ht_slot_bytes | (pb << 12u);
+    uint scan = cluster16_inclusive_add(sizes, slot);
+    uint totals = cluster16_broadcast(scan, 15u);
+    uint ht_off = (scan - sizes) & 4095u;
+    uint pb_off = (scan - sizes) >> 12u;
+    uint tot_v1_pb = totals >> 12u;
+    uint sg_inc = cluster16_inclusive_add(sign_bits, slot);
+    uint tot_sign_bits = cluster16_broadcast(sg_inc, 15u);
+    bool any_ovf = cluster16_ballot(ht_slot_bytes > 128u) != 0u;
+    uint raw_size = 9u + 3u * na + tot_v1_pb + ((tot_sign_bits + 7u) >> 3u);
+    uint ht_size = 9u + 2u * na + (totals & 4095u);
+    bool use_ht = !any_ovf && ((ht_size + 3u) >> 2u) < ((raw_size + 3u) >> 2u);
+    uint bytes = use_ht ? ht_size : raw_size;
+    uint my_words = emit_clear ? 2u : (na == 0u ? 0u : ((bytes + 3u) >> 2u));
 
     uint binfo = valid ? block_info.info[bi] : 0u;
     uint band_type = binfo & 3u;
     uint base_code = (binfo >> 8u) & 0xffu;
-
-    // 2) 单遍直接编码进 4.1 KB SLM s_slot_bs
-    uint ht_slot_bytes = 0u;
-    bool slot_ovf = false;
-    uint v1_pb = 0u;
-    uint sign_bits = 0u;
-    uint s_base = 0u;
-    uint sig_lo = 0u;
-    uint sig_hi = 0u;
-
-    if (max_p > 0u) {
-        uint sid = bi * 16u + slot;
-        s_base = slot_off.off[sid];
-        v1_pb = plane_bytes_for_code(cw);
-
-        SlotBitOut o = sbo_init();
-        for (int pi = int(max_p) - 1; pi >= 0; pi--) {
-            uint p = uint(pi);
-            uint rel_depth = (max_p - 1u) - p;
-            uvec2 pl = planes_payload.data[s_base + 1u + p + q];
-            uint pl_lo = pl.x;
-            uint pl_hi = pl.y;
-
-            // (a) 行内细化位
-            uint m0 = sig_lo;
-            while (m0 != 0u) {
-                uint idx = uint(findLSB(m0));
-                m0 &= m0 - 1u;
-                sbo_push(o, lid, (pl_lo >> idx) & 1u, 1u);
-            }
-            uint m1 = sig_hi;
-            while (m1 != 0u) {
-                uint idx = uint(findLSB(m1));
-                m1 &= m1 - 1u;
-                sbo_push(o, lid, (pl_hi >> idx) & 1u, 1u);
-            }
-
-            // (b) 4x4 零跳过 + 2x2 Quad 6-bit VLC
-            uint new_lo = pl_lo & ~sig_lo;
-            uint new_hi = pl_hi & ~sig_hi;
-            uint tmask = uint((new_lo & 0x0f0f0f0fu) != 0u)
-                       | (uint((new_lo & 0xf0f0f0f0u) != 0u) << 1u)
-                       | (uint((new_hi & 0x0f0f0f0fu) != 0u) << 2u)
-                       | (uint((new_hi & 0xf0f0f0f0u) != 0u) << 3u);
-            uint te = s_enc[(band_type * 3u + min(rel_depth, 2u)) * 16u + tmask];
-            sbo_push(o, lid, te & 0xffu, te >> 8u);
-
-            uint tm = tmask;
-            while (tm != 0u) {
-                uint t = uint(findLSB(tm));
-                tm &= tm - 1u;
-                uint tx = t & 1u;
-                uint ty = t >> 1u;
-                uint n0 = extract_quad4(new_lo, new_hi, tx, ty, 0u, 0u);
-                uint n1 = extract_quad4(new_lo, new_hi, tx, ty, 1u, 0u);
-                uint n2 = extract_quad4(new_lo, new_hi, tx, ty, 0u, 1u);
-                uint n3 = extract_quad4(new_lo, new_hi, tx, ty, 1u, 1u);
-                uint qmask = uint(n0 != 0u) | (uint(n1 != 0u) << 1u) | (uint(n2 != 0u) << 2u) | (uint(n3 != 0u) << 3u);
-                uint qe = s_enc[192u + (band_type * 2u + uint(rel_depth > 0u)) * 16u + qmask];
-                sbo_push(o, lid, qe & 0xffu, qe >> 8u);
-
-                uint nq[4] = { n0, n1, n2, n3 };
-                uint qm = qmask;
-                while (qm != 0u) {
-                    uint qq = uint(findLSB(qm));
-                    qm &= qm - 1u;
-                    uint old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qq & 1u, qq >> 1u);
-                    uint k_insig = 4u - uint(bitCount(old4));
-                    if (k_insig == 4u) {
-                        uint pe = s_enc[320u + band_type * 16u + nq[qq]];
-                        sbo_push(o, lid, pe & 0xffu, pe >> 8u);
-                    } else if (k_insig == 3u) {
-                        uint pe = s_enc[384u + pack_insig_bits(nq[qq], old4)];
-                        sbo_push(o, lid, pe & 0xffu, pe >> 8u);
-                    } else if (k_insig == 2u) {
-                        uint sym = pack_insig_bits(nq[qq], old4);
-                        if (sym == 1u) sbo_push(o, lid, 0u, 1u);
-                        else if (sym == 2u) sbo_push(o, lid, 1u, 2u);
-                        else sbo_push(o, lid, 3u, 2u);
-                    }
-                }
-            }
-            sig_lo |= new_lo;
-            sig_hi |= new_hi;
-        }
-
-        // (c) 紧接流尾写出全部符号位，同时直接在寄存器算出 sign_bits！
-        uvec2 signs = planes_payload.data[s_base];
-        uint m0 = sig_lo;
-        while (m0 != 0u) {
-            uint idx = uint(findLSB(m0));
-            m0 &= m0 - 1u;
-            sbo_push(o, lid, (signs.x >> idx) & 1u, 1u);
-        }
-        uint m1 = sig_hi;
-        while (m1 != 0u) {
-            uint idx = uint(findLSB(m1));
-            m1 &= m1 - 1u;
-            sbo_push(o, lid, (signs.y >> idx) & 1u, 1u);
-        }
-
-        sign_bits = uint(bitCount(sig_lo)) + uint(bitCount(sig_hi));
-        ht_slot_bytes = sbo_finish_bytes(o, lid);
-        slot_ovf = o.ovf || (ht_slot_bytes > 64u);
-    }
-
-    // 3) 16-lane 硬件 subgroup 集群前缀和
-    uint na = uint(bitCount(ballot));
-    uint rank = uint(bitCount(ballot & ((1u << slot) - 1u)));
-    uint ht_inc = cluster16_inclusive_add(ht_slot_bytes, slot);
-    uint ht_off = ht_inc - ht_slot_bytes;
-    uint tot_ht_bytes = cluster16_broadcast(ht_inc, 15u);
-
-    uint pb_inc = cluster16_inclusive_add(v1_pb, slot);
-    uint pb_off = pb_inc - v1_pb;
-    uint tot_v1_pb = cluster16_broadcast(pb_inc, 15u);
-
-    uint sg_inc = cluster16_inclusive_add(sign_bits, slot);
-    uint tot_sign_bits = cluster16_broadcast(sg_inc, 15u);
-
-    bool any_ovf = (cluster16_ballot(slot_ovf) != 0u);
-
-    uint v1_padded = (na == 0u) ? 0u : ((8u + 1u + 3u * na + tot_v1_pb + ((tot_sign_bits + 7u) >> 3u) + 3u) & ~3u);
-    uint ht_padded = (na == 0u) ? 0u : ((8u + 1u + 2u * na + tot_ht_bytes + 3u) & ~3u);
-    bool use_ht = (na > 0u) && (!any_ovf) && (ht_padded < v1_padded);
-    uint my_words = emit_clear ? 2u : ((na == 0u) ? 0u : ((use_ht ? ht_padded : v1_padded) >> 2u));
-    if (my_words > 0x0fffu) {
-        my_words = 0u;
-    }
 
     if (slot == 0u) s_wg_words[b_local] = my_words;
     barrier();
@@ -319,9 +144,7 @@ void main() {
         if (slot == 0u) {
             meta_buf.meta[bi].offset_words = 0u;
             meta_buf.meta[bi].payload_words = 0u;
-            if (!is_tdc_frame) {
-                prev_nonzero.nz[bi] = 0u;
-            }
+            if (!is_tdc_frame) prev_nonzero.nz[bi] = 0u;
         }
         return;
     }
@@ -338,7 +161,7 @@ void main() {
         return;
     }
 
-    // 4) 写出 8B 块头（CLEAR 块 8B 即止）
+    // 写出 8B 块头（CLEAR 块 8B 即止）
     if (emit_clear) {
         if (slot == 0u) {
             meta_buf.meta[bi].offset_words = off_w;
@@ -361,12 +184,19 @@ void main() {
         uint tdc_bit = is_tdc_block ? 0x80000000u : 0u;
         bs32.data[off_w] = (ballot & 0xffffu) | ((my_words & 0x0fffu) << 16u) | ((params.sequence & 7u) << 28u);
         bs32.data[off_w + 1u] = (hdr_qcode & 0xffu) | ((bi & 0x7fffffu) << 8u) | tdc_bit;
-        bs32.data[off_w + my_words - 1u] = 0u;
+        for (uint i = bytes; i < my_words * 4u; ++i) {
+            bs8.data[off_w * 4u + i] = uint8_t(0u);
+        }
         bs8.data[off_w * 4u + 8u] = uint8_t(use_ht ? 1u : 0u);
     }
-    subgroupBarrier();
-
     uint base_b = off_w * 4u + 9u;
+    uint s_base = live ? slot_off.off[sid] : 0u;
+    uint sig_lo = 0u, sig_hi = 0u;
+    uint max_p = 0u;
+    if (live) {
+        // words[0] 最高 4 位保存截断前的 msb。
+        max_p = (stats.words[sid * 16u] >> 28u) + 1u - q;
+    }
     if (use_ht) {
         if (max_p > 0u) {
             uint qsc = (cw >> 20u) & 0xfu;
@@ -374,55 +204,114 @@ void main() {
             bs8.data[base_b + na + rank] = uint8_t(ht_slot_bytes);
 
             uint dst = base_b + 2u * na + ht_off;
-            uint nwords = ht_slot_bytes >> 2u;
-            for (uint wi = 0u; wi < nwords; wi++) {
-                uint w = s_slot_bs[wi][lid];
-                uint d = dst + (wi << 2u);
-                bs8.data[d]      = uint8_t(w & 0xffu);
-                bs8.data[d + 1u] = uint8_t((w >> 8u) & 0xffu);
-                bs8.data[d + 2u] = uint8_t((w >> 16u) & 0xffu);
-                bs8.data[d + 3u] = uint8_t((w >> 24u) & 0xffu);
-            }
-            uint rem = ht_slot_bytes & 3u;
-            if (rem > 0u) {
-                uint w = s_slot_bs[nwords][lid];
-                uint d = dst + (nwords << 2u);
-                for (uint r = 0u; r < rem; r++) {
-                    bs8.data[d + r] = uint8_t((w >> (r * 8u)) & 0xffu);
+            SlotBitOut o = SlotBitOut(dst, 0u, 0u);
+            for (int pi = int(max_p) - 1; pi >= 0; pi--) {
+                uint p = uint(pi);
+                uint rel_depth = (max_p - 1u) - p;
+                uvec2 pl = planes_payload.data[s_base + 1u + p + q];
+                uint pl_lo = pl.x;
+                uint pl_hi = pl.y;
+
+                // (a) 行内细化位
+                uint m0 = sig_lo;
+                while (m0 != 0u) {
+                    uint idx = uint(findLSB(m0));
+                    m0 &= m0 - 1u;
+                    sbo_push(o, (pl_lo >> idx) & 1u, 1u);
                 }
+                uint m1 = sig_hi;
+                while (m1 != 0u) {
+                    uint idx = uint(findLSB(m1));
+                    m1 &= m1 - 1u;
+                    sbo_push(o, (pl_hi >> idx) & 1u, 1u);
+                }
+
+                // (b) 4x4 零跳过 + 2x2 Quad 6-bit VLC
+                uint new_lo = pl_lo & ~sig_lo;
+                uint new_hi = pl_hi & ~sig_hi;
+                uint tmask = uint((new_lo & 0x0f0f0f0fu) != 0u)
+                           | (uint((new_lo & 0xf0f0f0f0u) != 0u) << 1u)
+                           | (uint((new_hi & 0x0f0f0f0fu) != 0u) << 2u)
+                           | (uint((new_hi & 0xf0f0f0f0u) != 0u) << 3u);
+                uint te = uint(enc_lut.tbl[(band_type * 3u + min(rel_depth, 2u)) * 16u + tmask]);
+                sbo_push(o, te & 0xffu, te >> 8u);
+
+                uint tm = tmask;
+                while (tm != 0u) {
+                    uint t = uint(findLSB(tm));
+                    tm &= tm - 1u;
+                    uint tx = t & 1u;
+                    uint ty = t >> 1u;
+                    uint n0 = extract_quad4(new_lo, new_hi, tx, ty, 0u, 0u);
+                    uint n1 = extract_quad4(new_lo, new_hi, tx, ty, 1u, 0u);
+                    uint n2 = extract_quad4(new_lo, new_hi, tx, ty, 0u, 1u);
+                    uint n3 = extract_quad4(new_lo, new_hi, tx, ty, 1u, 1u);
+                    uint qmask = uint(n0 != 0u) | (uint(n1 != 0u) << 1u) | (uint(n2 != 0u) << 2u) | (uint(n3 != 0u) << 3u);
+                    uint qe = uint(enc_lut.tbl[192u + (band_type * 2u + uint(rel_depth > 0u)) * 16u + qmask]);
+                    sbo_push(o, qe & 0xffu, qe >> 8u);
+
+                    uint nq[4] = { n0, n1, n2, n3 };
+                    uint qm = qmask;
+                    while (qm != 0u) {
+                        uint qq = uint(findLSB(qm));
+                        qm &= qm - 1u;
+                        uint old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qq & 1u, qq >> 1u);
+                        uint base = old4 == 0u ? 320u + band_type * 16u : 384u + old4 * 16u;
+                        uint pe = uint(enc_lut.tbl[base + nq[qq]]);
+                        sbo_push(o, pe & 255u, pe >> 8u);
+                    }
+                }
+                sig_lo |= new_lo;
+                sig_hi |= new_hi;
             }
+
+            // (c) 紧接流尾写出全部符号位。
+            uvec2 signs = planes_payload.data[s_base];
+            uint m0 = sig_lo;
+            while (m0 != 0u) {
+                uint idx = uint(findLSB(m0));
+                m0 &= m0 - 1u;
+                sbo_push(o, (signs.x >> idx) & 1u, 1u);
+            }
+            uint m1 = sig_hi;
+            while (m1 != 0u) {
+                uint idx = uint(findLSB(m1));
+                m1 &= m1 - 1u;
+                sbo_push(o, (signs.y >> idx) & 1u, 1u);
+            }
+
+            if (o.bits != 0u) bs8.data[o.dst] = uint8_t(o.acc);
         }
     } else {
-        // v1 Raw 回退路径
-        if (max_p > 0u) {
+        // 同一个 16-lane 簇内拼接符号位，最多 16 × 64 bit。
+        s_sign[b_local][slot] = 0u;
+        s_sign[b_local][slot + 16u] = 0u;
+        subgroupBarrier();
+        if (live) {
             bs8.data[base_b + rank * 2u] = uint8_t(cw & 0xffu);
             bs8.data[base_b + rank * 2u + 1u] = uint8_t((cw >> 8u) & 0xffu);
             bs8.data[base_b + na * 2u + rank] = uint8_t((cw >> 16u) & 0xffu);
 
             uint q_bits = (cw >> 16u) & 0xfu;
             uint ppos = base_b + na * 3u + pb_off;
-            for (uint sb = 0u; sb < 8u; sb++) {
-                uint planes = q_bits + ((cw >> (2u * sb)) & 3u);
-                if (planes == 0u) continue;
-                uint bx = 4u * (sb >> 2u);
-                uint by = 2u * (sb & 3u);
-                for (int pi = int(planes) - 1; pi >= 0; pi--) {
-                    uvec2 pl = planes_payload.data[s_base + 1u + uint(pi) + q];
-                    uint r0 = (sig_row8(pl.x, pl.y, by) >> bx) & 0xfu;
-                    uint r1 = (sig_row8(pl.x, pl.y, by + 1u) >> bx) & 0xfu;
-                    bs8.data[ppos++] = uint8_t(interleave4(r0, r1));
-                }
-            }
             uint s_acc0 = 0u;
             uint s_acc1 = 0u;
             uint sc = 0u;
             uvec2 signs = planes_payload.data[s_base];
             for (uint sb = 0u; sb < 8u; sb++) {
+                uint planes = q_bits + ((cw >> (2u * sb)) & 3u);
+                if (planes == 0u) continue;
                 uint bx = 4u * (sb >> 2u);
                 uint by = 2u * (sb & 3u);
-                uint nr0 = (sig_row8(sig_lo, sig_hi, by) >> bx) & 0xfu;
-                uint nr1 = (sig_row8(sig_lo, sig_hi, by + 1u) >> bx) & 0xfu;
-                uint nz8 = interleave4(nr0, nr1);
+                uint nz8 = 0u;
+                for (int pi = int(planes) - 1; pi >= 0; pi--) {
+                    uvec2 pl = planes_payload.data[s_base + 1u + uint(pi) + q];
+                    uint r0 = (sig_row8(pl.x, pl.y, by) >> bx) & 0xfu;
+                    uint r1 = (sig_row8(pl.x, pl.y, by + 1u) >> bx) & 0xfu;
+                    uint plane = interleave4(r0, r1);
+                    bs8.data[ppos++] = uint8_t(plane);
+                    nz8 |= plane;
+                }
                 if (nz8 == 0u) continue;
                 uint sr0 = (sig_row8(signs.x, signs.y, by) >> bx) & 0xfu;
                 uint sr1 = (sig_row8(signs.x, signs.y, by + 1u) >> bx) & 0xfu;
@@ -435,36 +324,24 @@ void main() {
                     sc++;
                 }
             }
-            s_slot_bs[0][lid] = s_acc0;
-            s_slot_bs[1][lid] = s_acc1;
-            s_slot_bs[2][lid] = sc;
-        } else {
-            s_slot_bs[2][lid] = 0u;
+            // 每槽最多覆盖三个 32-bit 字，边缘字可与相邻槽共享。
+            uint bit = sg_inc - sign_bits;
+            uint word = bit >> 5u;
+            uint off = bit & 31u;
+            atomicOr(s_sign[b_local][word], s_acc0 << off);
+            if (off + sc > 32u) {
+                uint carry = off == 0u ? 0u : s_acc0 >> (32u - off);
+                atomicOr(s_sign[b_local][word + 1u], carry | (s_acc1 << off));
+            }
+            if (off + sc > 64u) {
+                atomicOr(s_sign[b_local][word + 2u], s_acc1 >> (32u - off));
+            }
         }
         subgroupBarrier();
-        if (slot == 0u) {
-            uint spos = base_b + na * 3u + tot_v1_pb;
-            uint cur = 0u;
-            uint bits = 0u;
-            uint blk_lid0 = b_local * 16u;
-            for (uint s = 0u; s < 16u; s++) {
-                uint sl = blk_lid0 + s;
-                uint sc = s_slot_bs[2][sl];
-                if (sc == 0u) continue;
-                uint a0 = s_slot_bs[0][sl];
-                uint a1 = s_slot_bs[1][sl];
-                for (uint i = 0u; i < sc; i++) {
-                    uint b = (i < 32u) ? ((a0 >> i) & 1u) : ((a1 >> (i - 32u)) & 1u);
-                    cur |= (b << bits);
-                    bits++;
-                    if (bits == 8u) {
-                        bs8.data[spos++] = uint8_t(cur);
-                        cur = 0u;
-                        bits = 0u;
-                    }
-                }
-            }
-            if (bits > 0u) bs8.data[spos++] = uint8_t(cur);
+        uint spos = base_b + na * 3u + tot_v1_pb;
+        uint count = (tot_sign_bits + 7u) >> 3u;
+        for (uint i = slot; i < count; i += 16u) {
+            bs8.data[spos + i] = uint8_t(s_sign[b_local][i >> 2u] >> ((i & 3u) * 8u));
         }
     }
 }

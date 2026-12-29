@@ -85,8 +85,13 @@ fn main() {
             &[&format!("PRECISION={prec}")],
         );
     }
-    for name in [
+    compile(
+        &pw_dir.join("rdo_analyze.comp"),
         "rdo_analyze",
+        &pw_dir,
+        &["HT_PACO=1"],
+    );
+    for name in [
         "rdo_finalize",
         "rdo_resolve",
         "nv12_uv",

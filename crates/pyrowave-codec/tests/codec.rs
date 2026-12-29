@@ -147,6 +147,50 @@ fn bitrate_budget_is_honored() {
     assert!(encoded.is_within_budget());
 }
 
+/// 强制每帧刷新全部块。同一源帧的非零 Intra 块只有在 RDO 截空后才会发 CLEAR。
+#[test]
+fn tdc_truncation_accounts_for_clear_headers() {
+    use uulan_pyrowave::{Acceleration, EncoderOptions, TdcConfig};
+
+    let info = VideoInfo::new(640, 360, ChromaSubsampling::Chroma444);
+    let frame = make_frame(info);
+    let budget = 12_003;
+    for acceleration in [Acceleration::Cpu, Acceleration::Auto] {
+        let mut enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration,
+                tdc: TdcConfig {
+                    refresh_period: 1,
+                    ..TdcConfig::enabled()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let key = enc.encode(&frame, budget).unwrap();
+        enc.force_keyframe();
+        let full = enc.encode(&frame, 4 << 20).unwrap();
+        let delta = enc.encode(&frame, budget).unwrap();
+        assert!(delta.sequence_header.tdc);
+        assert_eq!(delta.blocks.len(), full.blocks.len());
+        assert!(delta.blocks.iter().any(|b| b.bytes.len() == 8));
+        assert!(delta.blocks.iter().any(|b| b.bytes.len() > 8));
+        assert!(
+            delta.is_within_budget(),
+            "{acceleration:?} {} > {budget}",
+            delta.size_bytes()
+        );
+
+        // 关键帧不继承旧参考，不能再预留任何 CLEAR。
+        enc.force_keyframe();
+        let reset = enc.encode(&frame, budget).unwrap();
+        assert!(!reset.sequence_header.tdc);
+        assert_eq!(reset.size_bytes(), key.size_bytes());
+        assert!(reset.blocks.iter().all(|b| b.bytes.len() > 8));
+    }
+}
+
 /// 在满码流到极限截断之间扫描多个预算档位，验证全部不超支且均可正常解码。
 #[test]
 fn multiple_budgets_are_all_honored() {
@@ -2565,5 +2609,328 @@ fn vulkan_tdc_444_cross_decode_and_progressive_refinement() {
     assert!(
         p_last > p0 + 3.0,
         "4:4:4 TDC did not refine: f0={p0:.2} dB, f5={p_last:.2} dB"
+    );
+}
+
+/// 验证 `Precision::Mixed` 消除共享内存 FP16 隐式截断后的低频精度与平移稳定性：
+/// 1. 各级 DWT 系数（特别是 level 2..4 `R32_SFLOAT` 低频层）相对 CPU `f32` 的最大误差；
+/// 2. 暗部/亮部平缓渐变图在 0..=3 像素平移下的编解码误差与逐像素最大偏差。
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_mixed_precision_low_freq_and_shift_stability() {
+    use uulan_pyrowave::dwt::{forward_component, Band};
+    use uulan_pyrowave::geometry::Geometry;
+    use uulan_pyrowave::gpu::GpuEncoder;
+    use uulan_pyrowave::{Acceleration, DecoderOptions, EncoderOptions, Precision};
+
+    let info = VideoInfo::new(640, 360, ChromaSubsampling::Chroma420);
+    let geometry = Geometry::new(info).unwrap();
+
+    // 构造大面积暗部 + 亮部平滑渐变图（模拟天空/暗部 UI 背景，覆盖 ±0.5 边界附近），支持 0..=3 像素平移。
+    let make_gradient = |shift_x: usize, shift_y: usize| -> YcbcrFrame {
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let mut y = Plane::new(w, h);
+        for row in 0..h {
+            for col in 0..w {
+                let gx = (col + shift_x) as f32 / (w + 4) as f32;
+                let gy = (row + shift_y) as f32 / (h + 4) as f32;
+                // 上半幅暗部渐变 [8, 48]，下半幅亮部天空渐变 [200, 248]，平滑过渡。
+                let v = if row + shift_y < h / 2 {
+                    8.0 + 40.0 * (0.65 * gx + 0.35 * gy * 2.0)
+                } else {
+                    200.0 + 48.0 * (0.65 * gx + 0.35 * ((gy - 0.5) * 2.0))
+                };
+                y.data[row * w + col] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let (cw, ch) = info.chroma_dimensions();
+        let cb = Plane::with_data(cw as usize, ch as usize, vec![128u8; (cw * ch) as usize]).unwrap();
+        let cr = Plane::with_data(cw as usize, ch as usize, vec![128u8; (cw * ch) as usize]).unwrap();
+        YcbcrFrame::new(info, [y, cb, cr]).unwrap()
+    };
+
+    let mut gpu_ws = match GpuEncoder::with_precision(&geometry, Precision::Mixed) {
+        Ok(enc) => enc,
+        Err(_) => return,
+    };
+
+    let frame0 = make_gradient(0, 0);
+    let target_bytes = 512usize << 10;
+    let target_words = ((target_bytes & !3).saturating_sub(8) / 4) as u32;
+    gpu_ws.encode(&frame0, target_words, 0).unwrap();
+    let gpu_pyr = gpu_ws.debug_read_pyramid(0).unwrap();
+
+    // CPU f32 参考金字塔
+    let comp = geometry.component(0);
+    let mut padded = vec![0.0f32; comp.aligned_width * comp.aligned_height];
+    for row in 0..comp.aligned_height {
+        let sy = row.min(frame0.planes[0].height - 1);
+        for col in 0..comp.aligned_width {
+            let sx = col.min(frame0.planes[0].width - 1);
+            padded[row * comp.aligned_width + col] =
+                frame0.planes[0].data[sy * frame0.planes[0].width + sx] as f32 / 255.0 - 0.5;
+        }
+    }
+    let cpu_wave = forward_component(
+        &Band::from_data(comp.aligned_width, comp.aligned_height, padded).unwrap(),
+        comp,
+    )
+    .unwrap();
+
+    let mut level_max_err = [0.0f32; 5];
+    let mut offset = 0usize;
+    for level in comp.first_level..5 {
+        let w = comp.aligned_width >> (level - comp.first_level);
+        let h = comp.aligned_height >> (level - comp.first_level);
+        let area = (w / 2) * (h / 2);
+        let cpu_lvl = cpu_wave.levels[level].as_ref().unwrap();
+        let mut bands: Vec<(&Band, usize)> = vec![(&cpu_lvl.hl, 1), (&cpu_lvl.lh, 2), (&cpu_lvl.hh, 3)];
+        if let Some(ll) = &cpu_lvl.ll {
+            bands.push((ll, 0));
+        }
+        for (cpu_b, b_idx) in bands {
+            for r in 0..cpu_b.height {
+                for c in 0..cpu_b.width {
+                    let expected = cpu_b.data[r * cpu_b.width + c];
+                    let actual = gpu_pyr[offset + b_idx * area + r * cpu_b.width + c];
+                    level_max_err[level] = level_max_err[level].max((expected - actual).abs());
+                }
+            }
+        }
+        offset += w * h;
+    }
+    eprintln!(
+        "[mixed DWT max err vs CPU f32] L0={:.3e} L1={:.3e} L2={:.3e} L3={:.3e} L4={:.3e}",
+        level_max_err[0], level_max_err[1], level_max_err[2], level_max_err[3], level_max_err[4]
+    );
+
+    // 0..=3 像素平移：比较 GPU Mixed、GPU Fp32 与 CPU FP32 在平滑区域内：
+    // 1) 相对原图的 MAE / RMSE；
+    // 2) 同一物理像素在 0..=3 像素平移间的最大亮度波动（直接量化 WHP 238 平移混叠微闪）。
+    let measure_shift = |accel: Acceleration, prec: Precision| -> (u8, f64, f64, usize, usize) {
+        let mut enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: accel,
+                precision: prec,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: accel,
+                precision: prec,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let mut outs = Vec::with_capacity(4);
+        let mut origs = Vec::with_capacity(4);
+        for shift in 0..4usize {
+            let f = make_gradient(shift, shift);
+            let bs = enc.encode(&f, target_bytes).unwrap().to_bitstream();
+            dec.reset();
+            dec.push_packet(&bs).unwrap();
+            let out = dec.take_frame(false).unwrap().unwrap();
+            outs.push(out);
+            origs.push(f);
+        }
+
+        let mut max_orig_err = 0u8;
+        let mut sum_abs_err = 0u64;
+        let mut smooth_n = 0usize;
+        for s in 0..4 {
+            for row in 16..h - 16 {
+                if row >= h / 2 - 20 && row < h / 2 + 20 {
+                    continue;
+                }
+                for col in 16..w - 16 {
+                    let e = outs[s].planes[0].data[row * w + col]
+                        .abs_diff(origs[s].planes[0].data[row * w + col]);
+                    max_orig_err = max_orig_err.max(e);
+                    sum_abs_err += e as u64;
+                    smooth_n += 1;
+                }
+            }
+        }
+
+        // 跟踪同一物理像素 (col_phys, row_phys) 在 4 个平移相位下的重构值变化：
+        // 在 shift=s 帧中，物理点 (px, py) 位于 (px - s, py - s)。
+        let mut flicker_pixels = 0usize;
+        let mut tracked_pixels = 0usize;
+        let mut max_flicker = 0u8;
+        for py in 20..h - 20 {
+            if py >= h / 2 - 20 && py < h / 2 + 24 {
+                continue;
+            }
+            for px in 20..w - 20 {
+                let mut vmin = 255u8;
+                let mut vmax = 0u8;
+                for s in 0..4 {
+                    let v = outs[s].planes[0].data[(py - s) * w + (px - s)];
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                }
+                let span = vmax - vmin;
+                max_flicker = max_flicker.max(span);
+                if span > 0 {
+                    flicker_pixels += 1;
+                }
+                tracked_pixels += 1;
+            }
+        }
+        let mae = sum_abs_err as f64 / smooth_n as f64;
+        (
+            max_orig_err,
+            mae,
+            100.0 * flicker_pixels as f64 / tracked_pixels as f64,
+            flicker_pixels,
+            max_flicker as usize,
+        )
+    };
+
+    let (m_max, m_mae, m_flk_pct, m_flk_n, m_flk_max) =
+        measure_shift(Acceleration::Vulkan, Precision::Mixed);
+    let (f_max, f_mae, f_flk_pct, f_flk_n, f_flk_max) =
+        measure_shift(Acceleration::Vulkan, Precision::Fp32);
+    let (c_max, c_mae, c_flk_pct, c_flk_n, c_flk_max) =
+        measure_shift(Acceleration::Cpu, Precision::Fp32);
+
+    // 拆分排查：GPU Mixed 编 → CPU 解 vs CPU 编 → GPU Mixed 解，并打印暗部/亮部有符号误差均值。
+    let mut g_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut g_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Mixed,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let f0 = make_gradient(0, 0);
+    let g_bs = g_enc.encode(&f0, target_bytes).unwrap().to_bitstream();
+    let c_bs = c_enc.encode(&f0, target_bytes).unwrap().to_bitstream();
+    c_dec.push_packet(&g_bs).unwrap();
+    let g_enc_c_dec = c_dec.take_frame(false).unwrap().unwrap();
+    g_dec.push_packet(&c_bs).unwrap();
+    let c_enc_g_dec = g_dec.take_frame(false).unwrap().unwrap();
+    g_dec.reset();
+    g_dec.push_packet(&g_bs).unwrap();
+    let g_enc_g_dec = g_dec.take_frame(false).unwrap().unwrap();
+
+    let stat = |label: &str, out: &[u8]| {
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let mut dark_sum = 0i64;
+        let mut dark_abs = 0u64;
+        let mut dark_n = 0usize;
+        let mut bright_sum = 0i64;
+        let mut bright_abs = 0u64;
+        let mut bright_n = 0usize;
+        for row in 16..h - 16 {
+            for col in 16..w - 16 {
+                let d = out[row * w + col] as i64 - f0.planes[0].data[row * w + col] as i64;
+                if row < h / 2 - 20 {
+                    dark_sum += d;
+                    dark_abs += d.unsigned_abs();
+                    dark_n += 1;
+                } else if row >= h / 2 + 20 {
+                    bright_sum += d;
+                    bright_abs += d.unsigned_abs();
+                    bright_n += 1;
+                }
+            }
+        }
+        eprintln!(
+            "  [{label}] dark: mean={:+.4} MAE={:.4} | bright: mean={:+.4} MAE={:.4}",
+            dark_sum as f64 / dark_n as f64,
+            dark_abs as f64 / dark_n as f64,
+            bright_sum as f64 / bright_n as f64,
+            bright_abs as f64 / bright_n as f64,
+        );
+    };
+    eprintln!("[split enc/dec diagnostics on frame0]");
+    stat("GPU_Mixed_enc -> CPU_dec      ", &g_enc_c_dec.planes[0].data);
+    stat("CPU_enc       -> GPU_Mixed_dec", &c_enc_g_dec.planes[0].data);
+    stat("GPU_Mixed_enc -> GPU_Mixed_dec", &g_enc_g_dec.planes[0].data);
+    eprintln!(
+        "[smooth gradient 0..3px shift]\n  Mixed: max_err={m_max} LSB, MAE={m_mae:.4}, flicker_px={m_flk_n} ({m_flk_pct:.2}%), max_flicker={m_flk_max} LSB\n  Fp32 : max_err={f_max} LSB, MAE={f_mae:.4}, flicker_px={f_flk_n} ({f_flk_pct:.2}%), max_flicker={f_flk_max} LSB\n  CPU  : max_err={c_max} LSB, MAE={c_mae:.4}, flicker_px={c_flk_n} ({c_flk_pct:.2}%), max_flicker={c_flk_max} LSB"
+    );
+
+    // 4) 核心回归断言：
+    //    - L0 误差控制在半个 FP16 ULP 附近（修复前为 2.63e-4）；
+    //    - L4 低频 R32_SFLOAT 系数彻底摆脱多级 FP16 截断累积（修复前为 6.21e-4）；
+    //    - 暗部/亮部平滑渐变无 RTZ 系统性对比度偏置（|mean| < 0.005）；
+    //    - 0..3px 平移下 MAE < 0.015 且逐像素误差与闪烁均 <= 1 LSB。
+    let mut dark_sum = 0i64;
+    let mut dark_n = 0usize;
+    let mut bright_sum = 0i64;
+    let mut bright_n = 0usize;
+    {
+        let w = info.width as usize;
+        let h = info.height as usize;
+        for row in 16..h - 16 {
+            for col in 16..w - 16 {
+                let d = g_enc_g_dec.planes[0].data[row * w + col] as i64
+                    - f0.planes[0].data[row * w + col] as i64;
+                if row < h / 2 - 20 {
+                    dark_sum += d;
+                    dark_n += 1;
+                } else if row >= h / 2 + 20 {
+                    bright_sum += d;
+                    bright_n += 1;
+                }
+            }
+        }
+    }
+    let dark_mean = dark_sum as f64 / dark_n as f64;
+    let bright_mean = bright_sum as f64 / bright_n as f64;
+    assert!(
+        level_max_err[0] < 2.0e-4,
+        "Mixed L0 DWT error regressed: {:.3e}",
+        level_max_err[0]
+    );
+    assert!(
+        level_max_err[4] < 2.0e-4,
+        "Mixed L4 low-freq DWT error regressed: {:.3e}",
+        level_max_err[4]
+    );
+    assert!(
+        dark_mean.abs() < 0.005 && bright_mean.abs() < 0.005,
+        "Mixed R16_SFLOAT output bias detected: dark_mean={dark_mean:+.4}, bright_mean={bright_mean:+.4}"
+    );
+    assert!(
+        m_mae < 0.015 && m_max <= 1 && m_flk_max <= 1,
+        "Mixed shift stability regressed: MAE={m_mae:.4}, max_err={m_max}, max_flicker={m_flk_max}"
     );
 }

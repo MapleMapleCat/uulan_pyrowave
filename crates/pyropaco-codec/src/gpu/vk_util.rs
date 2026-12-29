@@ -13,7 +13,7 @@ use uulan_pyrowave::geometry::{Geometry, DECOMPOSITION_LEVELS};
 use uulan_pyrowave::gpu::{GpuContext, GpuSyncOp};
 use uulan_pyrowave::Precision;
 
-use crate::entropy::{HT_DEC_U32, HT_ENC_U16};
+use crate::entropy::{HT_CODES, HT_DEC_U32};
 
 /// `Precision::Mixed` 模式下存为 `R16_SFLOAT` 的高分辨率层数（level 0..1）。
 pub(crate) const WAVELET_FP16_LEVELS: usize = 2;
@@ -87,12 +87,48 @@ pub(crate) fn find_memory_type(
     })
 }
 
-/// 查询设备的子组宽度控制能力（对齐 `uulan_pyrowave::gpu::GpuContext`）。
+/// 查询设备的子组宽度控制能力与所需子组操作支持（严格校验，不掩盖非法的 subgroup size）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SubgroupCaps {
     pub(crate) default_size: u32,
     pub(crate) size_16: bool,
     pub(crate) size_32: bool,
+    pub(crate) supported_stages: vk::ShaderStageFlags,
+    pub(crate) supported_operations: vk::SubgroupFeatureFlags,
+}
+
+impl SubgroupCaps {
+    /// 校验设备是否满足 HT-PyroPaCo v2 着色器对 subgroup size ∈ {16, 32, 64} 与子组指令的全部要求。
+    pub(crate) fn validate_for_paco(&self) -> Result<()> {
+        if !self.supported_stages.contains(vk::ShaderStageFlags::COMPUTE) {
+            return Err(Error::Gpu(
+                "Vulkan compute stage does not support subgroup operations".into(),
+            ));
+        }
+        let req_ops = vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::ARITHMETIC
+            | vk::SubgroupFeatureFlags::VOTE
+            | vk::SubgroupFeatureFlags::BALLOT
+            | vk::SubgroupFeatureFlags::SHUFFLE
+            | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
+            | vk::SubgroupFeatureFlags::CLUSTERED;
+        if !self.supported_operations.contains(req_ops) {
+            return Err(Error::Gpu(format!(
+                "Vulkan device missing required subgroup operations: have {:?}, need {:?}",
+                self.supported_operations, req_ops
+            )));
+        }
+        let has_valid_size = self.size_16
+            || self.size_32
+            || matches!(self.default_size, 16 | 32 | 64);
+        if !has_valid_size {
+            return Err(Error::Gpu(format!(
+                "unsupported Vulkan subgroup size {} (HT-PyroPaCo requires 16, 32, or 64)",
+                self.default_size
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn query_subgroup_caps(ctx: &GpuContext) -> SubgroupCaps {
@@ -114,19 +150,22 @@ pub(crate) fn query_subgroup_caps(ctx: &GpuContext) -> SubgroupCaps {
             .required_subgroup_size_stages
             .contains(vk::ShaderStageFlags::COMPUTE);
     SubgroupCaps {
-        default_size: sg.subgroup_size.max(16),
+        default_size: sg.subgroup_size,
         size_16: has_ssc && ssc_props.min_subgroup_size <= 16 && ssc_props.max_subgroup_size >= 16,
         size_32: has_ssc && ssc_props.min_subgroup_size <= 32 && ssc_props.max_subgroup_size >= 32,
+        supported_stages: sg.supported_stages,
+        supported_operations: sg.supported_operations,
     }
 }
 
-/// RAII Vulkan 缓冲（支持设备本地与永久映射的宿主可见 staging）。
+/// RAII Vulkan 缓冲（支持设备本地与永久映射的宿主可见 staging，优先 `HOST_CACHED` 并自动处理非 coherent 刷新）。
 pub(crate) struct VkBuf {
     ctx: Arc<GpuContext>,
     pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     pub(crate) size: vk::DeviceSize,
     mapped: *mut u8,
+    coherent: bool,
 }
 
 unsafe impl Send for VkBuf {}
@@ -148,27 +187,52 @@ impl VkBuf {
             .map_err(|e| Error::Gpu(format!("vkCreateBuffer({size}): {e:?}")))?;
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
 
-        let preferred = if host_visible {
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        let (mem_type, coherent) = if host_visible {
+            // 与 v1 `buffer.rs` 对齐：优先 HOST_VISIBLE | HOST_COHERENT | HOST_CACHED，
+            // 避免大块回读落入 Write-Combined 非缓存内存导致 10x 性能暴跌。
+            let cached = find_memory_type(
+                &ctx,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+            );
+            let coherent_only = find_memory_type(
+                &ctx,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            );
+            match (cached, coherent_only) {
+                (Some(idx), _) => (idx, true),
+                (None, Some(idx)) => (idx, true),
+                (None, None) => {
+                    let idx = find_memory_type(
+                        &ctx,
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE,
+                    )
+                    .ok_or_else(|| {
+                        unsafe { device.destroy_buffer(buffer, None) };
+                        Error::Gpu("no host-visible Vulkan memory type for buffer".into())
+                    })?;
+                    (idx, false)
+                }
+            }
         } else {
-            vk::MemoryPropertyFlags::DEVICE_LOCAL
-        };
-        let mem_type = find_memory_type(&ctx, req.memory_type_bits, preferred)
+            let idx = find_memory_type(
+                &ctx,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
             .or_else(|| {
-                find_memory_type(
-                    &ctx,
-                    req.memory_type_bits,
-                    if host_visible {
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                    } else {
-                        vk::MemoryPropertyFlags::empty()
-                    },
-                )
+                find_memory_type(&ctx, req.memory_type_bits, vk::MemoryPropertyFlags::empty())
             })
             .ok_or_else(|| {
                 unsafe { device.destroy_buffer(buffer, None) };
-                Error::Gpu("no suitable Vulkan memory type for buffer".into())
+                Error::Gpu("no suitable Vulkan memory type for device buffer".into())
             })?;
+            (idx, true)
+        };
 
         let memory = match unsafe {
             device.allocate_memory(
@@ -214,7 +278,39 @@ impl VkBuf {
             memory,
             size,
             mapped,
+            coherent,
         })
+    }
+
+    #[inline]
+    fn flush(&self) {
+        if !self.coherent && !self.mapped.is_null() {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            unsafe {
+                let _ = self.ctx.device().flush_mapped_memory_ranges(&range);
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate(&self) {
+        if !self.coherent && !self.mapped.is_null() {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            unsafe {
+                let _ = self.ctx.device().invalidate_mapped_memory_ranges(&range);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flush_all(&self) {
+        self.flush();
     }
 
     #[inline]
@@ -225,11 +321,13 @@ impl VkBuf {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.mapped.add(byte_offset), bytes.len());
         }
+        self.flush();
     }
 
     #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         assert!(!self.mapped.is_null());
+        self.invalidate();
         unsafe { std::slice::from_raw_parts(self.mapped, self.size as usize) }
     }
 
@@ -1086,6 +1184,9 @@ impl PacoShared {
     }
 
     fn create(ctx: Arc<GpuContext>) -> Result<Self> {
+        let caps = query_subgroup_caps(&ctx);
+        caps.validate_for_paco()?;
+
         let device = ctx.device();
         let mirror_sampler = create_mirror_sampler(device)?;
         let border_sampler = create_border_sampler(device)?;
@@ -1111,6 +1212,7 @@ impl PacoShared {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
             ],
         )?;
         let quant_pl = create_pipeline_layout(device, quant_dsl, 48)?;
@@ -1118,7 +1220,7 @@ impl PacoShared {
         let rdo_dsl = create_set_layout(device, &[vk::DescriptorType::STORAGE_BUFFER; 10])?;
         let rdo_pl = create_pipeline_layout(device, rdo_dsl, 16)?;
 
-        let pack_dsl = create_set_layout(device, &[vk::DescriptorType::STORAGE_BUFFER; 12])?;
+        let pack_dsl = create_set_layout(device, &[vk::DescriptorType::STORAGE_BUFFER; 13])?;
         let pack_pl = create_pipeline_layout(device, pack_dsl, 0)?;
 
         let deq_dsl = create_set_layout(
@@ -1139,8 +1241,13 @@ impl PacoShared {
         let rgba_dsl = create_set_layout(device, &[vk::DescriptorType::STORAGE_IMAGE; 4])?;
         let rgba_pl = create_pipeline_layout(device, rgba_dsl, 0)?;
 
-        let caps = query_subgroup_caps(&ctx);
-        let req16 = caps.size_16.then_some(16);
+        let req16 = if caps.size_16 {
+            Some(16)
+        } else if caps.size_32 {
+            Some(32)
+        } else {
+            None
+        };
         let req_fin = if caps.size_32 {
             Some(32)
         } else if caps.size_16 {
@@ -1201,12 +1308,12 @@ impl PacoShared {
         let ssbo_dst = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let enc_lut_stg = VkBuf::new(
             ctx.clone(),
-            (HT_ENC_U16.len() * 2) as u64,
+            (HT_CODES.len() * 2) as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             true,
         )?;
-        enc_lut_stg.write_slice(0, &HT_ENC_U16);
-        let enc_lut = VkBuf::new(ctx.clone(), (HT_ENC_U16.len() * 2) as u64, ssbo_dst, false)?;
+        enc_lut_stg.write_slice(0, &HT_CODES);
+        let enc_lut = VkBuf::new(ctx.clone(), (HT_CODES.len() * 2) as u64, ssbo_dst, false)?;
 
         let dec_lut_stg = VkBuf::new(
             ctx.clone(),

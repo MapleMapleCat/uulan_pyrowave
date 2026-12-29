@@ -38,7 +38,7 @@ pub enum Precision {
     /// 若设备不支持 `shaderFloat16` 则自动回退到 [`Precision::Mixed`]；编码端基础量化分辨率从 6 位起步、上限 512）。
     Fp16 = 0,
     /// `1`（默认）：混合精度（前 2 层高分辨率 `level 0..1` 存为 `R16_SFLOAT`，后 3 层低分辨率
-    /// `level 2..4` 存为 `R32_SFLOAT`；DWT/IDWT 算术用 FP32，共享内存用 FP16）。
+    /// `level 2..4` 存为 `R32_SFLOAT`；DWT/IDWT 算术与共享内存均用 FP32，避免多级 SLM FP16 隐式截断）。
     #[default]
     Mixed = 1,
     /// `2`：全 FP32（全部 5 层金字塔均为 `R32_SFLOAT`，DWT/IDWT 算术与共享内存全用 FP32，

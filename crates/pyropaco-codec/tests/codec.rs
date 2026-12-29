@@ -571,3 +571,248 @@ fn codec_registry_pluggable_and_beats_v1_on_ui() {
         e2_cpu.size_bytes()
     );
 }
+
+#[test]
+fn hard_budget_enforced_on_frame_zero_and_scene_cuts_cpu_and_gpu() {
+    let info = VideoInfo::new(640, 480, ChromaSubsampling::Chroma444);
+    let ui = make_ui_frame(info, 0);
+    let noise = make_noisy_frame(info);
+    let mixed = make_frame(info, 0);
+
+    for accel in [Acceleration::Cpu, Acceleration::Auto] {
+        let mut enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration: accel,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: accel,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 覆盖首帧、场景突变（UI -> 噪声 -> 合成纹理）与不同目标预算，全部必须严格 <= target_bytes
+        for (idx, (frame, budget, min_psnr)) in [
+            (&ui, 32 * 1024usize, 22.0f64),
+            (&noise, 48 * 1024usize, 14.0f64),
+            (&noise, 96 * 1024usize, 15.0f64),
+            (&mixed, 40 * 1024usize, 24.0f64),
+            (&ui, 64 * 1024usize, 28.0f64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let encoded = enc.encode(frame, budget).unwrap();
+            assert!(
+                encoded.size_bytes() <= budget,
+                "hard budget exceeded ({accel:?}, step {idx}): actual={}B > target={}B",
+                encoded.size_bytes(),
+                budget
+            );
+            dec.push_packet(&encoded.to_bitstream()).unwrap();
+            let decoded = dec.take_frame(false).unwrap().expect("decode frame");
+            let q = psnr(frame, &decoded.to_ycbcr_frame());
+            assert!(
+                q > min_psnr,
+                "PSNR too low ({accel:?}, step {idx}): {q:.2} dB <= {min_psnr:.1} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn all_truncation_costs_match_the_serialized_block() {
+    use uulan_pyropaco::block_codec::{analyze_block32_rate, pack_block32};
+    use uulan_pyrowave::quant::block::quantize_block;
+    use uulan_pyrowave::Geometry;
+
+    let geometry = Geometry::new(VideoInfo::new(320, 240, ChromaSubsampling::Chroma444)).unwrap();
+    let mut formats = [0usize; 2];
+    for kind in 0..4 {
+        let band = geometry.bands.iter().find(|b| b.band == kind).unwrap();
+        for seed in 0..24u32 {
+            let slots: [_; 16] = std::array::from_fn(|slot| {
+                // 混合空槽、单点、稠密纹理与超过 128 B 的 HT 槽。
+                let density = [0, 1, 8, 32, 64][(seed as usize + slot) % 5];
+                let scale = 1u32 << (1 + (seed as usize * 7 + slot) % 18);
+                let coeffs = std::array::from_fn(|i| {
+                    if (i * 17 + slot) % 64 < density {
+                        hash_f32(i, slot, seed) * scale as f32
+                    } else {
+                        0.0
+                    }
+                });
+                quantize_block(&coeffs, 1.0, 1.0)
+            });
+            let rate = analyze_block32_rate(&slots, kind);
+            assert!(rate.words.windows(2).all(|w| w[0] >= w[1]));
+            for (q, words) in rate.words.into_iter().enumerate() {
+                let block = pack_block32(&slots, band, 0, q as u32, 0, false);
+                let bytes = block.map_or(0, |(b, ht)| {
+                    formats[usize::from(ht)] += 1;
+                    b.bytes.len()
+                });
+                assert_eq!(words as usize * 4, bytes, "band={kind} seed={seed} q={q}");
+            }
+        }
+    }
+    assert!(formats.iter().all(|&n| n != 0));
+}
+
+#[test]
+fn tdc_full_refresh_exact_budget_and_reference() {
+    let info = VideoInfo::new(640, 360, ChromaSubsampling::Chroma444);
+    let noise = make_noisy_frame(info);
+    let texture = make_frame(info, 0);
+    for acceleration in [Acceleration::Cpu, Acceleration::Auto] {
+        let mut enc = Encoder::with_options(
+            info,
+            EncoderOptions {
+                acceleration,
+                tdc: TdcConfig {
+                    refresh_period: 1,
+                    ..TdcConfig::enabled()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut dec = Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Cpu,
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for target in [10_387, 12_003, 6_080, 12_003] {
+            enc.force_keyframe();
+            let key = enc.encode(&noise, 4 << 20).unwrap();
+            dec.push_packet(&key.to_bitstream()).unwrap();
+            assert!(dec.take_frame(false).unwrap().is_some());
+            let delta = enc.encode(&texture, target).unwrap();
+            assert!(delta.sequence_header.tdc);
+            assert!(delta.is_within_budget(), "{acceleration:?} {target}");
+            assert_eq!(delta.blocks.len(), key.blocks.len());
+            assert!(delta.blocks.iter().any(|b| b.bytes.len() == 8));
+            dec.push_packet(&delta.to_bitstream()).unwrap();
+            let rec = dec.take_frame(false).unwrap().unwrap();
+            if target == 6_080 {
+                assert_eq!(delta.size_bytes(), target);
+                assert!(rec.planes.iter().all(|p| p.data.iter().all(|&v| v == 128)));
+            }
+        }
+    }
+}
+
+#[test]
+fn slot_128b_high_density_blocks_interoperable_across_cpu_and_gpu() {
+    // 构造高对比精细图案帧，确保出现单槽字节数 > 64 B 的高密度 HT-v2 块（验证 128 B 槽上限在 CPU/GPU 端严格互通）。
+    let info = VideoInfo::new(512, 384, ChromaSubsampling::Chroma444);
+    let ui = make_ui_frame(info, 0);
+    let grad = make_frame(info, 0);
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let mut planes = [Plane::new(w, h), Plane::new(w, h), Plane::new(w, h)];
+    for c in 0..3 {
+        for y in 0..h {
+            for x in 0..w {
+                let u = ui.planes[c].data[y * w + x] as u16;
+                let g = grad.planes[c].data[y * w + x] as u16;
+                planes[c].data[y * w + x] = ((u + g) / 2) as u8;
+            }
+        }
+    }
+    let frame = YcbcrFrame::new(info, planes).unwrap();
+
+    let mut cpu_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Cpu,
+            strict: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gpu_enc = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Auto,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gpu_dec = Decoder::with_options(
+        info,
+        DecoderOptions {
+            acceleration: Acceleration::Auto,
+            precision: Precision::Fp32,
+            strict: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let count_over_64b_ht_slots = |blocks: &[uulan_pyropaco::EncodedBlock]| -> usize {
+        let mut cnt = 0usize;
+        for b in blocks {
+            if b.bytes.len() > 9 && b.bytes[8] == 0x01 {
+                let ballot = u16::from_le_bytes([b.bytes[0], b.bytes[1]]);
+                let na = ballot.count_ones() as usize;
+                let lens = &b.bytes[9 + na..9 + 2 * na];
+                cnt += lens.iter().filter(|&&l| l > 64).count();
+            }
+        }
+        cnt
+    };
+
+    let e_cpu = cpu_enc.encode(&frame, 4 << 20).unwrap();
+    assert!(
+        count_over_64b_ht_slots(&e_cpu.blocks) > 0,
+        "expected CPU HT-v2 blocks with >64B slots under 128B cap"
+    );
+
+    let bs_cpu = e_cpu.to_bitstream();
+    cpu_dec.push_packet(&bs_cpu).unwrap();
+    let d_cc = cpu_dec.take_frame(false).unwrap().unwrap();
+    gpu_dec.push_packet(&bs_cpu).unwrap();
+    let d_cg = gpu_dec.take_frame(false).unwrap().unwrap();
+    let q_cg = psnr(&d_cc.to_ycbcr_frame(), &d_cg.to_ycbcr_frame());
+    assert!(
+        q_cg > 55.0,
+        "CPU->GPU 128B-slot cross-decode mismatch: {q_cg:.2} dB"
+    );
+
+    let e_gpu = gpu_enc.encode(&frame, 4 << 20).unwrap();
+    assert!(
+        count_over_64b_ht_slots(&e_gpu.blocks) > 0,
+        "expected GPU HT-v2 blocks with >64B slots under 128B cap"
+    );
+
+    let bs_gpu = e_gpu.to_bitstream();
+    cpu_dec.push_packet(&bs_gpu).unwrap();
+    let d_gc = cpu_dec.take_frame(false).unwrap().unwrap();
+    gpu_dec.push_packet(&bs_gpu).unwrap();
+    let d_gg = gpu_dec.take_frame(false).unwrap().unwrap();
+    let q_gg = psnr(&d_gc.to_ycbcr_frame(), &d_gg.to_ycbcr_frame());
+    assert!(
+        q_gg > 55.0,
+        "GPU->CPU vs GPU->GPU 128B-slot cross-decode mismatch: {q_gg:.2} dB"
+    );
+}

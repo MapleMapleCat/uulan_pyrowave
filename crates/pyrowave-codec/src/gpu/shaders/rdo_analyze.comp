@@ -33,7 +33,7 @@
 
 layout(local_size_x = 64) in;
 
-// 每 8x8 槽位的 64 B RD 统计块：words[0] 存 (num_planes<<16 | cost[0])，words[q] 存 (f16(dist[q])<<16 | cost[q])。
+// v1 低半字为载荷位数。HT 低半字为槽流字节数和符号位数各 8 位。
 struct SlotStats {
     uint words[16];
 };
@@ -92,7 +92,8 @@ void main() {
     uint q_group = lid >> 4u; // 0..3：4 组线程交错处理 q = q_group, q_group+4, q_group+8, q_group+12
 
     // TDC 帧中 SKIP(2) 与 CLEAR(3) 块不参与 RDO；CLEAR 块固定 2 字（8 B）累加到 consumed[1] 供 rdo_resolve 扣减预算。
-    uint mode = block_modes.modes[block_index];
+    uint flags = block_modes.modes[block_index];
+    uint mode = flags & 3u;
     if (mode >= 2u) {
         if (mode == 3u && lid == 0u) {
             atomicAdd(consumed.consumed[1], 2u);
@@ -100,16 +101,23 @@ void main() {
         return;
     }
 
+    // TDC 帧内覆盖旧参考的 Intra 块截空后仍发 8 B CLEAR。非空档已含头，不能再次扣减。
+    uint empty_words = (flags & 4u) != 0u ? 2u : 0u;
     uint record = block_index * 16u + slot;
     uint w0_slot = slot_stats.stats[record].words[0];
+#ifdef HT_PACO
+    uint num_planes = w0_slot == 0u ? 0u : (w0_slot >> 28u) + 1u;
+    uint counts = w0_slot >> 16u;
+#else
     uint num_planes = w0_slot >> 16u;
+#endif
 
     // 1) 块级 RD 聚合：每个 16-lane 簇对同一量化档 q 下的 16 个 8x8 槽位求和。
     //    若整组 16 个 8x8 槽全为零，跳过全部 SlotStats 访存与归约。
     if (subgroupAll(num_planes == 0u)) {
         if (slot == 0u) {
             for (uint q = q_group; q < 16u; q += 4u) {
-                s_words[q] = 0u;
+                s_words[q] = empty_words;
                 s_dist[q] = 0.0;
             }
         }
@@ -135,8 +143,20 @@ void main() {
                     dist = discard_dist;
                 }
                 if (cost != 0u) {
+#ifdef HT_PACO
+                    // 一次归约同时求 Raw 位数与 HT 字节数。任一槽超过 128 B，
+                    // 4095 B 哨兵使整块选择 Raw，16 槽相加仍不超过 16 位。
+                    uint n = num_planes - q;
+                    uint pb = (counts & 15u) + (n >= 2u ? (counts >> 4u) & 15u : 0u)
+                            + (n >= 3u ? (counts >> 8u) & 15u : 0u)
+                            + 8u * (max(3u, n) - 3u);
+                    uint ht = cost >> 8u;
+                    uint raw = 24u + 8u * pb + (cost & 255u);
+                    cost = raw | ((ht <= 128u ? ht + 2u : 4095u) << 16u);
+#else
                     // 每个活跃 8x8 槽位在 v1 码流中额外占用 3 B（16-bit 控制字 + 8-bit qscale）= 24 bit。
                     cost += 24u;
+#endif
                 }
             }
 
@@ -156,8 +176,13 @@ void main() {
             }
 
             if (slot == 0u) {
-                // 非空 32x32 块需加上 8 B（64 bit）块头，并向上对齐到 32-bit 字。
-                s_words[q] = cost != 0u ? ((cost + 64u + 31u) >> 5u) : 0u;
+#ifdef HT_PACO
+                // 整块二选一，含 8 B 块头和 1 B flags。Raw 符号位只在块尾对齐。
+                cost = min(cost & 65535u, (cost >> 16u) * 8u);
+                s_words[q] = cost != 0u ? ((cost + 72u + 31u) >> 5u) : empty_words;
+#else
+                s_words[q] = cost != 0u ? ((cost + 64u + 31u) >> 5u) : empty_words;
+#endif
                 s_dist[q] = dist;
             }
         }

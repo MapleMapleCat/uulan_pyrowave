@@ -1,6 +1,6 @@
 //! PyroPaCo（HT-PyroPaCo v2）编解码器：复用 `uulan-pyrowave` 的小波变换、自适应量化、
 //! CSF/RDO、几何布局与分包协议，将 32×32 块熵编码升级为面向高码率高帧率（4K 4:4:4 @ 400–600 Mbps）
-//! 的 **16-槽并行 6-bit 限长 2×2 Quad VLC + O(1) 融合率估 + 块级 v1 Raw 自动回退**，
+//! 的 **16-槽并行 6-bit 限长 2×2 Quad VLC + 位平面融合精确计费 + 整块 HT/Raw 单遍打包**，
 //! 并提供完整的 CPU / Vulkan Compute 端到端编解码接口。
 //!
 //! # 快速示例

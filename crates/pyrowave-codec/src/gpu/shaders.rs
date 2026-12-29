@@ -16,7 +16,7 @@
 ///
 /// 通过特化常量 `constant_id = 0` 区分中间层级（`0`）与首级输入（`1`，融合 `[0, 1]` 钳位与 `-0.5` DC 平移）。
 pub(crate) const DWT_FP16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dwt_fp16.spv"));
-/// 前向 DWT（混合精度：高分辨率层 FP16 存储 + FP32 算术，对应 `Precision::Mixed`）。
+/// 前向 DWT（混合精度：配合高分辨率层 `R16_SFLOAT` + 低分辨率层 `R32_SFLOAT` 金字塔，FP32 算术与共享内存，对应 `Precision::Mixed`）。
 pub(crate) const DWT_MIXED_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dwt_mixed.spv"));
 /// 前向 DWT（全 FP32 算术与存储，对应 `Precision::Fp32`）。
 pub(crate) const DWT_FP32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dwt_fp32.spv"));
@@ -24,7 +24,7 @@ pub(crate) const DWT_FP32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
 ///
 /// 通过特化常量 `constant_id = 0` 区分中间层级（`0`，写回上一级 LL）与末级输出（`1`，融合 `+0.5` DC 恢复、`[0, 1]` 钳位与裁剪）。
 pub(crate) const IDWT_FP16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/idwt_fp16.spv"));
-/// 逆 DWT（混合精度，对应 `Precision::Mixed`）。
+/// 逆 DWT（混合精度：配合混合金字塔纹理，FP32 算术与共享内存，对应 `Precision::Mixed`）。
 pub(crate) const IDWT_MIXED_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/idwt_mixed.spv"));
 /// 逆 DWT（全 FP32 算术与存储，对应 `Precision::Fp32`）。

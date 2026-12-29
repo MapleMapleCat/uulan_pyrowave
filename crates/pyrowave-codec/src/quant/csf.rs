@@ -25,7 +25,7 @@ use crate::geometry::DECOMPOSITION_LEVELS;
 /// - `level`：绝对分解层级 `0..DECOMPOSITION_LEVELS`，每升高一级（更低频）+1 bit；
 /// - `component`：`0 = Y`（+0 bit）、非 0 为色度 `Cb/Cr`（-1 bit）。
 ///
-/// 返回 `2^bits`（`bits` 钳制在 `0..=20`），不施加量化器步长的 4096/512 上限截断，
+/// 返回 `2^bits`（`bits` 钳制在 `0..=20`），不施加量化器步长的 16384/512 上限截断，
 /// 以便最粗层级在 RDO 中保留真实的逆 DWT 噪声放大权重。
 pub fn noise_power_normalized_quant_resolution_for_precision(
     level: usize,

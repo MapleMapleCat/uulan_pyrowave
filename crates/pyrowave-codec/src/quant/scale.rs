@@ -81,8 +81,9 @@ pub fn encode_quant_scale(scale: f32) -> u8 {
 
 /// 计算某 `(level, component, band)` 在指定精度档位下的基础量化分辨率（编码时乘到系数上的缩放，即基础步长倒数）。
 ///
-/// 对齐原版 `Encoder::Impl::get_quant_resolution` 的 5 级子带步长映射：
-/// - `Mixed` / `Fp32`（`precision >= 1`）：基准 8 位（256），上限 4096（12 位）；
+/// 5 级子带步长映射：
+/// - `Mixed` / `Fp32`（`precision >= 1`）：基准 8 位（256），上限 16384（14 位），与 `csf.rs`
+///   逆 DWT 噪声功率归一化分辨率对齐，保留 `LL4`（14-bit）及 `HL4/LH4`/`CbCr LL4`（13-bit）精度；
 /// - `Fp16`（`precision == 0`）：基准 6 位（64），上限 512（9 位，避免对 FP16 舍入底噪过度细化）；
 /// - 频带增量：`band == 0`（LL）+2 位，`band == 1/2`（HL/LH）+1 位，`band == 3`（HH）+0 位；
 /// - 层级增量：`+level` 位（每分解一级低频能量放大 2×）；
@@ -95,7 +96,7 @@ pub fn base_quant_resolution_for_precision(
 ) -> f32 {
     let (base_bits, max_res) = match precision {
         Precision::Fp16 => (6i32, 512.0f32),
-        Precision::Mixed | Precision::Fp32 => (8i32, 4096.0f32),
+        Precision::Mixed | Precision::Fp32 => (8i32, 16384.0f32),
     };
     let mut bits = base_bits;
     // 同层级频带增益：LL 再加 2 位，HL/LH 加 1 位，HH 不动。
@@ -110,7 +111,7 @@ pub fn base_quant_resolution_for_precision(
     if component != 0 {
         bits -= 1;
     }
-    let value = 1u32 << bits.clamp(0, 12);
+    let value = 1u32 << bits.clamp(0, 14);
     (value as f32).min(max_res)
 }
 
@@ -331,7 +332,10 @@ mod tests {
         assert_eq!(q5 & 0xffff, 0);
     }
 
-    /// 验证 FP16 档位基础量化分辨率起步 6 位、上限 512，且与 Mixed/Fp32 一致遵循频带递减。
+    /// 验证各精度档位基础量化分辨率：
+    /// - `Fp16` 起步 6 位、上限 512；
+    /// - `Mixed`/`Fp32` 放宽上限至 16384（`Y LL4 = 16384`，`Y HL4/LH4 = 8192`，`Cb/Cr LL4 = 8192`），
+    ///   且 8 位迷你浮点头码可逐位精确往返。
     #[test]
     fn fp16_quant_resolution_matches_reference() {
         assert_eq!(
@@ -348,11 +352,32 @@ mod tests {
         );
         assert_eq!(
             base_quant_resolution_for_precision(4, 0, 0, Precision::Mixed),
-            4096.0
+            16384.0
         );
         assert_eq!(
             base_quant_resolution_for_precision(4, 0, 0, Precision::Fp32),
+            16384.0
+        );
+        assert_eq!(
+            base_quant_resolution_for_precision(4, 0, 1, Precision::Fp32),
+            8192.0
+        );
+        assert_eq!(
+            base_quant_resolution_for_precision(4, 0, 2, Precision::Fp32),
+            8192.0
+        );
+        assert_eq!(
+            base_quant_resolution_for_precision(4, 1, 0, Precision::Fp32),
+            8192.0
+        );
+        assert_eq!(
+            base_quant_resolution_for_precision(4, 0, 3, Precision::Fp32),
             4096.0
         );
+        // 1/16384 = 2^-14 对应 e_code = 18, m = 0 → code = 144，编解码逐位精确还原。
+        let ll4_code = base_quant_code(4, 0, 0);
+        assert_eq!(ll4_code, 144);
+        assert_eq!(decode_quant(ll4_code), 1.0 / 16384.0);
+        assert_eq!(effective_quant_resolution(4, 0, 0), 16384.0);
     }
 }

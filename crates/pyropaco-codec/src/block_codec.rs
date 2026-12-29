@@ -1,14 +1,14 @@
-//! HT-PyroPaCo v2 32×32 块级 O(1) 码率估计、打包与解包（与 GPU `ht_pack.comp`/`ht_dequant.comp` 逐比特一致）。
+//! HT-PyroPaCo v2 32×32 块级 精确码长计算、打包与解包（与 GPU `ht_pack.comp`/`ht_dequant.comp` 逐比特一致）。
 //!
 //! # 32×32 块包二进制格式（完全兼容 `uulan_pyrowave::bitstream::BlockHeader`）
 //!
 //! - `[0..8)`：`BlockHeader`（8 字节小端，`ballot`、`payload_words`、`sequence`、`quant_code`、`block_index`、`is_tdc`）。
 //!   - 当 `ballot == 0` 时为显式 TDC CLEAR 块（固定 8 字节，`payload_words == 2`）。
 //! - `[8]`：`block_flags`（1 字节）：
-//!   - `0x00`：v1 Raw 回退（`N × u16 LE` 控制字、`N × u8` `(qscale<<4 | q_bits)`、MSB-first 4×2 位平面字节、LSB-first 符号位、0..3 B 零填充）；
-//!   - `0x01`：HT-PyroPaCo v2（`N × u8` `[qscale:4 | (max_p-1):4]`、`N × u8` 槽字节长、各活跃槽自包含字节对齐流、0..3 B 零填充）；
+//!   - `0x00`：整块 v1 Raw 回退（`N × u16 LE` 控制字、`N × u8` `(qscale<<4 | q_bits)`、MSB-first 4×2 位平面字节、LSB-first 符号位、0..3 B 零填充）；
+//!   - `0x01`：整块 HT-PyroPaCo v2（`N × u8` `[qscale:4 | (max_p-1):4]`、`N × u8` 槽字节长、各活跃槽自包含字节对齐流、0..3 B 零填充）；
 //!   - 其他取值视为非法标志位。
-//! - 单槽自包含流（`flags == 0x01`，LSB-first 位打包，单槽上限 64 B；超限或体积不优于 v1 自动整块回退 v1 Raw）：
+//! - 单槽自包含流（`flags == 0x01`，LSB-first 位打包，单槽上限 128 B；超限或体积不优于 v1 自动整块回退 v1 Raw）：
 //!   1. 按平面 `p = max_p - 1` 递减至 `0`：
 //!      - 先写本层已显著系数的行内细化位（按 8×8 光栅顺序）；
 //!      - 再写 4×4 零跳过 `tmask`（6-bit VLC）→ 各活跃 4×4 的 2×2 `qmask`（6-bit VLC）→ 各活跃 2×2 未显著位图案（6-bit VLC / 固定短码）；
@@ -25,14 +25,14 @@ use uulan_pyrowave::quant::scale::{
 use uulan_pyrowave::rdo::Block32Rate;
 use uulan_pyrowave::EncodedBlock;
 
-use crate::entropy::{dec_lut_lookup, HT_ENC_U16};
+use crate::entropy::{dec_lut_lookup, HT_CODES};
 
 /// `block_flags` 标志位常量。
 pub const FLAG_MODE_V1_RAW: u8 = 0x00;
 pub const FLAG_MODE_HT_V2: u8 = 0x01;
 
-/// 单槽 HT-v2 流最大字节数（64 B = 16 × u32，匹配 GPU 4.1 KB SLM 缓冲）。
-pub const MAX_HT_SLOT_BYTES: usize = 64;
+/// 单槽 HT-v2 流最大字节数，与 GPU 的槽长字段约定一致。
+pub const MAX_HT_SLOT_BYTES: usize = 128;
 
 #[inline(always)]
 fn sig_row8(lo: u32, hi: u32, y: usize) -> u32 {
@@ -50,17 +50,13 @@ fn extract_quad4(lo: u32, hi: u32, tx: usize, ty: usize, qx: usize, qy: usize) -
 }
 
 #[inline(always)]
-fn pack_insig_bits(new4: usize, old4: usize) -> usize {
-    let mut insig = (!old4) & 0xf;
-    let mut sym = 0usize;
-    let mut pos = 0usize;
-    while insig != 0 {
-        let b = insig.trailing_zeros() as usize;
-        insig &= insig - 1;
-        sym |= ((new4 >> b) & 1) << pos;
-        pos += 1;
-    }
-    sym
+fn quad_code(band: usize, old: usize, new: usize) -> u16 {
+    let base = if old == 0 {
+        320 + band * 16
+    } else {
+        384 + old * 16
+    };
+    HT_CODES[base + new]
 }
 
 #[inline(always)]
@@ -119,108 +115,128 @@ fn slot_bitplanes(blk: &QuantizedBlock, q: u32, max_p: u32) -> ([u32; 16], [u32;
     (pl_lo, pl_hi, signs_lo, signs_hi)
 }
 
-/// 单个 8×8 槽位的 O(1) `nz(q)` HT-v2 码率估计（零位平面扫描，与 GPU `ht_quant.comp` 一致）。
-///
-/// 返回每档 `q = 0..16` 的有效槽比特成本（已含槽头，且单调不增）。
+/// 每个系数只在最高非零位首次显著。按 tile / Quad 顺序收集每层的新显著掩码，
+/// 无须构造完整位平面或模拟写码。返回各档含符号、按字节对齐的 HT 槽长。
 #[inline]
-pub fn estimate_slot_ht_cost_o1(blk: &QuantizedBlock, band_type: usize) -> [u32; RD_POINTS] {
-    let mut out = [0u32; RD_POINTS];
-    if blk.code_word == 0 || blk.num_planes == 0 {
-        return out;
+fn slot_ht_bytes(blk: &QuantizedBlock, band: usize) -> [u32; RD_POINTS] {
+    // Raw 的公共位平面数为 4 bit，子块额外 2 bit，最多 15 + 3 层。
+    const RAW_PLANES: usize = 18;
+    let mut first = [0u64; RAW_PLANES];
+    let mut sizes = [0u32; RD_POINTS];
+    if blk.num_planes == 0 {
+        return sizes;
     }
-    let alpha = match band_type {
-        0 => 0.90f32,
-        1 | 2 => 0.93f32,
-        _ => 0.96f32,
-    };
-    let msb = (blk.num_planes.min(RD_POINTS as u32) - 1) as usize;
-    let mut nz = [0u32; RD_POINTS + 1];
-    let mut v1_slot_bits = [0u32; RD_POINTS];
-    for q in 0..=msb {
-        let cw = quantize_code_word(blk.code_word, q as u32);
-        if (cw & 0xffff) == 0 {
-            continue;
-        }
-        let pb = QuantizedBlock::plane_bytes_for_code(cw) as u32;
-        let cb = blk.cost_bits[q];
-        nz[q] = cb.saturating_sub(pb * 8);
-        v1_slot_bits[q] = cb + 24;
-    }
-
-    let mut cum_bits = 0.0f32;
-    for b in (0..=msb).rev() {
-        let prev = nz[b + 1];
-        let cur = nz[b];
-        let new_sig = cur.saturating_sub(prev) as f32;
-        let n_insig = (64u32.saturating_sub(prev)) as f32;
-        let n_ref = prev as f32;
-        let h_sig = if new_sig > 0.0 && new_sig < n_insig {
-            let p = new_sig / n_insig;
-            let q1 = 1.0 - p;
-            alpha * n_insig * (-p * p.log2() - q1 * q1.log2())
-        } else if new_sig == 0.0 && n_insig > 0.0 {
-            1.5
-        } else {
-            0.0
-        };
-        cum_bits += n_ref + h_sig;
-        if v1_slot_bits[b] != 0 {
-            let payload_bits = cum_bits.ceil() as u32 + cur + 4;
-            let ht_bits = if payload_bits <= (MAX_HT_SLOT_BYTES as u32) * 8 {
-                16 + payload_bits
-            } else {
-                v1_slot_bits[b]
-            };
-            out[b] = ht_bits.min(v1_slot_bits[b]);
-        }
-    }
-    for q in 1..RD_POINTS {
-        if out[q] > out[q - 1] {
-            out[q] = out[q - 1];
-        }
-    }
-    out
-}
-
-/// 聚合 16 个 8×8 槽为 32×32 块的率失真曲线（O(1) `nz(q)` 估计，与 GPU RDO 同源）。
-pub fn analyze_block32_rate(slots: &[QuantizedBlock], band_type: usize) -> Block32Rate {
-    debug_assert_eq!(slots.len(), 16);
-    let mut slot_est = [[0u32; RD_POINTS]; 16];
-    for s in 0..16 {
-        if slots[s].code_word != 0 {
-            slot_est[s] = estimate_slot_ht_cost_o1(&slots[s], band_type);
-        }
-    }
-
-    let mut rate = Block32Rate::default();
-    for q in 0..RD_POINTS {
-        let mut total_bits = 0u32;
-        let mut dist = 0.0f32;
-        for s in 0..16 {
-            let blk = &slots[s];
-            let idx = (q as u32).min(blk.num_planes) as usize;
-            let pt = blk.rd(idx);
-            dist += pt.distortion;
-            if pt.cost_bits != 0 {
-                total_bits += slot_est[s][q];
+    let planes = (blk.num_planes as usize).min(RAW_PLANES);
+    for (s, group) in blk.magnitudes.chunks_exact(8).enumerate() {
+        let tile = (s >> 2) | (s & 2);
+        let base = tile * 16 + (s & 1) * 8;
+        for (k, &m) in group.iter().enumerate() {
+            if m != 0 {
+                let bit = base + ((k & 4) | ((k & 1) << 1) | ((k & 2) >> 1));
+                first[(m.ilog2() as usize).min(RAW_PLANES - 1)] |= 1u64 << bit;
             }
         }
-        if total_bits != 0 {
-            // 64b BlockHeader + 8b block_flags + 活跃槽字节，向上对齐 32-bit 字。
-            rate.words[q] = (72 + total_bits).div_ceil(32);
-        }
-        rate.distortion[q] = dist;
     }
-
-    for q in 1..RD_POINTS {
-        if rate.words[q] > rate.words[q - 1] {
-            rate.words[q] = rate.words[q - 1];
+    let mut old = 0u64;
+    let mut bits = 0u32;
+    for q in (0..planes).rev() {
+        let depth = planes - q - 1;
+        let new = first[q];
+        // 已显著位置增加细化位，首次显著位置增加符号位。
+        bits += (old | new).count_ones();
+        let mut tm = 0usize;
+        let mut tiles = new;
+        while tiles != 0 {
+            let t = (tiles.trailing_zeros() / 16) as usize;
+            let shift = t * 16;
+            tm |= 1 << t;
+            tiles &= !(0xffffu64 << shift);
+            let mut quads = ((new >> shift) & 0xffff) as usize;
+            let mut qm = 0;
+            while quads != 0 {
+                let off = (quads.trailing_zeros() & !3) as usize;
+                qm |= 1 << (off / 4);
+                let prev = ((old >> (shift + off)) & 15) as usize;
+                bits += u32::from(quad_code(band, prev, (quads >> off) & 15) >> 8);
+                quads &= !(15 << off);
+            }
+            let ctx = 192 + (band * 2 + usize::from(depth != 0)) * 16;
+            bits += u32::from(HT_CODES[ctx + qm] >> 8);
         }
+        bits += u32::from(HT_CODES[(band * 3 + depth.min(2)) * 16 + tm] >> 8);
+        if q < RD_POINTS {
+            // HT 的 max_p - 1 只有 4 bit；截断到 16 层后仍可选 HT。
+            sizes[q] = if depth < 16 {
+                bits.div_ceil(8)
+            } else {
+                MAX_HT_SLOT_BYTES as u32 + 1
+            };
+        }
+        old |= new;
     }
-    rate
+    sizes
 }
 
-/// 槽私有 LSB-first 位写入器（直接写入 64 B 栈缓冲，零堆分配，与 GPU `SlotBitOut` 逐比特一致）。
+/// 保留单槽查询接口，返回含槽头的较小成本（位）。整块决策使用独立的两条曲线。
+pub fn estimate_slot_ht_cost_o1(blk: &QuantizedBlock, band_type: usize) -> [u32; RD_POINTS] {
+    let ht = slot_ht_bytes(blk, band_type);
+    std::array::from_fn(|q| {
+        let raw = blk.cost_bits[q] + 24;
+        match ht[q] {
+            0 => 0,
+            n if n <= MAX_HT_SLOT_BYTES as u32 => raw.min((n + 2) * 8),
+            _ => raw,
+        }
+    })
+}
+
+/// 整个块统一选择格式，Raw 的符号位跨槽合并，HT 的槽流分别对齐到字节。
+pub fn analyze_block32_rate(slots: &[QuantizedBlock], band_type: usize) -> Block32Rate {
+    analyze_block32_modes(slots, band_type).0
+}
+
+/// 返回率失真曲线与 HT 档位掩码，打包时只编码选中的格式。
+pub(crate) fn analyze_block32_modes(slots: &[QuantizedBlock], band: usize) -> (Block32Rate, u16) {
+    debug_assert_eq!(slots.len(), 16);
+    let mut raw_bits = [0u32; RD_POINTS];
+    let mut ht_bytes = [0u32; RD_POINTS];
+    let mut rate = Block32Rate::default();
+    for blk in slots {
+        if blk.code_word == 0 {
+            continue;
+        }
+        let ht = slot_ht_bytes(blk, band);
+        let planes = blk.num_planes as usize;
+        for q in 0..planes.min(RD_POINTS) {
+            raw_bits[q] += blk.cost_bits[q] + 24;
+            // 超长槽禁止整块选 HT。4095 B 大于任何合法 Raw 块。
+            ht_bytes[q] += if ht[q] > MAX_HT_SLOT_BYTES as u32 {
+                4095
+            } else {
+                ht[q] + 2
+            };
+            rate.distortion[q] += blk.distortion[q];
+        }
+        if planes < RD_POINTS {
+            for d in &mut rate.distortion[planes..] {
+                *d += blk.distortion[planes];
+            }
+        }
+    }
+    let mut ht_modes = 0;
+    for q in 0..RD_POINTS {
+        if raw_bits[q] == 0 {
+            break;
+        }
+        let raw = (72 + raw_bits[q]).div_ceil(32);
+        let ht = (9 + ht_bytes[q]).div_ceil(4);
+        rate.words[q] = raw.min(ht);
+        ht_modes |= u16::from(ht < raw) << q;
+    }
+    (rate, ht_modes)
+}
+
+/// 槽私有 LSB-first 位写入器（直接写入 128 B 栈缓冲，零堆分配，与 GPU `SlotBitOut` 逐比特一致）。
 struct SlotBitWriter {
     buf: [u8; MAX_HT_SLOT_BYTES],
     byte_pos: usize,
@@ -337,6 +353,19 @@ pub fn pack_block32(
     sequence: u8,
     is_tdc: bool,
 ) -> Option<(EncodedBlock, bool)> {
+    pack_selected(slots, band, block_index, q, sequence, is_tdc, true)
+}
+
+/// 已由 RDO 选中 Raw 时跳过 HT 平面转置和 VLC 写码。
+pub(crate) fn pack_selected(
+    slots: &[QuantizedBlock],
+    band: &BandLayout,
+    block_index: u32,
+    q: u32,
+    sequence: u8,
+    is_tdc: bool,
+    try_ht: bool,
+) -> Option<(EncodedBlock, bool)> {
     debug_assert_eq!(slots.len(), 16);
 
     let mut ballot = 0u16;
@@ -376,7 +405,14 @@ pub fn pack_block32(
         active_cws[num_active] = cw;
         active_max_p[num_active] = max_p;
         active_qscale[num_active] = ((cw >> 20) & 0xf) as u8;
-        v1_plane_bytes += QuantizedBlock::plane_bytes_for_code(cw);
+        let plane_bytes = QuantizedBlock::plane_bytes_for_code(cw);
+        v1_plane_bytes += plane_bytes;
+        if !try_ht || any_overflow || max_p > 16 {
+            any_overflow |= max_p > 16;
+            total_sign_bits += blk.payload_bits_at(q) as usize - plane_bytes * 8;
+            num_active += 1;
+            continue;
+        }
 
         let (pl_lo, pl_hi, signs_lo, signs_hi) = slot_bitplanes(blk, q, max_p);
         let mut w = SlotBitWriter::new();
@@ -409,7 +445,7 @@ pub fn pack_block32(
                 | ((((new_lo & 0xf0f0f0f0) != 0) as usize) << 1)
                 | ((((new_hi & 0x0f0f0f0f) != 0) as usize) << 2)
                 | ((((new_hi & 0xf0f0f0f0) != 0) as usize) << 3);
-            let te = HT_ENC_U16[(band_type * 3 + rel_depth.min(2)) * 16 + tmask];
+            let te = HT_CODES[(band_type * 3 + rel_depth.min(2)) * 16 + tmask];
             w.push((te & 0xff) as u32, (te >> 8) as u32);
 
             let mut tm = tmask;
@@ -429,7 +465,7 @@ pub fn pack_block32(
                     | (((nq[2] != 0) as usize) << 2)
                     | (((nq[3] != 0) as usize) << 3);
                 let qe =
-                    HT_ENC_U16[192 + (band_type * 2 + usize::from(rel_depth > 0)) * 16 + qmask];
+                    HT_CODES[192 + (band_type * 2 + usize::from(rel_depth > 0)) * 16 + qmask];
                 w.push((qe & 0xff) as u32, (qe >> 8) as u32);
 
                 let mut qm = qmask;
@@ -437,28 +473,8 @@ pub fn pack_block32(
                     let qq = qm.trailing_zeros() as usize;
                     qm &= qm - 1;
                     let old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qq & 1, qq >> 1);
-                    let k_insig = 4 - old4.count_ones() as usize;
-                    match k_insig {
-                        4 => {
-                            let pe = HT_ENC_U16[320 + band_type * 16 + nq[qq]];
-                            w.push((pe & 0xff) as u32, (pe >> 8) as u32);
-                        }
-                        3 => {
-                            let pe = HT_ENC_U16[384 + pack_insig_bits(nq[qq], old4)];
-                            w.push((pe & 0xff) as u32, (pe >> 8) as u32);
-                        }
-                        2 => {
-                            let sym = pack_insig_bits(nq[qq], old4);
-                            if sym == 1 {
-                                w.push(0, 1);
-                            } else if sym == 2 {
-                                w.push(1, 2);
-                            } else {
-                                w.push(3, 2);
-                            }
-                        }
-                        _ => {}
-                    }
+                    let pe = quad_code(band_type, old4, nq[qq]);
+                    w.push((pe & 0xff) as u32, (pe >> 8) as u32);
                 }
             }
             sig_lo |= new_lo;
@@ -499,9 +515,10 @@ pub fn pack_block32(
     let header_code = modify_quant_code(base_code, q);
 
     let v1_sign_bytes = total_sign_bits.div_ceil(8);
-    let v1_padded = (BLOCK_HEADER_SIZE + 1 + 3 * num_active + v1_plane_bytes + v1_sign_bytes + 3) & !3;
+    let v1_padded =
+        (BLOCK_HEADER_SIZE + 1 + 3 * num_active + v1_plane_bytes + v1_sign_bytes + 3) & !3;
     let ht_padded = (BLOCK_HEADER_SIZE + 1 + 2 * num_active + total_ht_bytes + 3) & !3;
-    let use_ht = !any_overflow && ht_padded < v1_padded;
+    let use_ht = try_ht && !any_overflow && ht_padded < v1_padded;
     let padded_len = if use_ht { ht_padded } else { v1_padded };
     let payload_words = padded_len / 4;
     if payload_words > 0x0fff {
@@ -647,6 +664,186 @@ pub fn decode_block32_into_plane(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn decode_ht_slot(
+    stream: &[u8],
+    slot: usize,
+    meta_b: u8,
+    band_type: usize,
+    block_scale: f32,
+    accumulate: bool,
+    bx0: usize,
+    by0: usize,
+    plane: &mut Band,
+) -> Result<()> {
+    let mp = ((meta_b & 0xf) + 1) as usize;
+    let qsc = (meta_b >> 4) & 0xf;
+
+    let mut rdr = SlotBitReader::new(stream);
+    let mut mag = [0u16; 64];
+    let mut sig_lo = 0u32;
+    let mut sig_hi = 0u32;
+
+    for p in (0..mp).rev() {
+        let pbit = 1u16 << p;
+        let rel_depth = (mp - 1) - p;
+
+        // (a) 行内细化位
+        let mut m0 = sig_lo;
+        while m0 != 0 {
+            let idx = m0.trailing_zeros() as usize;
+            m0 &= m0 - 1;
+            if rdr
+                .read1()
+                .ok_or(Error::InvalidBitstream("truncated HT-v2 refinement"))?
+                != 0
+            {
+                mag[idx] |= pbit;
+            }
+        }
+        let mut m1 = sig_hi;
+        while m1 != 0 {
+            let idx = m1.trailing_zeros() as usize;
+            m1 &= m1 - 1;
+            if rdr
+                .read1()
+                .ok_or(Error::InvalidBitstream("truncated HT-v2 refinement"))?
+                != 0
+            {
+                mag[32 + idx] |= pbit;
+            }
+        }
+
+        // (b) 4×4 零跳过 + 2×2 Quad 6-bit 查表
+        let (tm_u8, tlen) = dec_lut_lookup(band_type * 3 + rel_depth.min(2), rdr.peek6());
+        if tlen == 0 || !rdr.consume(tlen as usize) {
+            return Err(Error::InvalidBitstream("truncated HT-v2 tmask"));
+        }
+        let mut tm = tm_u8 as usize;
+        let mut new_lo = 0u32;
+        let mut new_hi = 0u32;
+
+        while tm != 0 {
+            let t = tm.trailing_zeros() as usize;
+            tm &= tm - 1;
+            let tx = t & 1;
+            let ty = t >> 1;
+
+            let (qm_u8, qlen) =
+                dec_lut_lookup(12 + band_type * 2 + usize::from(rel_depth > 0), rdr.peek6());
+            if qlen == 0 || !rdr.consume(qlen as usize) {
+                return Err(Error::InvalidBitstream("truncated HT-v2 qmask"));
+            }
+            let mut qm = qm_u8 as usize;
+
+            while qm != 0 {
+                let qq = qm.trailing_zeros() as usize;
+                qm &= qm - 1;
+                let qx = qq & 1;
+                let qy = qq >> 1;
+                let old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qx, qy);
+                let k_insig = 4 - old4.count_ones() as usize;
+                let pat = match k_insig {
+                    4 => {
+                        let (p_u8, plen) = dec_lut_lookup(20 + band_type, rdr.peek6());
+                        if plen == 0 || !rdr.consume(plen as usize) {
+                            return Err(Error::InvalidBitstream("truncated HT-v2 qpat4"));
+                        }
+                        p_u8 as usize
+                    }
+                    3 => {
+                        let (p_u8, plen) = dec_lut_lookup(24, rdr.peek6());
+                        if plen == 0 || !rdr.consume(plen as usize) {
+                            return Err(Error::InvalidBitstream("truncated HT-v2 qpat3"));
+                        }
+                        unpack_insig_bits(p_u8 as usize, old4)
+                    }
+                    2 => {
+                        let p2 = rdr.peek6();
+                        let sym = if (p2 & 1) == 0 {
+                            if !rdr.consume(1) {
+                                return Err(Error::InvalidBitstream("truncated HT-v2 qpat2"));
+                            }
+                            1
+                        } else {
+                            if !rdr.consume(2) {
+                                return Err(Error::InvalidBitstream("truncated HT-v2 qpat2"));
+                            }
+                            2 + ((p2 >> 1) & 1) as usize
+                        };
+                        unpack_insig_bits(sym, old4)
+                    }
+                    _ => (!old4) & 0xf,
+                };
+
+                let x0 = tx * 4 + qx * 2;
+                let y0 = ty * 4 + qy * 2;
+                let lo2 = (pat & 3) as u32;
+                let hi2 = ((pat >> 2) & 3) as u32;
+                if lo2 != 0 {
+                    if (lo2 & 1) != 0 {
+                        mag[y0 * 8 + x0] |= pbit;
+                    }
+                    if (lo2 & 2) != 0 {
+                        mag[y0 * 8 + x0 + 1] |= pbit;
+                    }
+                    let sh0 = (y0 & 3) * 8;
+                    if y0 < 4 {
+                        new_lo |= (lo2 << x0) << sh0;
+                    } else {
+                        new_hi |= (lo2 << x0) << sh0;
+                    }
+                }
+                if hi2 != 0 {
+                    let y1 = y0 + 1;
+                    if (hi2 & 1) != 0 {
+                        mag[y1 * 8 + x0] |= pbit;
+                    }
+                    if (hi2 & 2) != 0 {
+                        mag[y1 * 8 + x0 + 1] |= pbit;
+                    }
+                    let sh1 = (y1 & 3) * 8;
+                    if y1 < 4 {
+                        new_lo |= (hi2 << x0) << sh1;
+                    } else {
+                        new_hi |= (hi2 << x0) << sh1;
+                    }
+                }
+            }
+        }
+        sig_lo |= new_lo;
+        sig_hi |= new_hi;
+    }
+
+    // (c) 读取槽尾符号并反量化写回子带平面
+    let sx = bx0 + (slot & 3) * 8;
+    let sy = by0 + (slot >> 2) * 8;
+    for ly in 0..8usize {
+        let py = sy + ly;
+        let row = py * plane.width;
+        for lx in 0..8usize {
+            let m = mag[ly * 8 + lx] as u32;
+            if m == 0 {
+                continue;
+            }
+            let neg = rdr
+                .read1()
+                .ok_or(Error::InvalidBitstream("truncated HT-v2 sign"))?
+                != 0;
+            let px = sx + lx;
+            if py < plane.height && px < plane.width {
+                let val = dequantize_coefficient(m, neg, block_scale, qsc);
+                if accumulate {
+                    plane.data[row + px] += val;
+                } else {
+                    plane.data[row + px] = val;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_ht_v2(
     payload: &[u8],
     ballot: u16,
@@ -674,177 +871,23 @@ fn decode_ht_v2(
     for i in 0..num_active {
         let slot = active_slots[i];
         let meta_b = payload[i];
-        let mp = ((meta_b & 0xf) + 1) as usize;
-        let qsc = (meta_b >> 4) & 0xf;
         let slot_bytes = payload[num_active + i] as usize;
         if pos + slot_bytes > payload.len() {
             return Err(Error::InvalidBitstream("truncated HT-v2 slot stream"));
         }
         let stream = &payload[pos..pos + slot_bytes];
         pos += slot_bytes;
-
-        let mut rdr = SlotBitReader::new(stream);
-        let mut mag = [0u16; 64];
-        let mut sig_lo = 0u32;
-        let mut sig_hi = 0u32;
-
-        for p in (0..mp).rev() {
-            let pbit = 1u16 << p;
-            let rel_depth = (mp - 1) - p;
-
-            // (a) 行内细化位
-            let mut m0 = sig_lo;
-            while m0 != 0 {
-                let idx = m0.trailing_zeros() as usize;
-                m0 &= m0 - 1;
-                if rdr
-                    .read1()
-                    .ok_or(Error::InvalidBitstream("truncated HT-v2 refinement"))?
-                    != 0
-                {
-                    mag[idx] |= pbit;
-                }
-            }
-            let mut m1 = sig_hi;
-            while m1 != 0 {
-                let idx = m1.trailing_zeros() as usize;
-                m1 &= m1 - 1;
-                if rdr
-                    .read1()
-                    .ok_or(Error::InvalidBitstream("truncated HT-v2 refinement"))?
-                    != 0
-                {
-                    mag[32 + idx] |= pbit;
-                }
-            }
-
-            // (b) 4×4 零跳过 + 2×2 Quad 6-bit 查表
-            let (tm_u8, tlen) = dec_lut_lookup(band_type * 3 + rel_depth.min(2), rdr.peek6());
-            if tlen == 0 || !rdr.consume(tlen as usize) {
-                return Err(Error::InvalidBitstream("truncated HT-v2 tmask"));
-            }
-            let mut tm = tm_u8 as usize;
-            let mut new_lo = 0u32;
-            let mut new_hi = 0u32;
-
-            while tm != 0 {
-                let t = tm.trailing_zeros() as usize;
-                tm &= tm - 1;
-                let tx = t & 1;
-                let ty = t >> 1;
-
-                let (qm_u8, qlen) =
-                    dec_lut_lookup(12 + band_type * 2 + usize::from(rel_depth > 0), rdr.peek6());
-                if qlen == 0 || !rdr.consume(qlen as usize) {
-                    return Err(Error::InvalidBitstream("truncated HT-v2 qmask"));
-                }
-                let mut qm = qm_u8 as usize;
-
-                while qm != 0 {
-                    let qq = qm.trailing_zeros() as usize;
-                    qm &= qm - 1;
-                    let qx = qq & 1;
-                    let qy = qq >> 1;
-                    let old4 = extract_quad4(sig_lo, sig_hi, tx, ty, qx, qy);
-                    let k_insig = 4 - old4.count_ones() as usize;
-                    let pat = match k_insig {
-                        4 => {
-                            let (p_u8, plen) = dec_lut_lookup(20 + band_type, rdr.peek6());
-                            if plen == 0 || !rdr.consume(plen as usize) {
-                                return Err(Error::InvalidBitstream("truncated HT-v2 qpat4"));
-                            }
-                            p_u8 as usize
-                        }
-                        3 => {
-                            let (p_u8, plen) = dec_lut_lookup(24, rdr.peek6());
-                            if plen == 0 || !rdr.consume(plen as usize) {
-                                return Err(Error::InvalidBitstream("truncated HT-v2 qpat3"));
-                            }
-                            unpack_insig_bits(p_u8 as usize, old4)
-                        }
-                        2 => {
-                            let p2 = rdr.peek6();
-                            let sym = if (p2 & 1) == 0 {
-                                if !rdr.consume(1) {
-                                    return Err(Error::InvalidBitstream("truncated HT-v2 qpat2"));
-                                }
-                                1
-                            } else {
-                                if !rdr.consume(2) {
-                                    return Err(Error::InvalidBitstream("truncated HT-v2 qpat2"));
-                                }
-                                2 + ((p2 >> 1) & 1) as usize
-                            };
-                            unpack_insig_bits(sym, old4)
-                        }
-                        _ => (!old4) & 0xf,
-                    };
-
-                    let x0 = tx * 4 + qx * 2;
-                    let y0 = ty * 4 + qy * 2;
-                    let lo2 = (pat & 3) as u32;
-                    let hi2 = ((pat >> 2) & 3) as u32;
-                    if lo2 != 0 {
-                        if (lo2 & 1) != 0 {
-                            mag[y0 * 8 + x0] |= pbit;
-                        }
-                        if (lo2 & 2) != 0 {
-                            mag[y0 * 8 + x0 + 1] |= pbit;
-                        }
-                        let sh0 = (y0 & 3) * 8;
-                        if y0 < 4 {
-                            new_lo |= (lo2 << x0) << sh0;
-                        } else {
-                            new_hi |= (lo2 << x0) << sh0;
-                        }
-                    }
-                    if hi2 != 0 {
-                        let y1 = y0 + 1;
-                        if (hi2 & 1) != 0 {
-                            mag[y1 * 8 + x0] |= pbit;
-                        }
-                        if (hi2 & 2) != 0 {
-                            mag[y1 * 8 + x0 + 1] |= pbit;
-                        }
-                        let sh1 = (y1 & 3) * 8;
-                        if y1 < 4 {
-                            new_lo |= (hi2 << x0) << sh1;
-                        } else {
-                            new_hi |= (hi2 << x0) << sh1;
-                        }
-                    }
-                }
-            }
-            sig_lo |= new_lo;
-            sig_hi |= new_hi;
-        }
-
-        // (c) 读取槽尾符号并反量化写回子带平面
-        let sx = bx0 + (slot & 3) * 8;
-        let sy = by0 + (slot >> 2) * 8;
-        for ly in 0..8usize {
-            let py = sy + ly;
-            let row = py * plane.width;
-            for lx in 0..8usize {
-                let m = mag[ly * 8 + lx] as u32;
-                if m == 0 {
-                    continue;
-                }
-                let neg = rdr
-                    .read1()
-                    .ok_or(Error::InvalidBitstream("truncated HT-v2 sign"))?
-                    != 0;
-                let px = sx + lx;
-                if py < plane.height && px < plane.width {
-                    let val = dequantize_coefficient(m, neg, block_scale, qsc);
-                    if accumulate {
-                        plane.data[row + px] += val;
-                    } else {
-                        plane.data[row + px] = val;
-                    }
-                }
-            }
-        }
+        decode_ht_slot(
+            stream,
+            slot,
+            meta_b,
+            band_type,
+            block_scale,
+            accumulate,
+            bx0,
+            by0,
+            plane,
+        )?;
     }
     Ok(())
 }

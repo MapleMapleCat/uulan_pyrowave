@@ -229,7 +229,8 @@ void main() {
             if (use_tdc) {
                 mode = (any_act != 0u) ? 1u : 2u;
             } else if (any_act != 0u) {
-                mode = 0u;
+                // 低两位仍为 INTRA。bit 2 告知 RDO 和 Pack，截空时必须清除旧参考。
+                mode = (prev_nonzero.nz[block_index] != 0u) ? 4u : 0u;
             } else {
                 mode = (prev_nonzero.nz[block_index] != 0u) ? 3u : 2u;
             }
