@@ -59,7 +59,9 @@ use crate::error::{Error, Result};
 use crate::format::{ChromaSubsampling, YcbcrFrame};
 use crate::geometry::{ComponentGeometry, Geometry, DECOMPOSITION_LEVELS};
 use crate::quant::csf;
-use crate::quant::scale::{base_quant_code_for_precision, effective_quant_resolution_for_precision};
+use crate::quant::scale::{
+    base_quant_code_with_profile, effective_quant_resolution_with_profile, QuantProfile,
+};
 
 /// 并发帧上下文数量（对齐原版 `PYROWAVE_MAX_FRAME_CONTEXTS = 2`）。
 pub const FRAME_CONTEXTS: usize = 2;
@@ -350,6 +352,10 @@ pub struct GpuEncoder {
     shared_fills: [Fill; 5],
     /// 编码几何拷贝（用于懒初始化 Scaler 与输入尺寸校验）。
     geometry: Geometry,
+    /// 当前生效的计算精度档位（`Fp16` / `Mixed` / `Fp32`）。
+    precision: Precision,
+    /// 当前已上传至 `base_codes` 与 `static_ops` 的自适应量化档位配置。
+    quant_profile: QuantProfile,
     /// Y/Cb/Cr 三个分量的真实分辨率与起始分解层信息。
     components: [ComponentGeometry; 3],
     /// 全帧 32×32 编码块总数（覆盖 31 个子带）。
@@ -466,11 +472,18 @@ impl GpuEncoder {
             false,
         )?;
 
+        let initial_profile = QuantProfile::for_pyrowave_v1(&geometry.info, 0);
+
         // 预计算每个 32×32 块所属子带的基础量化码，并在 bit 8 标记是否为高频细节带（启用 7/8 缩窄死区）。
         let mut base_code_table = Vec::with_capacity(block_count);
         for band in &geometry.bands {
-            let code =
-                base_quant_code_for_precision(band.level, band.component, band.band, precision);
+            let code = base_quant_code_with_profile(
+                band.level,
+                band.component,
+                band.band,
+                precision,
+                initial_profile,
+            );
             let flags = if crate::quant::block::BandQuantParams::for_band(band.band).narrow_deadzone
             {
                 0x100u32
@@ -661,18 +674,20 @@ impl GpuEncoder {
         //      与首级 DWT 前发射的共享清零/参数拷贝 (TRANSFER)。
         let mut first_quant = true;
         for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
-            let quant_resolution = effective_quant_resolution_for_precision(
+            let quant_resolution = effective_quant_resolution_with_profile(
                 band.level,
                 band.component,
                 band.band,
                 precision,
+                initial_profile,
             );
-            let rdo_scale = csf::rdo_distortion_scale_for_precision(
+            let rdo_scale = csf::rdo_distortion_scale_with_profile(
                 band.level,
                 band.component,
                 band.band,
                 geometry.info.chroma,
                 precision,
+                initial_profile,
             ) * (1.0 / 256.0);
             let perceptual =
                 csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
@@ -1275,6 +1290,8 @@ impl GpuEncoder {
             static_ops,
             shared_fills,
             geometry: geometry.clone(),
+            precision,
+            quant_profile: initial_profile,
             components: geometry.components.clone(),
             block_count,
             bitstream_capacity,
@@ -1282,6 +1299,78 @@ impl GpuEncoder {
             last_timestamps: [0; 8],
             needs_device_wait: false,
         })
+    }
+
+    /// 按本帧 `target_words` 推导并应用自适应量化档位（档位未变时零开销直接返回）。
+    ///
+    /// 当档位发生跨门槛切换时，先等待全部在途帧上下文完成（防止读写共享 `base_codes` 竞态），
+    /// 再更新 `base_codes` 显存表、`static_ops` 中各子带 Quant push constants，并失效静态命令缓冲缓存。
+    fn apply_quant_profile_for_budget(&mut self, target_words: u32) -> Result<()> {
+        let approx_target_bytes =
+            (target_words as usize).saturating_mul(4) + crate::bitstream::SEQUENCE_HEADER_SIZE;
+        let profile = QuantProfile::for_pyrowave_v1(&self.geometry.info, approx_target_bytes);
+        if profile == self.quant_profile {
+            return Ok(());
+        }
+        for i in 0..FRAME_CONTEXTS {
+            self.ensure_context_idle(i)?;
+        }
+
+        let mut base_code_table = Vec::with_capacity(self.block_count);
+        for band in &self.geometry.bands {
+            let code = base_quant_code_with_profile(
+                band.level,
+                band.component,
+                band.band,
+                self.precision,
+                profile,
+            );
+            let flags = if crate::quant::block::BandQuantParams::for_band(band.band).narrow_deadzone
+            {
+                0x100u32
+            } else {
+                0u32
+            };
+            base_code_table.resize(
+                base_code_table.len() + band.block32_count as usize,
+                code as u32 | flags,
+            );
+        }
+        self.base_code_staging.write_u32s(0, &base_code_table);
+        let base_code_bytes = self.block_count as u64 * 4;
+        self.ws.copy_once(
+            self.base_code_staging.buffer,
+            self.base_codes.buffer,
+            base_code_bytes,
+        )?;
+
+        for op in &mut self.static_ops {
+            if let OpSlot::Quant(band_idx) = op.slot {
+                let band = &self.geometry.bands[band_idx];
+                let quant_resolution = effective_quant_resolution_with_profile(
+                    band.level,
+                    band.component,
+                    band.band,
+                    self.precision,
+                    profile,
+                );
+                let rdo_scale = csf::rdo_distortion_scale_with_profile(
+                    band.level,
+                    band.component,
+                    band.band,
+                    self.geometry.info.chroma,
+                    self.precision,
+                    profile,
+                ) * (1.0 / 256.0);
+                op.push_constants[6] = quant_resolution.to_bits();
+                op.push_constants[7] = rdo_scale.to_bits();
+            }
+        }
+        for fctx in &mut self.contexts {
+            fctx.recorded_mode = None;
+        }
+        self.quant_profile = profile;
+        Ok(())
     }
 
     /// 设置下一帧 GPU 编码使用的 TDC 控制参数（纯帧内调用方无需调用，默认关闭）。
@@ -1530,6 +1619,7 @@ impl GpuEncoder {
                 self.pyramid.layer_views[c][fl].view,
             );
         }
+        self.apply_quant_profile_for_budget(target_words)?;
         self.record_compute_external(ctx_idx, acquire, release, None)?;
         self.submit_external_compute(ctx_idx, acquire, release, target_words, sequence)
     }
@@ -1563,6 +1653,7 @@ impl GpuEncoder {
                 );
             }
         }
+        self.apply_quant_profile_for_budget(target_words)?;
         self.record_compute_external(
             ctx_idx,
             acquire,
@@ -1605,6 +1696,7 @@ impl GpuEncoder {
                 );
             }
         }
+        self.apply_quant_profile_for_budget(target_words)?;
         self.record_compute_external(
             ctx_idx,
             acquire,
@@ -2327,6 +2419,7 @@ impl GpuEncoder {
         target_words: u32,
         sequence: u8,
     ) -> Result<()> {
+        self.apply_quant_profile_for_budget(target_words)?;
         self.record_compute_static(ctx_idx, mode)?;
         let copy_bytes = (target_words as u64 * 4).min(self.bitstream_capacity as u64);
         self.prepare_frame_params(ctx_idx, target_words, sequence, copy_bytes);

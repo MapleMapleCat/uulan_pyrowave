@@ -14,13 +14,14 @@
 //!      - 再写 4×4 零跳过 `tmask`（6-bit VLC）→ 各活跃 4×4 的 2×2 `qmask`（6-bit VLC）→ 各活跃 2×2 未显著位图案（6-bit VLC / 固定短码）；
 //!   2. 紧接同一比特流末尾写出全部非零系数符号位（按 8×8 光栅顺序），末尾零填充对齐至整字节。
 
+use uulan_pyrowave::accel::Precision;
 use uulan_pyrowave::bitstream::{BlockHeader, BLOCK_HEADER_SIZE};
 use uulan_pyrowave::dwt::Band;
 use uulan_pyrowave::error::{Error, Result};
 use uulan_pyrowave::geometry::{BandLayout, Block32Layout};
 use uulan_pyrowave::quant::block::{dequantize_coefficient_for_band, QuantizedBlock, RD_POINTS};
 use uulan_pyrowave::quant::scale::{
-    base_quant_code, decode_quant, modify_quant_code, quantize_code_word,
+    base_quant_code_with_profile, decode_quant, modify_quant_code, quantize_code_word, QuantProfile,
 };
 use uulan_pyrowave::rdo::Block32Rate;
 use uulan_pyrowave::EncodedBlock;
@@ -353,10 +354,20 @@ pub fn pack_block32(
     sequence: u8,
     is_tdc: bool,
 ) -> Option<(EncodedBlock, bool)> {
-    pack_selected(slots, band, block_index, q, sequence, is_tdc, true)
+    pack_selected(
+        slots,
+        band,
+        block_index,
+        q,
+        sequence,
+        is_tdc,
+        true,
+        QuantProfile::LEGACY,
+    )
 }
 
 /// 已由 RDO 选中 Raw 时跳过 HT 平面转置和 VLC 写码。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_selected(
     slots: &[QuantizedBlock],
     band: &BandLayout,
@@ -365,6 +376,7 @@ pub(crate) fn pack_selected(
     sequence: u8,
     is_tdc: bool,
     try_ht: bool,
+    quant_profile: QuantProfile,
 ) -> Option<(EncodedBlock, bool)> {
     debug_assert_eq!(slots.len(), 16);
 
@@ -511,7 +523,13 @@ pub(crate) fn pack_selected(
         return None;
     }
 
-    let base_code = base_quant_code(band.level, band.component, band.band);
+    let base_code = base_quant_code_with_profile(
+        band.level,
+        band.component,
+        band.band,
+        Precision::Fp32,
+        quant_profile,
+    );
     let header_code = modify_quant_code(base_code, q);
 
     let v1_sign_bytes = total_sign_bits.div_ceil(8);

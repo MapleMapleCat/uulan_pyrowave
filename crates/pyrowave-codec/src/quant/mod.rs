@@ -17,8 +17,10 @@ pub mod scale;
 // 重新导出高频调用的块级量化接口与步长换算工具。
 pub use block::{dequantize_coefficient, quantize_block, quantize_block_into, QuantizedBlock, RdPoint};
 pub use scale::{
-    base_quant_code, base_quant_code_for_precision, base_quant_resolution,
-    base_quant_resolution_for_precision, block_adaptive_scale, decode_quant, decode_quant_scale,
-    effective_quant_resolution, effective_quant_resolution_for_precision, encode_quant,
-    encode_quant_scale, modify_quant_code, quantize_code_word,
+    base_quant_code, base_quant_code_for_precision, base_quant_code_with_profile,
+    base_quant_resolution, base_quant_resolution_for_precision, base_quant_resolution_with_profile,
+    block_adaptive_scale, decode_quant, decode_quant_scale, effective_quant_resolution,
+    effective_quant_resolution_for_precision, effective_quant_resolution_with_profile,
+    encode_quant, encode_quant_scale, modify_quant_code, quantize_code_word, QuantProfile,
+    BPP_BOOST_THRESHOLD, BPP_CHROMA_PARITY_THRESHOLD, MAX_BOOST_PYROPACO, MAX_BOOST_PYROWAVE_V1,
 };

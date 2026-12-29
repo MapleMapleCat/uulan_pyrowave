@@ -18,7 +18,7 @@ use uulan_pyrowave::geometry::{ComponentGeometry, Geometry, DECOMPOSITION_LEVELS
 use uulan_pyrowave::gpu::{ExternalPlaneView, GpuContext, GpuSyncOp, GpuTdcFrame};
 use uulan_pyrowave::quant::csf;
 use uulan_pyrowave::quant::scale::{
-    base_quant_code_for_precision, effective_quant_resolution_for_precision,
+    base_quant_code_with_profile, effective_quant_resolution_with_profile, QuantProfile,
 };
 use uulan_pyrowave::Precision;
 
@@ -157,6 +157,7 @@ pub struct GpuEncoder {
     planes_payload: VkBuf,
     slot_stats: VkBuf,
     block_info: VkBuf,
+    block_info_stg: VkBuf,
     rdo_ops: VkBuf,
     bucket: VkBuf,
     consumed: VkBuf,
@@ -167,6 +168,8 @@ pub struct GpuEncoder {
     active_context: usize,
     next_tdc: GpuTdcFrame,
     static_ops: Vec<StaticOp>,
+    geometry: Geometry,
+    quant_profile: QuantProfile,
     components: [ComponentGeometry; 3],
     block_count: usize,
     bitstream_capacity: usize,
@@ -233,10 +236,16 @@ impl GpuEncoder {
         let planes_payload = VkBuf::new(ctx.clone(), slot_count * 17 * 8 + 8, ssbo_rw, false)?;
         let slot_stats = VkBuf::new(ctx.clone(), slot_count * 64, ssbo_rw, false)?;
 
+        let initial_profile = QuantProfile::for_pyropaco(&geometry.info, 0);
         let mut binfo_cpu = Vec::with_capacity(block_count);
         for band in &geometry.bands {
-            let code =
-                base_quant_code_for_precision(band.level, band.component, band.band, precision);
+            let code = base_quant_code_with_profile(
+                band.level,
+                band.component,
+                band.band,
+                precision,
+                initial_profile,
+            );
             let word = (band.band as u32) | ((code as u32) << 8);
             binfo_cpu.resize(binfo_cpu.len() + band.block32_count as usize, word);
         }
@@ -390,18 +399,20 @@ impl GpuEncoder {
         // Quant（大波段优先）
         let mut first_quant = true;
         for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
-            let quant_resolution = effective_quant_resolution_for_precision(
+            let quant_resolution = effective_quant_resolution_with_profile(
                 band.level,
                 band.component,
                 band.band,
                 precision,
+                initial_profile,
             );
-            let rdo_scale = csf::rdo_distortion_scale_for_precision(
+            let rdo_scale = csf::rdo_distortion_scale_with_profile(
                 band.level,
                 band.component,
                 band.band,
                 geometry.info.chroma,
                 precision,
+                initial_profile,
             ) * (1.0 / 256.0);
             let perceptual =
                 csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
@@ -967,6 +978,7 @@ impl GpuEncoder {
             planes_payload,
             slot_stats,
             block_info,
+            block_info_stg,
             rdo_ops,
             bucket,
             consumed,
@@ -977,6 +989,8 @@ impl GpuEncoder {
             active_context: 0,
             next_tdc: GpuTdcFrame::default(),
             static_ops,
+            geometry: geometry.clone(),
+            quant_profile: initial_profile,
             components: geometry.components.clone(),
             block_count,
             bitstream_capacity,
@@ -1615,6 +1629,72 @@ impl GpuEncoder {
         Ok(())
     }
 
+    /// 按本帧 `target_words` 推导并应用自适应量化档位（档位未变时零开销直接返回）。
+    fn apply_quant_profile_for_budget(&mut self, target_words: u32) -> Result<()> {
+        let approx_target_bytes = (target_words as usize).saturating_mul(4)
+            + uulan_pyrowave::bitstream::SEQUENCE_HEADER_SIZE;
+        let profile = QuantProfile::for_pyropaco(&self.geometry.info, approx_target_bytes);
+        if profile == self.quant_profile {
+            return Ok(());
+        }
+        for i in 0..FRAME_CONTEXTS {
+            self.ensure_context_idle(i)?;
+        }
+
+        let mut binfo_cpu = Vec::with_capacity(self.block_count);
+        for band in &self.geometry.bands {
+            let code = base_quant_code_with_profile(
+                band.level,
+                band.component,
+                band.band,
+                self.precision,
+                profile,
+            );
+            let word = (band.band as u32) | ((code as u32) << 8);
+            binfo_cpu.resize(binfo_cpu.len() + band.block32_count as usize, word);
+        }
+        self.block_info_stg.write_slice(0, &binfo_cpu);
+        let src_buf = self.block_info_stg.buffer;
+        let dst_buf = self.block_info.buffer;
+        let copy_size = self.block_info.size;
+        run_one_shot(&self.ctx, self.contexts[0].cmd_pool, |dev, cmd| unsafe {
+            dev.cmd_copy_buffer(
+                cmd,
+                src_buf,
+                dst_buf,
+                &[vk::BufferCopy::default().size(copy_size)],
+            );
+        })?;
+
+        for op in &mut self.static_ops {
+            if let OpSlot::Quant(band_idx) = op.slot {
+                let band = &self.geometry.bands[band_idx];
+                let quant_resolution = effective_quant_resolution_with_profile(
+                    band.level,
+                    band.component,
+                    band.band,
+                    self.precision,
+                    profile,
+                );
+                let rdo_scale = csf::rdo_distortion_scale_with_profile(
+                    band.level,
+                    band.component,
+                    band.band,
+                    self.geometry.info.chroma,
+                    self.precision,
+                    profile,
+                ) * (1.0 / 256.0);
+                op.push_constants[6] = quant_resolution.to_bits();
+                op.push_constants[7] = rdo_scale.to_bits();
+            }
+        }
+        for c in &mut self.contexts {
+            c.recorded_mode = None;
+        }
+        self.quant_profile = profile;
+        Ok(())
+    }
+
     fn prepare_and_submit(
         &mut self,
         idx: usize,
@@ -1624,6 +1704,7 @@ impl GpuEncoder {
         acquire: Option<&GpuSyncOp>,
         release: Option<&GpuSyncOp>,
     ) -> Result<()> {
+        self.apply_quant_profile_for_budget(target_words)?;
         let tdc = self.next_tdc;
         let cap_words = (self.bitstream_capacity / 4) as u32;
         self.contexts[idx].pack_params_upload.write_slice(

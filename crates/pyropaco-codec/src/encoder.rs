@@ -19,7 +19,7 @@ use uulan_pyrowave::format::{ChromaSubsampling, Plane, VideoInfo, YcbcrFrame};
 use uulan_pyrowave::geometry::Geometry;
 use uulan_pyrowave::quant::block::{quantize_block_nested_for_band_into, QuantizedBlock};
 use uulan_pyrowave::quant::csf;
-use uulan_pyrowave::quant::scale::{base_quant_code, decode_quant};
+use uulan_pyrowave::quant::scale::{base_quant_code_with_profile, decode_quant, QuantProfile};
 use uulan_pyrowave::rdo::{self, Block32Rate};
 #[cfg(feature = "vulkan")]
 use uulan_pyrowave::EncodedBlock;
@@ -632,6 +632,7 @@ impl Encoder {
         let geometry = &self.geometry;
         let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_plan();
         let hysteresis = self.options.tdc.energy_hysteresis;
+        let quant_profile = QuantProfile::for_pyropaco(&self.info, target_bytes);
 
         // 1) 三路分量并行前向 CDF 9/7 DWT
         let waves: Vec<WaveletComponent> = (0..3)
@@ -661,13 +662,21 @@ impl Encoder {
                 let layout = &geometry.blocks32[bi];
                 let band = &geometry.bands[layout.band as usize];
                 let plane = band_plane(&waves[band.component], band.level, band.band);
-                let base_code = base_quant_code(band.level, band.component, band.band);
+                let base_code = base_quant_code_with_profile(
+                    band.level,
+                    band.component,
+                    band.band,
+                    Precision::Fp32,
+                    quant_profile,
+                );
                 let quant_res = 1.0 / decode_quant(base_code);
-                let rdo_scale = csf::rdo_distortion_scale(
+                let rdo_scale = csf::rdo_distortion_scale_with_profile(
                     band.level,
                     band.component,
                     band.band,
                     geometry.info.chroma,
+                    Precision::Fp32,
+                    quant_profile,
                 ) * (1.0 / 256.0);
                 let perceptual =
                     csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
@@ -824,6 +833,7 @@ impl Encoder {
                     sequence,
                     mode == BLOCK_MODE_TDC,
                     ht_modes[bi] & (1 << q) != 0,
+                    quant_profile,
                 )
                 .map(|(block, ht)| (block, ht, false))
             })

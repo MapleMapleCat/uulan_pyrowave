@@ -16,22 +16,22 @@
 use crate::accel::Precision;
 use crate::format::ChromaSubsampling;
 use crate::geometry::DECOMPOSITION_LEVELS;
+use crate::quant::scale::QuantProfile;
 
-/// 计算某子带在指定精度档位下的噪声功率归一化基础分辨率（幅度单位）。
+/// 计算某子带在指定精度与自适应量化档位下的噪声功率归一化基础分辨率（幅度单位）。
 ///
-/// 对齐原版 `get_noise_power_normalized_quant_resolution`：
-/// - `precision`：`Mixed`/`Fp32` 从 8 位起步，`Fp16` 从 6 位起步；
+/// - 始终以 8 位（`Mixed`/`Fp32`）或 6 位（`Fp16`）作为像素域物理锚点，不随 `base_bits_boost`
+///   额外放大，确保不同 `base_bits` 档位下的 RDO 失真量纲一致且避免 `f16` 60000 饱和；
 /// - `band`：`0 = LL`（+2 bit）、`1 = HL` / `2 = LH`（+1 bit）、`3 = HH`（+0 bit）；
 /// - `level`：绝对分解层级 `0..DECOMPOSITION_LEVELS`，每升高一级（更低频）+1 bit；
-/// - `component`：`0 = Y`（+0 bit）、非 0 为色度 `Cb/Cr`（-1 bit）。
-///
-/// 返回 `2^bits`（`bits` 钳制在 `0..=20`），不施加量化器步长的 16384/512 上限截断，
-/// 以便最粗层级在 RDO 中保留真实的逆 DWT 噪声放大权重。
-pub fn noise_power_normalized_quant_resolution_for_precision(
+/// - `component`：`0 = Y`（+0 bit）；非 0 色度在 `!profile.chroma_parity` 时 `-1 bit`，
+///   启用色度平权后与亮度同权（+0 bit）。
+pub fn noise_power_normalized_quant_resolution_with_profile(
     level: usize,
     component: usize,
     band: usize,
     precision: Precision,
+    profile: QuantProfile,
 ) -> f32 {
     let mut bits = match precision {
         Precision::Fp16 => 6i32,
@@ -45,12 +45,28 @@ pub fn noise_power_normalized_quant_resolution_for_precision(
     }
     // 每分解一级，低频能量与逆变换噪声幅度放大一倍（+1 bit）。
     bits += level as i32;
-    // 色度分量人眼敏感度低一档（-1 bit）。
-    if component != 0 {
+    // 非平权模式下色度分量人眼敏感度低一档（-1 bit）；4:4:4 或高码率色度平权时取消。
+    if component != 0 && !profile.chroma_parity {
         bits -= 1;
     }
     // 与量化器基础步长不同，这里保留完整 1 << bits 范围（参考实现只在实际量化步长处 clamp）。
     (1u32 << bits.clamp(0, 20)) as f32
+}
+
+/// 计算某子带在指定精度档位下的噪声功率归一化基础分辨率（幅度单位，默认基准 [`QuantProfile::LEGACY`]）。
+pub fn noise_power_normalized_quant_resolution_for_precision(
+    level: usize,
+    component: usize,
+    band: usize,
+    precision: Precision,
+) -> f32 {
+    noise_power_normalized_quant_resolution_with_profile(
+        level,
+        component,
+        band,
+        precision,
+        QuantProfile::LEGACY,
+    )
 }
 
 /// 计算某子带的噪声功率归一化基础分辨率（默认 `Precision::Fp32` / `Mixed` 档位）。
@@ -60,23 +76,17 @@ pub fn noise_power_normalized_quant_resolution(level: usize, component: usize, b
     noise_power_normalized_quant_resolution_for_precision(level, component, band, Precision::Fp32)
 }
 
-/// 计算指定精度档位下“逆 DWT 噪声增益 × 人眼 CSF”的综合感知权重。
+/// 计算指定精度与自适应量化档位下“逆 DWT 噪声增益 × 人眼 CSF”的综合感知权重。
 ///
 /// 返回值直接乘在系数域**平方误差**上，因此已是功率单位：`(csf * resolution)^2`。
-///
-/// 参数说明：
-/// - `level`：绝对分解层级 `0..DECOMPOSITION_LEVELS`；
-/// - `component`：`0 = Y`，`1/2 = Cb/Cr`；
-/// - `band`：bit0 表示水平高频（HL）、bit1 表示垂直高频（LH），即 `0=LL, 1=HL, 2=LH, 3=HH`，
-///   低频/高频轴分别取归一化频率中点 `0.25` / `0.75` 近似子带中心频率；
-/// - `chroma`：色度采样格式（4:2:0 的非最粗色度层会额外乘 0.6 降权）；
-/// - `precision`：编码精度档位，用于选择对应的噪声功率归一化基准。
-pub fn rdo_distortion_scale_for_precision(
+/// 当 `profile.relax_chroma_420_csf` 启用时，4:2:0 非最粗层级色度 CSF 衰减因子从 `0.6` 上调至 `0.85`。
+pub fn rdo_distortion_scale_with_profile(
     level: usize,
     component: usize,
     band: usize,
     chroma: ChromaSubsampling,
     precision: Precision,
+    profile: QuantProfile,
 ) -> f32 {
     // 水平/垂直频带中心：低频区间 [0, 0.5] 取中点 0.25，高频区间 [0.5, 1.0] 取中点 0.75。
     let horiz_midpoint = if band & 1 != 0 { 0.75f32 } else { 0.25f32 };
@@ -99,17 +109,40 @@ pub fn rdo_distortion_scale_for_precision(
     // Mannos–Sakrison 经典 CSF 响应曲线：CSF(f) = 2.6 * (0.0192 + 0.114*f) * exp(-(0.114*f)^1.1)。
     let mut csf = 2.6 * (0.0192 + 0.114 * cpd) * (-(0.114 * cpd).powf(1.1)).exp();
 
-    // 4:2:0 色度已在输入前下采样 2×，在非最粗层级额外降权 0.6；最粗层级与 4:4:4 保持原权重。
+    // 4:2:0 色度已在输入前下采样 2×，在非最粗层级降权 0.6（高码率放宽至 0.85）；最粗层级与 4:4:4 保持原权重。
     if component != 0 && level != DECOMPOSITION_LEVELS - 1 && chroma == ChromaSubsampling::Chroma420
     {
-        csf *= 0.6;
+        csf *= if profile.relax_chroma_420_csf {
+            0.85
+        } else {
+            0.6
+        };
     }
 
     // 逆 DWT 会按层级/子带放大低频误差，与 CSF 相乘后平方统一到功率（MSE）尺度。
-    let resolution =
-        noise_power_normalized_quant_resolution_for_precision(level, component, band, precision);
+    let resolution = noise_power_normalized_quant_resolution_with_profile(
+        level, component, band, precision, profile,
+    );
     let weighted = csf * resolution;
     weighted * weighted
+}
+
+/// 计算指定精度档位下“逆 DWT 噪声增益 × 人眼 CSF”的综合感知权重（默认基准 [`QuantProfile::LEGACY`]）。
+pub fn rdo_distortion_scale_for_precision(
+    level: usize,
+    component: usize,
+    band: usize,
+    chroma: ChromaSubsampling,
+    precision: Precision,
+) -> f32 {
+    rdo_distortion_scale_with_profile(
+        level,
+        component,
+        band,
+        chroma,
+        precision,
+        QuantProfile::LEGACY,
+    )
 }
 
 /// 计算“逆 DWT 噪声增益 × 人眼 CSF”的综合感知权重（默认 `Precision::Fp32` / `Mixed` 档位）。
@@ -371,6 +404,60 @@ mod tests {
         assert_eq!(
             noise_power_normalized_quant_resolution_for_precision(0, 0, 3, Precision::Fp16),
             64.0
+        );
+    }
+
+    #[test]
+    fn quant_profile_chroma_parity_and_420_csf_relaxation() {
+        let boosted_parity = QuantProfile {
+            base_bits_boost: 2,
+            chroma_parity: true,
+            relax_chroma_420_csf: true,
+        };
+        // 亮度噪声归一化锚定在 8-bit，不随 base_bits_boost 放大。
+        assert_eq!(
+            noise_power_normalized_quant_resolution_with_profile(
+                4,
+                0,
+                0,
+                Precision::Fp32,
+                boosted_parity
+            ),
+            16384.0
+        );
+        // 色度平权后与亮度分辨率一致。
+        assert_eq!(
+            noise_power_normalized_quant_resolution_with_profile(
+                4,
+                1,
+                0,
+                Precision::Fp32,
+                boosted_parity
+            ),
+            16384.0
+        );
+        // 4:2:0 非最粗层色度：平权 (+4×) 叠加 CSF 从 0.6 放宽至 0.85 (*(0.85/0.6)^2)。
+        let legacy_l1_cb = rdo_distortion_scale_with_profile(
+            1,
+            1,
+            1,
+            ChromaSubsampling::Chroma420,
+            Precision::Fp32,
+            QuantProfile::LEGACY,
+        );
+        let relaxed_l1_cb = rdo_distortion_scale_with_profile(
+            1,
+            1,
+            1,
+            ChromaSubsampling::Chroma420,
+            Precision::Fp32,
+            boosted_parity,
+        );
+        let expected_ratio = 4.0 * (0.85f32 / 0.6f32).powi(2);
+        assert!(
+            ((relaxed_l1_cb / legacy_l1_cb) - expected_ratio).abs() < 1e-4,
+            "ratio = {}, expected = {expected_ratio}",
+            relaxed_l1_cb / legacy_l1_cb
         );
     }
 

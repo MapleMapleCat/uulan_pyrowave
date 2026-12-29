@@ -816,3 +816,80 @@ fn slot_128b_high_density_blocks_interoperable_across_cpu_and_gpu() {
         "GPU->CPU vs GPU->GPU 128B-slot cross-decode mismatch: {q_gg:.2} dB"
     );
 }
+
+#[test]
+fn adaptive_quant_profile_dynamic_switching_cpu_and_gpu() {
+    use uulan_pyrowave::bitstream::BlockHeader;
+
+    for chroma in [ChromaSubsampling::Chroma420, ChromaSubsampling::Chroma444] {
+        let info = VideoInfo::new(256, 256, chroma);
+        let frame = make_frame(info, 5);
+        // 256x256 = 65536 px -> 1.0 bpp = 8192 B
+        let budgets = [
+            (4096usize, false),       // 0.5 bpp: 基准 base_bits = 8 (max quant_code <= 144)
+            (10240usize, false),      // 1.25 bpp: 色度平权但 base_bits = 8
+            (256 * 1024usize, true),  // 宽松带宽 (q=0): 解锁 base_bits = 9 (LL4 quant_code = 152 -> 1/32768)
+            (4096usize, false),       // 回落 0.5 bpp: 验证热切换回基准档
+        ];
+
+        for accel in [Acceleration::Cpu, Acceleration::Auto] {
+            let mut enc = Encoder::with_options(
+                info,
+                EncoderOptions {
+                    acceleration: accel,
+                    precision: Precision::Fp32,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut dec = Decoder::with_options(
+                info,
+                DecoderOptions {
+                    acceleration: Acceleration::Cpu,
+                    strict: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            for &(budget, expect_boosted) in &budgets {
+                let encoded = enc.encode(&frame, budget).unwrap();
+                assert!(encoded.is_within_budget(), "{chroma:?} {accel:?} {budget}");
+
+                let max_qcode = encoded
+                    .blocks
+                    .iter()
+                    .map(|b| BlockHeader::from_bytes(&b.bytes).unwrap().quant_code)
+                    .max()
+                    .unwrap_or(0);
+                if expect_boosted {
+                    assert_eq!(
+                        max_qcode, 152,
+                        "expected PyroPaCo boosted LL4 1/32768 quant_code 152 ({chroma:?} {accel:?}), got {max_qcode}"
+                    );
+                } else {
+                    assert!(
+                        max_qcode <= 144,
+                        "expected baseline quant_code <= 144 at budget {budget} ({chroma:?} {accel:?}), got {max_qcode}"
+                    );
+                }
+
+                let bs = encoded.to_bitstream();
+                dec.push_packet(&bs).unwrap();
+                let decoded = dec.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+                let q = psnr(&frame, &decoded);
+                if expect_boosted {
+                    assert!(
+                        q > 42.0,
+                        "high-bpp quality too low ({chroma:?} {accel:?}): {q:.2} dB"
+                    );
+                } else {
+                    assert!(
+                        q > 20.0,
+                        "decoded quality too low ({chroma:?} {accel:?} {budget}): {q:.2} dB"
+                    );
+                }
+            }
+        }
+    }
+}

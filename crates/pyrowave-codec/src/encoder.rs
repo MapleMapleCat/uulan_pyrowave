@@ -57,7 +57,8 @@ use crate::quant::block::{
 };
 use crate::quant::csf;
 use crate::quant::scale::{
-    base_quant_code, decode_quant, decode_quant_scale, modify_quant_code, quantize_code_word,
+    base_quant_code_with_profile, decode_quant, decode_quant_scale, modify_quant_code,
+    quantize_code_word, QuantProfile,
 };
 use crate::rdo::{self, Block32Rate, RdoScratch};
 
@@ -1054,6 +1055,7 @@ impl Encoder {
         let tdc_enabled = self.options.tdc.enabled;
         let hysteresis = self.options.tdc.energy_hysteresis;
         let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        let quant_profile = QuantProfile::for_pyrowave_v1(&self.info, target_bytes);
         let planes = self.nv12_strided_planes(y, y_stride, uv, uv_stride);
         let ws = self
             .cpu
@@ -1066,6 +1068,7 @@ impl Encoder {
             refresh_start,
             refresh_end,
             hysteresis,
+            quant_profile,
         )?;
         let encoded = pack_frame_with_ws(
             &self.geometry,
@@ -1074,9 +1077,10 @@ impl Encoder {
             target_bytes,
             sequence,
             is_tdc_frame,
+            quant_profile,
         )?;
         if tdc_enabled {
-            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame, quant_profile);
         }
         Ok(encoded)
     }
@@ -1095,6 +1099,7 @@ impl Encoder {
         let tdc_enabled = self.options.tdc.enabled;
         let hysteresis = self.options.tdc.energy_hysteresis;
         let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        let quant_profile = QuantProfile::for_pyrowave_v1(&self.info, target_bytes);
         let planes = self.nv12_strided_planes(y, y_stride, uv, uv_stride);
         let ws = self
             .cpu
@@ -1107,6 +1112,7 @@ impl Encoder {
             refresh_start,
             refresh_end,
             hysteresis,
+            quant_profile,
         )?;
         let header = pack_bitstream_with_ws(
             &self.geometry,
@@ -1115,10 +1121,11 @@ impl Encoder {
             target_bytes,
             sequence,
             is_tdc_frame,
+            quant_profile,
             out,
         )?;
         if tdc_enabled {
-            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame, quant_profile);
         }
         Ok(header)
     }
@@ -1135,6 +1142,7 @@ impl Encoder {
         let tdc_enabled = self.options.tdc.enabled;
         let hysteresis = self.options.tdc.energy_hysteresis;
         let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        let quant_profile = QuantProfile::for_pyrowave_v1(&self.info, target_bytes);
         let strided = [
             StridedPlane {
                 data: planes[0],
@@ -1172,6 +1180,7 @@ impl Encoder {
             refresh_start,
             refresh_end,
             hysteresis,
+            quant_profile,
         )?;
         let header = pack_bitstream_with_ws(
             &self.geometry,
@@ -1180,10 +1189,11 @@ impl Encoder {
             target_bytes,
             sequence,
             is_tdc_frame,
+            quant_profile,
             out,
         )?;
         if tdc_enabled {
-            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame, quant_profile);
         }
         Ok(header)
     }
@@ -1199,6 +1209,7 @@ impl Encoder {
         let tdc_enabled = self.options.tdc.enabled;
         let hysteresis = self.options.tdc.energy_hysteresis;
         let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        let quant_profile = QuantProfile::for_pyrowave_v1(&self.info, target_bytes);
         let planes = frame_strided_planes(frame);
         let ws = self
             .cpu
@@ -1211,6 +1222,7 @@ impl Encoder {
             refresh_start,
             refresh_end,
             hysteresis,
+            quant_profile,
         )?;
         let header = pack_bitstream_with_ws(
             &self.geometry,
@@ -1219,10 +1231,11 @@ impl Encoder {
             target_bytes,
             sequence,
             is_tdc_frame,
+            quant_profile,
             out,
         )?;
         if tdc_enabled {
-            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame, quant_profile);
         }
         Ok(header)
     }
@@ -1294,6 +1307,7 @@ impl Encoder {
         let tdc_enabled = self.options.tdc.enabled;
         let hysteresis = self.options.tdc.energy_hysteresis;
         let (is_tdc_frame, refresh_start, refresh_end) = self.current_tdc_frame_plan();
+        let quant_profile = QuantProfile::for_pyrowave_v1(&self.info, target_bytes);
         let planes = frame_strided_planes(frame);
         let ws = self
             .cpu
@@ -1306,6 +1320,7 @@ impl Encoder {
             refresh_start,
             refresh_end,
             hysteresis,
+            quant_profile,
         )?;
         let encoded = pack_frame_with_ws(
             &self.geometry,
@@ -1314,9 +1329,10 @@ impl Encoder {
             target_bytes,
             sequence,
             is_tdc_frame,
+            quant_profile,
         )?;
         if tdc_enabled {
-            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame);
+            update_cpu_ref_with_ws(&self.geometry, ws, is_tdc_frame, quant_profile);
         }
         Ok(encoded)
     }
@@ -1355,6 +1371,7 @@ fn frame_strided_planes(frame: &YcbcrFrame) -> [StridedPlane<'_>; 3] {
 /// CPU 路径前两阶段：
 /// 1. 三路分量并行执行融合 `u8` 镜像补边与 `-0.5` DC 平移的 5 级（4:2:0 色度 4 级）前向 DWT；
 /// 2. 将 `ws.blocks` 按各子带的 32x32 块数切分为互不重叠的可变切片，随后按子带与 32x32 块两级并行量化。
+#[allow(clippy::too_many_arguments)]
 fn encode_cpu_strided_blocks(
     geometry: &Geometry,
     planes: [StridedPlane<'_>; 3],
@@ -1363,6 +1380,7 @@ fn encode_cpu_strided_blocks(
     refresh_start: usize,
     refresh_end: usize,
     hysteresis: f32,
+    quant_profile: QuantProfile,
 ) -> Result<()> {
     // 阶段 1：Y/Cb/Cr 三路分量独立并行做前向 DWT，复用各自的 WaveletComponent 与 DwtScratch。
     ws.waves
@@ -1405,12 +1423,13 @@ fn encode_cpu_strided_blocks(
                     refresh_start,
                     refresh_end,
                     hysteresis,
+                    quant_profile,
                     out,
                     modes,
                 );
             } else {
                 modes.fill(BLOCK_MODE_INTRA);
-                quantize_band_into(geometry, &waves[band.component], band, out);
+                quantize_band_into(geometry, &waves[band.component], band, quant_profile, out);
             }
         });
     Ok(())
@@ -1427,6 +1446,7 @@ fn quantize_band_tdc_into(
     refresh_start: usize,
     refresh_end: usize,
     hysteresis: f32,
+    quant_profile: QuantProfile,
     out: &mut [CompactQuantBlock],
     modes: &mut [u8],
 ) {
@@ -1447,11 +1467,22 @@ fn quantize_band_tdc_into(
         _ => unreachable!(),
     };
 
-    let base_code = base_quant_code(band.level, band.component, band.band);
+    let base_code = base_quant_code_with_profile(
+        band.level,
+        band.component,
+        band.band,
+        Precision::Fp32,
+        quant_profile,
+    );
     let quant_resolution = 1.0 / decode_quant(base_code);
-    let rdo_scale =
-        csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
-            * (1.0 / 256.0);
+    let rdo_scale = csf::rdo_distortion_scale_with_profile(
+        band.level,
+        band.component,
+        band.band,
+        geometry.info.chroma,
+        Precision::Fp32,
+        quant_profile,
+    ) * (1.0 / 256.0);
     let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
     let qparams = BandQuantParams::for_band(band.band);
 
@@ -1609,6 +1640,7 @@ fn quantize_band_into(
     geometry: &Geometry,
     wave: &WaveletComponent,
     band: &BandLayout,
+    quant_profile: QuantProfile,
     out: &mut [CompactQuantBlock],
 ) {
     // 取出该层级对应频带的 DWT 系数。
@@ -1622,11 +1654,22 @@ fn quantize_band_into(
     };
 
     // 该频带的基础量化步长倒数（量化分辨率）和 CSF 视觉加权失真缩放因子（含 1/256 归一化）。
-    let base_code = base_quant_code(band.level, band.component, band.band);
+    let base_code = base_quant_code_with_profile(
+        band.level,
+        band.component,
+        band.band,
+        Precision::Fp32,
+        quant_profile,
+    );
     let quant_resolution = 1.0 / decode_quant(base_code);
-    let rdo_scale =
-        csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
-            * (1.0 / 256.0);
+    let rdo_scale = csf::rdo_distortion_scale_with_profile(
+        band.level,
+        band.component,
+        band.band,
+        geometry.info.chroma,
+        Precision::Fp32,
+        quant_profile,
+    ) * (1.0 / 256.0);
     let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
     let qparams = BandQuantParams::for_band(band.band);
 
@@ -1962,6 +2005,7 @@ fn update_cpu_ref_with_ws(
     geometry: &Geometry,
     ws: &mut CpuEncodeWorkspace,
     is_tdc_frame: bool,
+    quant_profile: QuantProfile,
 ) {
     if !is_tdc_frame {
         // 关键帧：先整图清零参考金字塔与非零表，再写入所有发送出的 Intra 块。
@@ -2014,7 +2058,13 @@ fn update_cpu_ref_with_ws(
             continue;
         }
 
-        let base_code = base_quant_code(band_layout.level, band_layout.component, band_layout.band);
+        let base_code = base_quant_code_with_profile(
+            band_layout.level,
+            band_layout.component,
+            band_layout.band,
+            Precision::Fp32,
+            quant_profile,
+        );
         let qparams = BandQuantParams::for_band(band_layout.band);
         let block_scale = decode_quant(modify_quant_code(base_code, meta.q));
         let base_slot = bi * 16;
@@ -2077,6 +2127,7 @@ fn pack_frame_with_ws(
     target_bytes: usize,
     sequence: u8,
     is_tdc_frame: bool,
+    quant_profile: QuantProfile,
 ) -> Result<EncodedFrame> {
     let _ = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame);
     let blocks_slice = ws.blocks.as_slice();
@@ -2094,6 +2145,7 @@ fn pack_frame_with_ws(
                     meta,
                     blocks_slice,
                     sequence,
+                    quant_profile,
                     &mut bytes,
                     use_avx2,
                     use_bmi2,
@@ -2114,6 +2166,7 @@ fn pack_frame_with_ws(
                     meta,
                     blocks_slice,
                     sequence,
+                    quant_profile,
                     &mut bytes,
                     use_avx2,
                     use_bmi2,
@@ -2140,6 +2193,7 @@ fn pack_frame_with_ws(
 ///
 /// 先一次性预留 `SEQUENCE_HEADER_SIZE + payload_bytes` 并设置长度，再在 `metas.len() >= 16` 时
 /// 借由 `SendMutU8Ptr` 让各线程向各自独占的 `[out_offset, out_offset + padded_size)` 区间无锁直写。
+#[allow(clippy::too_many_arguments)]
 fn pack_bitstream_with_ws(
     geometry: &Geometry,
     info: &VideoInfo,
@@ -2147,6 +2201,7 @@ fn pack_bitstream_with_ws(
     target_bytes: usize,
     sequence: u8,
     is_tdc_frame: bool,
+    quant_profile: QuantProfile,
     out: &mut Vec<u8>,
 ) -> Result<SequenceHeader> {
     let payload_bytes = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame);
@@ -2180,6 +2235,7 @@ fn pack_bitstream_with_ws(
                 meta,
                 blocks_slice,
                 sequence,
+                quant_profile,
                 dst,
                 use_avx2,
                 use_bmi2,
@@ -2193,6 +2249,7 @@ fn pack_bitstream_with_ws(
                 meta,
                 blocks_slice,
                 sequence,
+                quant_profile,
                 dst,
                 use_avx2,
                 use_bmi2,
@@ -2342,11 +2399,13 @@ mod avx2_pack {
 ///
 /// 当 8x8 块存在超出 `u16` 的高位幅值（`has_hi_mag != 0`）或目标 CPU 不支持 AVX2/BMI2 时，
 /// 自动回退到与 SIMD 输出逐字节一致的标量打包分支。
+#[allow(clippy::too_many_arguments)]
 fn write_block_into_slice(
     geometry: &Geometry,
     meta: &BlockPackMeta,
     blocks: &[CompactQuantBlock],
     sequence: u8,
+    quant_profile: QuantProfile,
     dst: &mut [u8],
     use_avx2: bool,
     use_bmi2: bool,
@@ -2357,7 +2416,13 @@ fn write_block_into_slice(
     let q = meta.q;
     let num_active = meta.num_active as usize;
 
-    let base_code = base_quant_code(band.level, band.component, band.band);
+    let base_code = base_quant_code_with_profile(
+        band.level,
+        band.component,
+        band.band,
+        Precision::Fp32,
+        quant_profile,
+    );
     let header_code = if meta.ballot == 0 {
         0
     } else {
@@ -2629,6 +2694,7 @@ mod tests {
 
             // 再直接验证 AVX2+BMI2 与标量 write_block_into_slice 逐字节一致。
             let ws = enc_flat.cpu.as_ref().unwrap();
+            let quant_profile = QuantProfile::for_pyrowave_v1(&enc_flat.info, budget);
             for meta in &ws.pack_metas {
                 let mut a = vec![0u8; meta.padded_size as usize];
                 let mut b = vec![0u8; meta.padded_size as usize];
@@ -2637,6 +2703,7 @@ mod tests {
                     meta,
                     &ws.blocks,
                     0,
+                    quant_profile,
                     &mut a,
                     false,
                     false,
@@ -2646,6 +2713,7 @@ mod tests {
                     meta,
                     &ws.blocks,
                     0,
+                    quant_profile,
                     &mut b,
                     has_avx2(),
                     has_bmi2(),

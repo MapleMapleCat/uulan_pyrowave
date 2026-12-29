@@ -15,6 +15,87 @@
 //! 本模块的所有公式必须逐位/逐浮点与参考实现一致，否则同一码流解码出的幅度会出现漂移。
 
 use crate::accel::Precision;
+use crate::format::{ChromaSubsampling, VideoInfo};
+
+/// 高带宽动态范围解锁门槛（bits per pixel）：`bpp >= 1.5` 时上调 `base_bits`。
+pub const BPP_BOOST_THRESHOLD: f64 = 1.5;
+/// 色度高频平权门槛（bits per pixel）：4:2:0 在 `bpp >= 1.2` 时启用色度平权并放宽 CSF 折减。
+pub const BPP_CHROMA_PARITY_THRESHOLD: f64 = 1.2;
+/// PyroPaCo（HT-v2 16-bit `max_p` 安全）的最大 `base_bits` 增量（`8 -> 9`，上限 `32768`）。
+pub const MAX_BOOST_PYROPACO: u8 = 1;
+/// PyroWave v1（18-bit 幅值上限）的最大 `base_bits` 增量（`8 -> 10`，上限 `65536`）。
+pub const MAX_BOOST_PYROWAVE_V1: u8 = 2;
+
+/// 帧级自适应量化档位配置（高带宽动态范围解锁 + 色度高频平权）。
+///
+/// 解码端完全通过 32×32 块头 8-bit `quant_code` 自描述还原步长，因此编码端可按单帧预算
+/// `bpp = target_bytes * 8 / pixels` 与色度采样格式动态切换本配置，与既有解码器 100% 兼容。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuantProfile {
+    /// `Mixed` / `Fp32` 下的基础量化位数增量（相对基准 8 位，范围 `0..=2`）：
+    /// - `0`：基准档（`base_bits = 8`，`max_res = 16384`）；
+    /// - `1`：PyroPaCo 宽松带宽档（`base_bits = 9`，`max_res = 32768`，安全不溢出 16-bit `max_p`）；
+    /// - `2`：PyroWave v1 宽松带宽档（`base_bits = 10`，`max_res = 65536`，18-bit 满动态范围）。
+    /// `Fp16` 精度下保持基准 6 位 / 上限 512，忽略此增量。
+    pub base_bits_boost: u8,
+    /// 色度高频平权：为 `true` 时取消 `component != 0` 的 `bits -= 1` 惩罚（4:4:4 启用；4:2:0 保留 `-1 bit` 以防抽干亮度比特）。
+    pub chroma_parity: bool,
+    /// 4:2:0 非最粗层级色度 CSF 折减放宽：为 `true` 时将 `csf *= 0.6` 上调至 `0.85`（4:2:0 且 `bpp >= 1.2` 启用）。
+    pub relax_chroma_420_csf: bool,
+}
+
+impl QuantProfile {
+    /// 历史固定默认配置（`base_bits = 8`、保留色度 `-1 bit` 惩罚与 4:2:0 `0.6` CSF 折减）。
+    pub const LEGACY: Self = Self {
+        base_bits_boost: 0,
+        chroma_parity: false,
+        relax_chroma_420_csf: false,
+    };
+
+    /// 根据帧几何、帧字节预算与编解码器允许的最大 `base_bits` 增量动态选择量化档位。
+    ///
+    /// 内部先对 `target_bytes` 做 4 字节向下对齐再计算 `bpp`，确保 CPU 路径（直接传 `target_bytes`）
+    /// 与 GPU 路径（由 `target_words * 4 + SEQUENCE_HEADER_SIZE` 还原）在所有预算边界上逐位一致。
+    #[inline]
+    pub fn for_budget(info: &VideoInfo, target_bytes: usize, max_boost: u8) -> Self {
+        let aligned_bytes = target_bytes & !3;
+        let pixels = (info.width as f64 * info.height as f64).max(1.0);
+        let bpp = (aligned_bytes as f64 * 8.0) / pixels;
+        let base_bits_boost = if bpp >= BPP_BOOST_THRESHOLD {
+            max_boost.min(MAX_BOOST_PYROWAVE_V1)
+        } else {
+            0
+        };
+        let is_444 = info.chroma == ChromaSubsampling::Chroma444;
+        // 仅 4:4:4 取消色度 -1 bit（+4x MSE 权重）；4:2:0 保留 -1 bit，仅在高码率温和放宽 CSF（0.6 -> 0.85，约 2x），
+        // 避免两者叠加产生 8x 权重暴涨而过度抢占亮度比特。
+        let chroma_parity = is_444;
+        let relax_chroma_420_csf = !is_444 && bpp >= BPP_CHROMA_PARITY_THRESHOLD;
+        Self {
+            base_bits_boost,
+            chroma_parity,
+            relax_chroma_420_csf,
+        }
+    }
+
+    /// PyroWave v1 编码器使用的自适应档位（宽松带宽可上调至 `base_bits = 10` / `65536`）。
+    #[inline]
+    pub fn for_pyrowave_v1(info: &VideoInfo, target_bytes: usize) -> Self {
+        Self::for_budget(info, target_bytes, MAX_BOOST_PYROWAVE_V1)
+    }
+
+    /// PyroPaCo v2 编码器使用的自适应档位（宽松带宽安全上调至 `base_bits = 9` / `32768`）。
+    #[inline]
+    pub fn for_pyropaco(info: &VideoInfo, target_bytes: usize) -> Self {
+        Self::for_budget(info, target_bytes, MAX_BOOST_PYROPACO)
+    }
+}
+
+impl Default for QuantProfile {
+    fn default() -> Self {
+        Self::LEGACY
+    }
+}
 
 /// 当 8x8 块缩放后最大值小于 1 时使用的“恒等”缩放码。
 ///
@@ -79,24 +160,31 @@ pub fn encode_quant_scale(scale: f32) -> u8 {
     code.clamp(0.0, 15.0) as u8
 }
 
-/// 计算某 `(level, component, band)` 在指定精度档位下的基础量化分辨率（编码时乘到系数上的缩放，即基础步长倒数）。
+/// 计算某 `(level, component, band)` 在指定精度与自适应量化档位下的基础量化分辨率
+/// （编码时乘到系数上的缩放，即基础步长倒数）。
 ///
 /// 5 级子带步长映射：
-/// - `Mixed` / `Fp32`（`precision >= 1`）：基准 8 位（256），上限 16384（14 位），与 `csf.rs`
-///   逆 DWT 噪声功率归一化分辨率对齐，保留 `LL4`（14-bit）及 `HL4/LH4`/`CbCr LL4`（13-bit）精度；
+/// - `Mixed` / `Fp32`（`precision >= 1`）：基准 `8 + boost` 位（`boost ∈ 0..=2`），
+///   上限同步放宽至 `14 + boost` 位（`16384 / 32768 / 65536`，仍在 8-bit `encode_quant`
+///   `e_code ∈ 0..=20` 精确表达范围内）；
 /// - `Fp16`（`precision == 0`）：基准 6 位（64），上限 512（9 位，避免对 FP16 舍入底噪过度细化）；
 /// - 频带增量：`band == 0`（LL）+2 位，`band == 1/2`（HL/LH）+1 位，`band == 3`（HH）+0 位；
 /// - 层级增量：`+level` 位（每分解一级低频能量放大 2×）；
-/// - 色度减量：`component != 0` 时 -1 位。
-pub fn base_quant_resolution_for_precision(
+/// - 色度减量：`component != 0 && !profile.chroma_parity` 时 -1 位（启用色度平权后取消）。
+pub fn base_quant_resolution_with_profile(
     level: usize,
     component: usize,
     band: usize,
     precision: Precision,
+    profile: QuantProfile,
 ) -> f32 {
-    let (base_bits, max_res) = match precision {
-        Precision::Fp16 => (6i32, 512.0f32),
-        Precision::Mixed | Precision::Fp32 => (8i32, 16384.0f32),
+    let (base_bits, max_bits, max_res) = match precision {
+        Precision::Fp16 => (6i32, 9i32, 512.0f32),
+        Precision::Mixed | Precision::Fp32 => {
+            let boost = profile.base_bits_boost.min(MAX_BOOST_PYROWAVE_V1) as i32;
+            let max_b = 14 + boost;
+            (8i32 + boost, max_b, (1u32 << max_b) as f32)
+        }
     };
     let mut bits = base_bits;
     // 同层级频带增益：LL 再加 2 位，HL/LH 加 1 位，HH 不动。
@@ -107,17 +195,40 @@ pub fn base_quant_resolution_for_precision(
     }
     // 每分解一级，低频能量放大一档（+1 位）。
     bits += level as i32;
-    // 色度人眼敏感度低，基础分辨率粗一档（-1 位）。
-    if component != 0 {
+    // 非平权模式下色度基础分辨率粗一档（-1 位）；4:4:4 或高码率色度平权时取消。
+    if component != 0 && !profile.chroma_parity {
         bits -= 1;
     }
-    let value = 1u32 << bits.clamp(0, 14);
+    let value = 1u32 << bits.clamp(0, max_bits);
     (value as f32).min(max_res)
+}
+
+/// 计算某 `(level, component, band)` 在指定精度档位下的基础量化分辨率（使用默认基准 [`QuantProfile::LEGACY`]）。
+pub fn base_quant_resolution_for_precision(
+    level: usize,
+    component: usize,
+    band: usize,
+    precision: Precision,
+) -> f32 {
+    base_quant_resolution_with_profile(level, component, band, precision, QuantProfile::LEGACY)
 }
 
 /// 计算某 `(level, component, band)` 的基础量化分辨率（默认 `Precision::Fp32` / `Mixed` 档位）。
 pub fn base_quant_resolution(level: usize, component: usize, band: usize) -> f32 {
     base_quant_resolution_for_precision(level, component, band, Precision::Fp32)
+}
+
+/// 返回该频带在指定精度与自适应量化档位下的 8 位基础步长头码（`encode_quant(1 / base_quant_resolution)`）。
+pub fn base_quant_code_with_profile(
+    level: usize,
+    component: usize,
+    band: usize,
+    precision: Precision,
+    profile: QuantProfile,
+) -> u8 {
+    encode_quant(
+        1.0 / base_quant_resolution_with_profile(level, component, band, precision, profile),
+    )
 }
 
 /// 返回该频带在指定精度档位下的 8 位基础步长头码（`encode_quant(1 / base_quant_resolution)`）。
@@ -127,7 +238,7 @@ pub fn base_quant_code_for_precision(
     band: usize,
     precision: Precision,
 ) -> u8 {
-    encode_quant(1.0 / base_quant_resolution_for_precision(level, component, band, precision))
+    base_quant_code_with_profile(level, component, band, precision, QuantProfile::LEGACY)
 }
 
 /// 返回该频带基础步长对应的 8 位头码（默认 `Precision::Fp32` / `Mixed` 档位）。
@@ -135,19 +246,30 @@ pub fn base_quant_code(level: usize, component: usize, band: usize) -> u8 {
     base_quant_code_for_precision(level, component, band, Precision::Fp32)
 }
 
-/// 返回指定精度档位下量化器实际乘到系数上的有效倒数缩放 `1 / decode_quant(base_quant_code)`。
+/// 返回指定精度与自适应量化档位下量化器实际乘到系数上的有效倒数缩放 `1 / decode_quant(base_quant_code)`。
 ///
 /// 通过“先编码为 8 位头码再解码”而非直接使用理论分辨率，确保编码端与解码端
 /// 使用完全一致的浮点基础步长，避免 3-bit 尾数舍入引入的编解码漂移。
+pub fn effective_quant_resolution_with_profile(
+    level: usize,
+    component: usize,
+    band: usize,
+    precision: Precision,
+    profile: QuantProfile,
+) -> f32 {
+    1.0 / decode_quant(base_quant_code_with_profile(
+        level, component, band, precision, profile,
+    ))
+}
+
+/// 返回指定精度档位下量化器实际乘到系数上的有效倒数缩放 `1 / decode_quant(base_quant_code)`。
 pub fn effective_quant_resolution_for_precision(
     level: usize,
     component: usize,
     band: usize,
     precision: Precision,
 ) -> f32 {
-    1.0 / decode_quant(base_quant_code_for_precision(
-        level, component, band, precision,
-    ))
+    effective_quant_resolution_with_profile(level, component, band, precision, QuantProfile::LEGACY)
 }
 
 /// 返回量化器实际乘到系数上的有效倒数缩放（默认 `Precision::Fp32` / `Mixed` 档位）。
@@ -379,5 +501,92 @@ mod tests {
         assert_eq!(ll4_code, 144);
         assert_eq!(decode_quant(ll4_code), 1.0 / 16384.0);
         assert_eq!(effective_quant_resolution(4, 0, 0), 16384.0);
+    }
+
+    /// 验证方案 A1 的 `bpp` 分档、色度平权以及 `32768 / 65536` 基础步长头码精确往返。
+    #[test]
+    fn adaptive_quant_profile_tiers_and_roundtrip() {
+        let info_420 = VideoInfo::new(256, 256, ChromaSubsampling::Chroma420); // 65536 px -> 1.0 bpp = 8192 B
+        let info_444 = VideoInfo::new(256, 256, ChromaSubsampling::Chroma444);
+
+        // 低码率（1.0 bpp）：4:2:0 保持基准，4:4:4 仅开启色度平权。
+        let p420_low = QuantProfile::for_pyrowave_v1(&info_420, 8192);
+        assert_eq!(p420_low, QuantProfile::LEGACY);
+        let p444_low = QuantProfile::for_pyrowave_v1(&info_444, 8192);
+        assert_eq!(p444_low.base_bits_boost, 0);
+        assert!(p444_low.chroma_parity);
+        assert!(!p444_low.relax_chroma_420_csf);
+
+        // 中高码率（1.25 bpp = 10240 B）：4:2:0 保持 -1 bit，仅开启 0.85 CSF 放宽，尚未上调 base_bits。
+        let p420_mid = QuantProfile::for_pyrowave_v1(&info_420, 10240);
+        assert_eq!(p420_mid.base_bits_boost, 0);
+        assert!(!p420_mid.chroma_parity);
+        assert!(p420_mid.relax_chroma_420_csf);
+
+        // 宽松带宽（1.5 bpp = 12288 B）：PyroPaCo 升至 +1（32768），PyroWave v1 升至 +2（65536）。
+        let p_paco_hi = QuantProfile::for_pyropaco(&info_420, 12288);
+        assert_eq!(p_paco_hi.base_bits_boost, MAX_BOOST_PYROPACO);
+        assert!(!p_paco_hi.chroma_parity);
+        assert!(p_paco_hi.relax_chroma_420_csf);
+
+        let p_v1_hi = QuantProfile::for_pyrowave_v1(&info_444, 12288);
+        assert_eq!(p_v1_hi.base_bits_boost, MAX_BOOST_PYROWAVE_V1);
+        assert!(p_v1_hi.chroma_parity);
+        assert!(!p_v1_hi.relax_chroma_420_csf);
+
+        // 未对齐字节数与对齐后还原的 target_words*4+8 产生完全一致的档位。
+        assert_eq!(
+            QuantProfile::for_pyrowave_v1(&info_420, 12288 + 3),
+            QuantProfile::for_pyrowave_v1(&info_420, 12288)
+        );
+
+        // PyroPaCo 4:2:0 (+1, 非平权): L0 Y HH = 512, L0 Cb HH = 256, LL4 = 32768。
+        assert_eq!(
+            base_quant_resolution_with_profile(0, 0, 3, Precision::Fp32, p_paco_hi),
+            512.0
+        );
+        assert_eq!(
+            base_quant_resolution_with_profile(0, 1, 3, Precision::Fp32, p_paco_hi),
+            256.0
+        );
+        assert_eq!(
+            base_quant_resolution_with_profile(4, 0, 0, Precision::Mixed, p_paco_hi),
+            32768.0
+        );
+        assert_eq!(
+            effective_quant_resolution_with_profile(4, 0, 0, Precision::Mixed, p_paco_hi),
+            32768.0
+        );
+
+        // PyroWave v1 (+2, chroma_parity): L0 Y/Cb HH = 1024, L0 Y/Cb HL = 2048, LL4 = 65536。
+        assert_eq!(
+            base_quant_resolution_with_profile(0, 0, 3, Precision::Fp32, p_v1_hi),
+            1024.0
+        );
+        assert_eq!(
+            base_quant_resolution_with_profile(0, 1, 1, Precision::Fp32, p_v1_hi),
+            2048.0
+        );
+        assert_eq!(
+            base_quant_resolution_with_profile(4, 0, 0, Precision::Fp32, p_v1_hi),
+            65536.0
+        );
+        let code_65536 = base_quant_code_with_profile(4, 0, 0, Precision::Fp32, p_v1_hi);
+        assert_eq!(code_65536, 160); // e_code = 20, m = 0 -> 2^-16
+        assert_eq!(decode_quant(code_65536), 1.0 / 65536.0);
+        assert_eq!(
+            effective_quant_resolution_with_profile(4, 0, 0, Precision::Fp32, p_v1_hi),
+            65536.0
+        );
+
+        // Fp16 精度不受 base_bits_boost 影响，保持 512 上限。
+        assert_eq!(
+            base_quant_resolution_with_profile(4, 0, 0, Precision::Fp16, p_v1_hi),
+            512.0
+        );
+        assert_eq!(
+            base_quant_resolution_with_profile(0, 1, 3, Precision::Fp16, p_v1_hi),
+            64.0
+        );
     }
 }
