@@ -39,10 +39,11 @@ layout(std430, binding = 5) readonly buffer Params {
 } params;
 
 layout(push_constant) uniform RdoPush {
-    uint block_count;     // 全帧有效 32x32 块总数
-    uint shamt;           // log2(per_subdivision)
-    uint per_subdivision; // 每个子区包含的连续块数
-    uint blocks_aligned;  // 16 * per_subdivision
+    uint block_count;          // 全帧有效 32x32 块总数
+    uint shamt;                // log2(per_subdivision)
+    uint per_subdivision;      // 每个子区包含的连续块数
+    uint blocks_aligned;       // 16 * per_subdivision
+    uint hysteresis_block_end; // 与 rdo_analyze 共用布局
 } pc;
 
 void main() {

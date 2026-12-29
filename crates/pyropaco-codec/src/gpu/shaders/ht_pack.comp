@@ -41,6 +41,7 @@ layout(std430, binding = 11) readonly buffer PackParams {
     uint is_tdc_frame;
 } params;
 layout(std430, binding = 12) readonly buffer SlotStatsBuf { uint words[]; } stats;
+layout(std430, binding = 13) buffer PrevRdoState { uint state[]; } prev_rdo_state;
 
 // 仅 Raw 路径使用共享区，按槽拼接符号位。
 shared uint s_sign[4][32];
@@ -140,6 +141,16 @@ void main() {
     barrier();
 
     if (!valid) return;
+    if (slot == 0u) {
+        if (is_tdc_frame) {
+            prev_rdo_state.state[bi] = 0u;
+        } else {
+            uint st = prev_rdo_state.state[bi];
+            if ((st & 0x10u) != 0u) {
+                prev_rdo_state.state[bi] = (st & ~0xfu) | (q & 0xfu);
+            }
+        }
+    }
     if (my_words == 0u) {
         if (slot == 0u) {
             meta_buf.meta[bi].offset_words = 0u;

@@ -320,6 +320,10 @@ pub struct GpuEncoder {
     block_modes: GpuBuffer,
     /// 每 32×32 块在上一帧参考金字塔中是否非零（跨帧持久化，`pack.comp` 原地更新）。
     prev_nonzero: GpuBuffer,
+    /// RDO 时域滞回跨帧持久化状态（每 32×32 块 1 个 `u32`：`[energy_f16:16 | 0:11 | valid:1 | prev_q:4]`）。
+    prev_rdo_state: GpuBuffer,
+    /// 为 `true` 时下一帧跳过读取上一帧滞回状态并覆盖写入新状态（首帧/重置/切档）。
+    reset_hysteresis: bool,
     /// 下一帧提交使用的 TDC 参数（默认关闭，保持向后兼容）。
     next_tdc: GpuTdcFrame,
     /// 8x8 槽位元数据（8 B/槽，共 `block_count * 16` 槽）。
@@ -452,6 +456,12 @@ impl GpuEncoder {
             usage | vk::BufferUsageFlags::TRANSFER_DST,
             false,
         )?;
+        let prev_rdo_state = GpuBuffer::new(
+            ctx.clone(),
+            block_count as u64 * 4,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            false,
+        )?;
 
         let slot_meta = GpuBuffer::new(
             ctx.clone(),
@@ -562,6 +572,7 @@ impl GpuEncoder {
         ws.fill_once(slot_stats.buffer, slot_stats_bytes, 0)?;
         ws.fill_once(block_modes.buffer, block_count as u64 * 4, 0)?;
         ws.fill_once(prev_nonzero.buffer, block_count as u64 * 4, 0)?;
+        ws.fill_once(prev_rdo_state.buffer, block_count as u64 * 4, 0)?;
         ws.copy_once(base_code_staging.buffer, base_codes.buffer, base_code_bytes)?;
 
         // 分配共享 DWT 描述符集并构建静态 op 列表。
@@ -739,13 +750,14 @@ impl GpuEncoder {
         //    - `rdo_finalize.comp`：1 个 512 线程 WG，对 2048 项 `bucket` 做原地 inclusive 前缀和（无 PC）；
         //    - `rdo_resolve.comp`：2048 个单 subgroup WG，结合 `rdo_params.target_words` 与 `consumed`
         //      反求截断红线并用 `atomicMax` 写出每块最终 `quant`。
-        //    `rdo_analyze`/`rdo_resolve` Push Constants（16 B）：
-        //    [0] `block_count`、[1] `shamt`（subdivision 位移）、[2] `per_subdivision`、[3] `blocks_aligned`。
+        //    `rdo_analyze`/`rdo_resolve` Push Constants（20 B）：
+        //    [0] `block_count`、[1] `shamt`、[2] `per_subdivision`、[3] `blocks_aligned`、[4] `hysteresis_block_end`（L1–L4 上界）。
         let mut rdo_pc = [0u32; 20];
         rdo_pc[0] = block_count as u32;
         rdo_pc[1] = shamt;
         rdo_pc[2] = per_subdivision;
         rdo_pc[3] = blocks_aligned;
+        rdo_pc[4] = geometry.level1_end;
         static_ops.push(StaticOp {
             kind: PipelineKind::RdoAnalyze,
             layout: ctx.wide_pipeline_layout(),
@@ -753,7 +765,7 @@ impl GpuEncoder {
             slot: OpSlot::Rdo,
             groups: [block_count as u32, 1, 1],
             push_constants: rdo_pc,
-            push_bytes: 16,
+            push_bytes: 20,
             barrier_before: true,
             wait_transfer_before: false,
             timestamp: 0,
@@ -779,7 +791,7 @@ impl GpuEncoder {
             slot: OpSlot::Rdo,
             groups: [2048, 1, 1],
             push_constants: rdo_pc,
-            push_bytes: 16,
+            push_bytes: 20,
             barrier_before: true,
             wait_transfer_before: false,
             timestamp: 0,
@@ -1128,9 +1140,9 @@ impl GpuEncoder {
                 );
             }
 
-            // 11-SSBO 宽描述符集（`wide_set_layout`）绑定契约：
-            // - `rdo_set`：binding 0..=5 原槽位，9 = `block_modes`，10 = `prev_nonzero`；
-            // - `pack_set`：binding 0..=8 原槽位，9 = `block_modes`，10 = `prev_nonzero`。
+            // 12-SSBO 宽描述符集（`wide_set_layout`）绑定契约：
+            // - `rdo_set`：binding 0..=5 原槽位，9 = `block_modes`，10 = `prev_nonzero`，11 = `prev_rdo_state`；
+            // - `pack_set`：binding 0..=8 原槽位，9 = `block_modes`，10 = `prev_nonzero`，11 = `prev_rdo_state`。
             let wide_alloc = ws.allocate_sets_layout(ctx.wide_set_layout(), 2)?;
             let rdo_set = wide_alloc[0];
             let pack_set = wide_alloc[1];
@@ -1148,6 +1160,7 @@ impl GpuEncoder {
                     payload.buffer,
                     block_modes.buffer,
                     prev_nonzero.buffer,
+                    prev_rdo_state.buffer,
                 ],
             );
             ws.bind_set(
@@ -1164,6 +1177,7 @@ impl GpuEncoder {
                     base_codes.buffer,
                     block_modes.buffer,
                     prev_nonzero.buffer,
+                    prev_rdo_state.buffer,
                 ],
             );
 
@@ -1278,6 +1292,8 @@ impl GpuEncoder {
             ref_pyramid,
             block_modes,
             prev_nonzero,
+            prev_rdo_state,
+            reset_hysteresis: true,
             next_tdc: GpuTdcFrame::default(),
             slot_meta,
             slot_stats,
@@ -1374,7 +1390,13 @@ impl GpuEncoder {
             fctx.recorded_mode = None;
         }
         self.quant_profile = profile;
+        self.reset_hysteresis = true;
         Ok(())
+    }
+
+    /// 重置跨帧 RDO 时域滞回状态（下一帧跳过读取历史状态并覆盖写入新状态）。
+    pub fn reset_rdo_hysteresis(&mut self) {
+        self.reset_hysteresis = true;
     }
 
     /// 设置下一帧 GPU 编码使用的 TDC 控制参数（纯帧内调用方无需调用，默认关闭）。
@@ -1382,7 +1404,7 @@ impl GpuEncoder {
         self.next_tdc = tdc;
     }
 
-    /// 写入本帧动态参数（目标字数、3 位帧序号与 TDC 帧控制参数）。
+    /// 写入本帧动态参数（目标字数、RDO 滞回标志、3 位帧序号与 TDC 帧控制参数）。
     fn prepare_frame_params(
         &mut self,
         ctx_idx: usize,
@@ -1391,8 +1413,15 @@ impl GpuEncoder {
         copy_bytes: u64,
     ) {
         let tdc = self.next_tdc;
+        let hyst_flags = if !tdc.is_tdc {
+            1u32 | if self.reset_hysteresis { 2u32 } else { 0u32 }
+        } else {
+            0u32
+        };
+        self.reset_hysteresis = false;
         let fctx = &mut self.contexts[ctx_idx];
-        fctx.rdo_params_upload.write_u32s(0, &[target_words]);
+        fctx.rdo_params_upload
+            .write_u32s(0, &[target_words, hyst_flags, 0, 0]);
         fctx.pack_params_upload
             .write_u32s(16, &[sequence as u32, u32::from(tdc.is_tdc)]);
         fctx.tdc_params_upload.write_u32s(

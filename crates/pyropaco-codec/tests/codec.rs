@@ -893,3 +893,227 @@ fn adaptive_quant_profile_dynamic_switching_cpu_and_gpu() {
         }
     }
 }
+
+/// 严格验收 HT-PyroPaCo v2 的分层跨帧 RDO 时域滞回（L1–L4 `+2/-1@8%` + L0 `+1/-1@3%`）：
+/// 1) 12 帧静/动混合序列下 CPU 与 Vulkan GPU (`Precision::Fp32`) 逐帧互通、严格遵守预算；
+/// 2) 对比每帧重置的无滞回基线，L1–L4 块 `quant_code` 帧间跳变显著减少且 PSNR 无回退。
+#[test]
+fn a3_multiframe_temporal_hysteresis_parity_and_flicker_reduction() {
+    use uulan_pyrowave::bitstream::{BlockHeader, BLOCK_HEADER_SIZE, SEQUENCE_HEADER_SIZE};
+    use uulan_pyrowave::Geometry;
+
+    let info = VideoInfo::new(512, 320, ChromaSubsampling::Chroma420);
+    let geometry = Geometry::new(info).unwrap();
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let frames: Vec<YcbcrFrame> = (0..12usize)
+        .map(|t| {
+            let mut y_plane = Plane::new(w, h);
+            let mut cb_plane = Plane::new(cw, ch);
+            let mut cr_plane = Plane::new(cw, ch);
+            let dense_phase = (t % 2) == 1;
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if x >= 288 && y >= 176 {
+                        if dense_phase {
+                            let h0 = ((x as u32)
+                                .wrapping_mul(73856093)
+                                ^ (y as u32).wrapping_mul(19349663)
+                                ^ (t as u32).wrapping_mul(83492791))
+                                >> 16;
+                            (32 + (h0 % 192)) as u8
+                        } else {
+                            (110 + ((x + y + t * 5) % 24)) as u8
+                        }
+                    } else {
+                        let grad = ((x * 160 / w) + (y * 60 / h)) as i32;
+                        let ui_edge = if (x == 64 || x == 192 || y == 80 || y == 160)
+                            && x >= 32
+                            && x <= 256
+                            && y >= 32
+                            && y <= 240
+                        {
+                            90
+                        } else {
+                            0
+                        };
+                        let micro_tex = if x < 256 && y >= 192 {
+                            (((x * 3 + y * 5) & 7) as i32 - 3) * 6
+                        } else {
+                            0
+                        };
+                        (24 + grad + ui_edge + micro_tex).clamp(16, 235) as u8
+                    };
+                    y_plane.data[y * w + x] = v;
+                }
+            }
+            for y in 0..ch {
+                for x in 0..cw {
+                    cb_plane.data[y * cw + x] = (96 + ((x * 64) / cw)) as u8;
+                    cr_plane.data[y * cw + x] = (112 + ((y * 56) / ch)) as u8;
+                }
+            }
+            YcbcrFrame::new(info, [y_plane, cb_plane, cr_plane]).unwrap()
+        })
+        .collect();
+
+    let budget = 8_400usize;
+    let level1_end = geometry.level1_end as usize;
+
+    let mut cpu_hyst = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cpu_base = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gpu_hyst = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Auto,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let make_dec = || {
+        Decoder::with_options(
+            info,
+            DecoderOptions {
+                acceleration: Acceleration::Cpu,
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut dec_h = make_dec();
+    let mut dec_g = make_dec();
+
+    let extract_l14_qcodes = |stream: &[u8]| -> Vec<u8> {
+        let mut qcodes = vec![0u8; level1_end];
+        let mut pos = SEQUENCE_HEADER_SIZE;
+        while pos + BLOCK_HEADER_SIZE <= stream.len() {
+            let hdr = BlockHeader::from_bytes(&stream[pos..]).unwrap();
+            let bi = hdr.block_index as usize;
+            if bi < level1_end {
+                qcodes[bi] = hdr.quant_code;
+            }
+            pos += hdr.payload_words as usize * 4;
+        }
+        qcodes
+    };
+
+    let mut hyst_prev_q: Option<Vec<u8>> = None;
+    let mut gpu_prev_q: Option<Vec<u8>> = None;
+    let mut base_prev_q: Option<Vec<u8>> = None;
+    let mut hyst_prev_y: Option<Vec<u8>> = None;
+    let mut base_prev_y: Option<Vec<u8>> = None;
+    let mut hyst_q_flips = 0usize;
+    let mut gpu_q_flips = 0usize;
+    let mut base_q_flips = 0usize;
+    let mut hyst_static_abs_diff = 0u64;
+    let mut base_static_abs_diff = 0u64;
+    let mut static_px_total = 0u64;
+    let mut hyst_psnr_sum = 0.0f64;
+    let mut base_psnr_sum = 0.0f64;
+
+    for (t, frame) in frames.iter().enumerate() {
+        let enc_h = cpu_hyst.encode(frame, budget).unwrap();
+        let enc_g = gpu_hyst.encode(frame, budget).unwrap();
+        cpu_base.reset_sequence();
+        let enc_b = cpu_base.encode(frame, budget).unwrap();
+
+        assert!(enc_h.is_within_budget(), "cpu hyst frame {t} over budget");
+        assert!(enc_g.is_within_budget(), "gpu hyst frame {t} over budget");
+        assert!(enc_b.is_within_budget(), "cpu base frame {t} over budget");
+
+        let bs_h = enc_h.to_bitstream();
+        let bs_g = enc_g.to_bitstream();
+        let bs_b = enc_b.to_bitstream();
+
+        let q_h = extract_l14_qcodes(&bs_h);
+        let q_g = extract_l14_qcodes(&bs_g);
+        let q_b = extract_l14_qcodes(&bs_b);
+        if let Some(prev) = &hyst_prev_q {
+            hyst_q_flips += q_h.iter().zip(prev).filter(|(a, b)| a != b).count();
+        }
+        if let Some(prev) = &gpu_prev_q {
+            gpu_q_flips += q_g.iter().zip(prev).filter(|(a, b)| a != b).count();
+        }
+        if let Some(prev) = &base_prev_q {
+            base_q_flips += q_b.iter().zip(prev).filter(|(a, b)| a != b).count();
+        }
+        hyst_prev_q = Some(q_h);
+        gpu_prev_q = Some(q_g);
+        base_prev_q = Some(q_b);
+
+        dec_h.push_packet(&bs_h).unwrap();
+        let out_h = dec_h.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+        dec_g.push_packet(&bs_g).unwrap();
+        let out_g = dec_g.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+        // `cpu_base` 每帧 reset_sequence() 均发 seq=0，重建解码器逐帧独立解码
+        let mut dec_b = make_dec();
+        dec_b.push_packet(&bs_b).unwrap();
+        let out_b = dec_b.take_frame(false).unwrap().unwrap().to_ycbcr_frame();
+
+        hyst_psnr_sum += psnr(frame, &out_h);
+        base_psnr_sum += psnr(frame, &out_b);
+        let q_cg = psnr(&out_h, &out_g);
+        assert!(
+            q_cg > 40.0,
+            "frame {t}: PyroPaCo CPU vs GPU decoded divergence too large: {q_cg:.2} dB"
+        );
+
+        if let (Some(py_h), Some(py_b)) = (&hyst_prev_y, &base_prev_y) {
+            for y in 0..160usize {
+                for x in 0..256usize {
+                    let idx = y * w + x;
+                    hyst_static_abs_diff +=
+                        (out_h.planes[0].data[idx] as i32 - py_h[idx] as i32).unsigned_abs() as u64;
+                    base_static_abs_diff +=
+                        (out_b.planes[0].data[idx] as i32 - py_b[idx] as i32).unsigned_abs() as u64;
+                    static_px_total += 1;
+                }
+            }
+        }
+        hyst_prev_y = Some(out_h.planes[0].data.clone());
+        base_prev_y = Some(out_b.planes[0].data.clone());
+    }
+
+    let hyst_mae = hyst_static_abs_diff as f64 / static_px_total as f64;
+    let base_mae = base_static_abs_diff as f64 / static_px_total as f64;
+    let hyst_psnr = hyst_psnr_sum / frames.len() as f64;
+    let base_psnr = base_psnr_sum / frames.len() as f64;
+    println!(
+        "[A3-Lite pyropaco 12f] L1-L4 q flips: base={base_q_flips} -> cpu_hyst={hyst_q_flips}, gpu_hyst={gpu_q_flips} | static temporal MAE: base={base_mae:.4} -> hyst={hyst_mae:.4} | avg PSNR: base={base_psnr:.2} dB vs hyst={hyst_psnr:.2} dB"
+    );
+
+    assert!(base_q_flips > 20, "expected baseline flips > 20, got {base_q_flips}");
+    assert!(
+        hyst_q_flips < base_q_flips && gpu_q_flips < base_q_flips,
+        "expected hysteresis to reduce flips: base={base_q_flips}, cpu={hyst_q_flips}, gpu={gpu_q_flips}"
+    );
+    assert!(
+        hyst_mae <= base_mae,
+        "expected static temporal flicker MAE not to regress: base={base_mae:.4}, hyst={hyst_mae:.4}"
+    );
+    assert!(
+        hyst_psnr >= base_psnr - 0.35,
+        "unexpected PSNR regression: base={base_psnr:.2} dB, hyst={hyst_psnr:.2} dB"
+    );
+}

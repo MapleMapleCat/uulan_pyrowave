@@ -73,6 +73,8 @@ pub struct Encoder {
     last_stats: EncodeStats,
     ref_waves: Option<[WaveletComponent; 3]>,
     prev_nonzero: Vec<bool>,
+    rdo_temporal: rdo::RdoTemporalState,
+    last_quant_profile: Option<QuantProfile>,
     // 仅在 CPU 编码时分配。几何在编码器生命周期内固定，边界外的槽始终为空。
     cpu_slots: Vec<QuantizedBlock>,
     #[cfg(feature = "vulkan")]
@@ -141,6 +143,8 @@ impl Encoder {
             last_stats: EncodeStats::default(),
             ref_waves: None,
             prev_nonzero: vec![false; block_count],
+            rdo_temporal: rdo::RdoTemporalState::new(block_count),
+            last_quant_profile: None,
             cpu_slots: Vec::new(),
             #[cfg(feature = "vulkan")]
             gpu: Mutex::new(gpu),
@@ -267,11 +271,24 @@ impl Encoder {
         self.tdc_frame_idx = 0;
         self.force_keyframe = true;
         self.last_frame_tdc = false;
+        self.reset_rdo_temporal_state();
     }
 
     pub fn force_keyframe(&mut self) {
         self.force_keyframe = true;
         self.tdc_frame_idx = 0;
+        self.reset_rdo_temporal_state();
+    }
+
+    fn reset_rdo_temporal_state(&mut self) {
+        self.rdo_temporal.reset();
+        self.last_quant_profile = None;
+        #[cfg(feature = "vulkan")]
+        if let Ok(mut guard) = self.gpu.lock() {
+            if let Some(gpu) = guard.as_mut() {
+                gpu.reset_rdo_hysteresis();
+            }
+        }
     }
 
     pub fn set_tdc_enabled(&mut self, enabled: bool) {
@@ -799,7 +816,11 @@ impl Encoder {
             })
             .collect();
 
-        // 4) 整帧全局 RDO
+        // 4) 整帧全局 RDO（含 L1–L4 + L0 分级跨帧时域滞回）
+        if self.last_quant_profile != Some(quant_profile) {
+            self.rdo_temporal.reset();
+            self.last_quant_profile = Some(quant_profile);
+        }
         let aligned_target = target_bytes & !3;
         let payload_target_bytes = aligned_target.saturating_sub(SEQUENCE_HEADER_SIZE);
         let clear_words: u64 = if is_tdc_frame {
@@ -808,11 +829,13 @@ impl Encoder {
             0
         };
         let target_words = ((payload_target_bytes / 4) as u64).saturating_sub(clear_words);
-        let rdo_res = rdo::resolve(
+        let rdo_res = rdo::resolve_with_temporal(
             &rates,
             geometry.block_index_shamt,
-            geometry.blocks_aligned,
             target_words,
+            geometry.level1_end,
+            &mut self.rdo_temporal,
+            !is_tdc_frame,
         );
         // 5) 只编码所选档位和格式。显式 CLEAR 已预扣，截空的 Intra 块按 2 字计费。
         let packed: Vec<_> = rdo_res

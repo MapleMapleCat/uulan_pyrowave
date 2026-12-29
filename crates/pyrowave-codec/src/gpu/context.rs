@@ -2005,11 +2005,11 @@ impl GpuContext {
         self.dequant_pipeline_layout =
             self.create_pipeline_layout(self.dequant_set_layout, 32)?;
 
-        // RDO / Pack: 11 槽 storage buffer（0..=8 原槽位 + 9=block_modes + 10=prev_nonzero）+ 16 B push constant
-        let wide_types = [vk::DescriptorType::STORAGE_BUFFER; 11];
+        // RDO / Pack: 12 槽 storage buffer（0..=8 原槽位 + 9=block_modes + 10=prev_nonzero + 11=prev_rdo_state）+ 20 B push constant
+        let wide_types = [vk::DescriptorType::STORAGE_BUFFER; 12];
         self.wide_set_layout = self.create_typed_set_layout(&wide_types)?;
         self.wide_pipeline_layout =
-            self.create_pipeline_layout(self.wide_set_layout, 16)?;
+            self.create_pipeline_layout(self.wide_set_layout, 20)?;
 
         // Scaler: binding 0 = SAMPLED_IMAGE, 1 = SAMPLER, 2 = STORAGE_IMAGE,
         //         3 = STORAGE_BUFFER (weights), 4 = UNIFORM_BUFFER, 5..=6 = STORAGE_IMAGE

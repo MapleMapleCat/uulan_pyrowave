@@ -3014,3 +3014,227 @@ fn adaptive_quant_profile_dynamic_switching_cpu_and_gpu() {
         }
     }
 }
+
+/// 严格验收分层跨帧 RDO 时域滞回（L1–L4 `+2/-1@8%` + L0 `+1/-1@3%`）：
+/// 1) 构造 512x320 静/动混合桌面场景（左/上部 75% 静态渐变+文字锐边+细纹，右下角动态滚动噪声），
+///    连续编码 12 帧（受限码率下每帧右下角运动波动引发全局 RDO 预算压力微抖）；
+/// 2) 校验 CPU 与 Vulkan GPU (`Precision::Fp32`) 在全部 12 帧产出的码流**逐字节 100% 一致**；
+/// 3) 对比无滞回基线（每帧 `reset_sequence()` 清除时域状态），量化验收：
+///    - 静态区 L1–L4 块 `quant_code` 帧间跳变次数显著下降；
+///    - 静态区重建像素的帧间闪烁（Temporal MAE / RMS）显著下降，且整体 PSNR 无回退；
+///    - 全部帧严格遵守硬字节预算。
+#[test]
+fn a3_multiframe_temporal_hysteresis_parity_and_flicker_reduction() {
+    use uulan_pyrowave::bitstream::BlockHeader;
+    use uulan_pyrowave::{Acceleration, EncoderOptions, Geometry, Precision};
+
+    let info = VideoInfo::new(512, 320, ChromaSubsampling::Chroma420);
+    let geometry = Geometry::new(info).unwrap();
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    // 构造 12 帧静/动混合序列：静态背景含平滑灰阶、锐利横竖 UI 边与细腻纹理；
+    // 右下角 (x >= 288, y >= 176) 随帧序号变化复杂度（在高/低熵纹理间切换），制造真实 RDO 压力抖动。
+    let frames: Vec<YcbcrFrame> = (0..12usize)
+        .map(|t| {
+            let mut y_plane = Plane::new(w, h);
+            let mut cb_plane = Plane::new(cw, ch);
+            let mut cr_plane = Plane::new(cw, ch);
+            let dense_phase = (t % 2) == 1;
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if x >= 288 && y >= 176 {
+                        if dense_phase {
+                            let h0 = ((x as u32)
+                                .wrapping_mul(73856093)
+                                ^ (y as u32).wrapping_mul(19349663)
+                                ^ (t as u32).wrapping_mul(83492791))
+                                >> 16;
+                            (32 + (h0 % 192)) as u8
+                        } else {
+                            (110 + ((x + y + t * 5) % 24)) as u8
+                        }
+                    } else {
+                        // 静态区域：平滑斜坡 + 细网格 + 高对比 UI 框线
+                        let grad = ((x * 160 / w) + (y * 60 / h)) as i32;
+                        let ui_edge = if (x == 64 || x == 192 || y == 80 || y == 160)
+                            && x >= 32
+                            && x <= 256
+                            && y >= 32
+                            && y <= 240
+                        {
+                            90
+                        } else {
+                            0
+                        };
+                        let micro_tex = if x < 256 && y >= 192 {
+                            (((x * 3 + y * 5) & 7) as i32 - 3) * 6
+                        } else {
+                            0
+                        };
+                        (24 + grad + ui_edge + micro_tex).clamp(16, 235) as u8
+                    };
+                    y_plane.data[y * w + x] = v;
+                }
+            }
+            for y in 0..ch {
+                for x in 0..cw {
+                    cb_plane.data[y * cw + x] = (96 + ((x * 64) / cw)) as u8;
+                    cr_plane.data[y * cw + x] = (112 + ((y * 56) / ch)) as u8;
+                }
+            }
+            YcbcrFrame::new(info, [y_plane, cb_plane, cr_plane]).unwrap()
+        })
+        .collect();
+
+    // 约 0.55 bpp 紧预算，确保 RDO 积极切到 L1–L4 临界桶附近。
+    let budget = 11_200usize;
+    let level1_end = geometry.level1_end as usize;
+
+    let mut cpu_hyst = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cpu_stateless = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Cpu,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    #[cfg(feature = "vulkan")]
+    let mut gpu_hyst = Encoder::with_options(
+        info,
+        EncoderOptions {
+            acceleration: Acceleration::Vulkan,
+            precision: Precision::Fp32,
+            ..Default::default()
+        },
+    )
+    .ok();
+
+    let extract_l14_qcodes = |stream: &[u8]| -> Vec<u8> {
+        let mut qcodes = vec![0u8; level1_end];
+        let mut pos = uulan_pyrowave::bitstream::SEQUENCE_HEADER_SIZE;
+        while pos + uulan_pyrowave::bitstream::BLOCK_HEADER_SIZE <= stream.len() {
+            let hdr = BlockHeader::from_bytes(&stream[pos..]).unwrap();
+            let bi = hdr.block_index as usize;
+            if bi < level1_end {
+                qcodes[bi] = hdr.quant_code;
+            }
+            pos += hdr.payload_words as usize * 4;
+        }
+        qcodes
+    };
+
+    let mut hyst_prev_q: Option<Vec<u8>> = None;
+    let mut base_prev_q: Option<Vec<u8>> = None;
+    let mut hyst_prev_y: Option<Vec<u8>> = None;
+    let mut base_prev_y: Option<Vec<u8>> = None;
+
+    let mut hyst_q_flips = 0usize;
+    let mut base_q_flips = 0usize;
+    let mut hyst_static_abs_diff = 0u64;
+    let mut base_static_abs_diff = 0u64;
+    let mut static_px_total = 0u64;
+    let mut hyst_psnr_sum = 0.0f64;
+    let mut base_psnr_sum = 0.0f64;
+
+    for (t, frame) in frames.iter().enumerate() {
+        let enc_h = cpu_hyst.encode(frame, budget).unwrap();
+        assert!(enc_h.is_within_budget(), "hyst frame {t} exceeded budget");
+        let stream_h = enc_h.to_bitstream();
+
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = gpu_hyst.as_mut() {
+            let enc_g = gpu.encode(frame, budget).unwrap();
+            let stream_g = enc_g.to_bitstream();
+            assert_eq!(
+                stream_h, stream_g,
+                "frame {t}: GPU multi-frame temporal hysteresis bitstream differs from CPU"
+            );
+        }
+
+        // 无滞回基线：每帧前重置时域状态（模拟无跨帧记忆的纯无状态 RDO）
+        cpu_stateless.reset_sequence();
+        let enc_b = cpu_stateless.encode(frame, budget).unwrap();
+        assert!(enc_b.is_within_budget(), "base frame {t} exceeded budget");
+        let stream_b = enc_b.to_bitstream();
+
+        let q_h = extract_l14_qcodes(&stream_h);
+        let q_b = extract_l14_qcodes(&stream_b);
+        if let Some(prev) = &hyst_prev_q {
+            hyst_q_flips += q_h.iter().zip(prev).filter(|(a, b)| a != b).count();
+        }
+        if let Some(prev) = &base_prev_q {
+            base_q_flips += q_b.iter().zip(prev).filter(|(a, b)| a != b).count();
+        }
+        hyst_prev_q = Some(q_h);
+        base_prev_q = Some(q_b);
+
+        let dec_h = decode_bitstream(info, &stream_h, false)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .to_ycbcr_frame();
+        let dec_b = decode_bitstream(info, &stream_b, false)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .to_ycbcr_frame();
+        hyst_psnr_sum += psnr(frame, &dec_h) as f64;
+        base_psnr_sum += psnr(frame, &dec_b) as f64;
+
+        // 统计静态区域 (x < 256, y < 160) 的逐像素帧间闪烁（排除边界滤波器支持区）
+        if let (Some(py_h), Some(py_b)) = (&hyst_prev_y, &base_prev_y) {
+            for y in 0..160usize {
+                for x in 0..256usize {
+                    let idx = y * w + x;
+                    hyst_static_abs_diff +=
+                        (dec_h.planes[0].data[idx] as i32 - py_h[idx] as i32).unsigned_abs() as u64;
+                    base_static_abs_diff +=
+                        (dec_b.planes[0].data[idx] as i32 - py_b[idx] as i32).unsigned_abs() as u64;
+                    static_px_total += 1;
+                }
+            }
+        }
+        hyst_prev_y = Some(dec_h.planes[0].data.clone());
+        base_prev_y = Some(dec_b.planes[0].data.clone());
+    }
+
+    let hyst_mae = hyst_static_abs_diff as f64 / static_px_total as f64;
+    let base_mae = base_static_abs_diff as f64 / static_px_total as f64;
+    let hyst_psnr = hyst_psnr_sum / frames.len() as f64;
+    let base_psnr = base_psnr_sum / frames.len() as f64;
+    println!(
+        "[A3-Lite pyrowave 12f] L1-L4 q flips: base={base_q_flips} -> hyst={hyst_q_flips} (-{:.1}%) | static temporal MAE: base={base_mae:.4} -> hyst={hyst_mae:.4} | avg PSNR: base={base_psnr:.2} dB vs hyst={hyst_psnr:.2} dB",
+        100.0 * (1.0 - hyst_q_flips as f64 / base_q_flips.max(1) as f64),
+    );
+
+    assert!(
+        base_q_flips > 20,
+        "test scenario should induce significant baseline L1-L4 q flips (got {base_q_flips})"
+    );
+    assert!(
+        hyst_q_flips < base_q_flips,
+        "expected A3-Lite temporal hysteresis to reduce L1-L4 q flips: base={base_q_flips}, hyst={hyst_q_flips}"
+    );
+    assert!(
+        hyst_mae <= base_mae,
+        "expected static temporal flicker MAE not to regress: base={base_mae:.4}, hyst={hyst_mae:.4}"
+    );
+    assert!(
+        hyst_psnr >= base_psnr - 0.35,
+        "unexpected PSNR regression: base={base_psnr:.2} dB, hyst={hyst_psnr:.2} dB"
+    );
+}

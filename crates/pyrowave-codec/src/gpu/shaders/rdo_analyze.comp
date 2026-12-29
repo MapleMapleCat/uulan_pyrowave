@@ -42,14 +42,27 @@ layout(std430, binding = 0) readonly buffer SlotStatsBuf { SlotStats stats[]; } 
 layout(std430, binding = 1) writeonly buffer RdoOps { uint16_t ops[]; } rdo_ops;
 layout(std430, binding = 2) buffer Bucket { uint bucket[]; } bucket;
 layout(std430, binding = 3) buffer Consumed { uint consumed[]; } consumed;
+layout(std430, binding = 5) readonly buffer Params {
+    uint target_words;
+    uint flags; // bit 0: 启用时域滞回（非 TDC 帧），bit 1: 忽略上一帧历史状态（首帧/重置/切档）
+} params;
 layout(std430, binding = 9) readonly buffer BlockModes { uint modes[]; } block_modes;
+layout(std430, binding = 11) buffer PrevRdoState { uint state[]; } prev_rdo_state;
 
 layout(push_constant) uniform RdoPush {
-    uint block_count;     // 全帧有效 32x32 块总数
-    uint shamt;           // log2(per_subdivision)，用 `block_index >> shamt` 映射到 0..15 子区
-    uint per_subdivision; // 每个子区容纳的 32x32 块数量（2 的幂，用于并行细粒度切分）
-    uint blocks_aligned;  // 16 * per_subdivision，rdo_ops 中每个桶的行跨距
+    uint block_count;          // 全帧有效 32x32 块总数
+    uint shamt;                // log2(per_subdivision)
+    uint per_subdivision;      // 每个子区容纳的 32x32 块数量（2 的幂）
+    uint blocks_aligned;       // 16 * per_subdivision，rdo_ops 中每个桶的行跨距（2 的幂）
+    uint hysteresis_block_end; // L1–L4 时域滞回块索引上界（不含，通常为 Geometry::level1_end）
 } pc;
+
+const uint RDO_STATE_VALID_BIT = 0x10u;
+const uint RDO_HYST_L14_COARSEN_SHIFT = 2u;
+const uint RDO_HYST_L0_COARSEN_SHIFT = 1u;
+const uint RDO_HYST_REFINE_SHIFT = 1u;
+const float RDO_HYST_ENERGY_REL_THRESH = 0.08;
+const float RDO_HYST_L0_ENERGY_REL_THRESH = 0.03;
 
 // 块级聚合缓存：保存本 32x32 块在 q = 0..15 各档位下的 32-bit 总字数与总加权失真。
 shared uint s_words[16];
@@ -95,8 +108,11 @@ void main() {
     uint flags = block_modes.modes[block_index];
     uint mode = flags & 3u;
     if (mode >= 2u) {
-        if (mode == 3u && lid == 0u) {
-            atomicAdd(consumed.consumed[1], 2u);
+        if (lid == 0u) {
+            prev_rdo_state.state[block_index] = 0u;
+            if (mode == 3u) {
+                atomicAdd(consumed.consumed[1], 2u);
+            }
         }
         return;
     }
@@ -190,14 +206,42 @@ void main() {
 
     barrier();
 
-    // 2) 仅 Subgroup 0（覆盖 lid 0..15，每 lane 对应一个量化档 q）执行桶号计算、子组单调化与稀疏桶表写入。
+    // 2) 仅 Subgroup 0（覆盖 lid 0..15，每 lane 对应一个量化档 q）执行桶号计算、时域滞回、子组单调化与稀疏桶表写入。
     if (lid < gl_SubgroupSize) {
+        uint lane = gl_SubgroupInvocationID;
         uint w0 = s_words[0];
         if (w0 == 0u) {
+            if (lane == 0u) {
+                prev_rdo_state.state[block_index] = 0u;
+            }
             return;
         }
 
-        uint lane = gl_SubgroupInvocationID;
+        // 单 lane 读取上一帧状态并广播给子组，再原地写入本帧能量与有效位（零跨线程竞争）。
+        uint prev_state = (lane == 0u) ? prev_rdo_state.state[block_index] : 0u;
+        prev_state = subgroupShuffle(prev_state, 0u);
+        uint cur_e_hi = packHalf2x16(vec2(0.0, min(s_dist[15] * 0.0625, 60000.0))) & 0xffff0000u;
+        bool hyst_enable = (params.flags & 1u) != 0u;
+        bool reset_prev = (params.flags & 2u) != 0u;
+        bool use_hyst = false;
+        uint prev_q = 0u;
+        uint coarsen_shift = RDO_HYST_L0_COARSEN_SHIFT;
+        if (hyst_enable && !reset_prev && ((prev_state & RDO_STATE_VALID_BIT) != 0u)) {
+            float cur_e = unpackHalf2x16(cur_e_hi).y;
+            float prev_e = unpackHalf2x16(prev_state).y;
+            float max_e = max(cur_e, prev_e);
+            bool is_l14 = block_index < pc.hysteresis_block_end;
+            float ethr = is_l14 ? RDO_HYST_ENERGY_REL_THRESH : RDO_HYST_L0_ENERGY_REL_THRESH;
+            if (max_e > 0.0 && abs(cur_e - prev_e) <= max_e * ethr) {
+                use_hyst = true;
+                prev_q = prev_state & 0xfu;
+                coarsen_shift = is_l14 ? RDO_HYST_L14_COARSEN_SHIFT : RDO_HYST_L0_COARSEN_SHIFT;
+            }
+        }
+        if (lane == 0u) {
+            prev_rdo_state.state[block_index] = hyst_enable ? (cur_e_hi | RDO_STATE_VALID_BIT) : 0u;
+        }
+
         float cost_f = lane < 16u ? float(s_words[lane]) : float(w0);
         float dist_f = lane < 16u ? s_dist[lane] : 0.0;
         uint b = 0u;
@@ -205,6 +249,13 @@ void main() {
             uint b_secant = distortion_to_bucket(dist_f, cost_f, s_dist[0], float(w0));
             uint b_step = distortion_to_bucket(dist_f, cost_f, s_dist[lane - 1u], float(s_words[lane - 1u]));
             b = max(b_secant, min(b_step, b_secant + 3u));
+            if (use_hyst) {
+                if (lane > prev_q) {
+                    b += coarsen_shift;
+                } else {
+                    b = (b > RDO_HYST_REFINE_SHIFT) ? (b - RDO_HYST_REFINE_SHIFT) : 0u;
+                }
+            }
         }
         uint mono_bucket = inclusive_max_clustered16(b, lane);
 

@@ -60,7 +60,7 @@ use crate::quant::scale::{
     base_quant_code_with_profile, decode_quant, decode_quant_scale, modify_quant_code,
     quantize_code_word, QuantProfile,
 };
-use crate::rdo::{self, Block32Rate, RdoScratch};
+use crate::rdo::{self, Block32Rate, RdoScratch, RdoTemporalState};
 
 /// 完整帧字节预算扣除 sequence 头后，向下取整到 32 位字。
 #[inline]
@@ -277,6 +277,10 @@ struct CpuEncodeWorkspace {
     rates: Vec<Block32Rate>,
     /// RDO 求解跨帧复用缓冲（扁平操作表与输出截断档位数组）。
     rdo: RdoScratch,
+    /// RDO 时域滞回跨帧持久化状态（每 32x32 块 1 个 `u32`，与 GPU `prev_rdo_state` 逐位一致）。
+    rdo_temporal: RdoTemporalState,
+    /// 上一帧 CPU 路径使用的自适应 `QuantProfile`（跨档切换时重置时域滞回状态）。
+    last_quant_profile: Option<QuantProfile>,
     /// 本帧非空 32x32 块的打包元数据与扁平输出偏移列表（保留容量跨帧复用）。
     pack_metas: Vec<BlockPackMeta>,
     /// TDC 闭环参考小波金字塔（仅在启用 TDC 时更新，保存上一帧重建系数 `Ŵ_{t-1}`）。
@@ -312,6 +316,8 @@ impl CpuEncodeWorkspace {
             blocks: vec![CompactQuantBlock::default(); block_count * 16],
             rates: vec![Block32Rate::default(); block_count],
             rdo: RdoScratch::default(),
+            rdo_temporal: RdoTemporalState::new(block_count),
+            last_quant_profile: None,
             pack_metas: Vec::with_capacity(block_count),
             ref_waves,
             block_modes: vec![BLOCK_MODE_INTRA; block_count],
@@ -549,18 +555,34 @@ impl Encoder {
         Ok(())
     }
 
-    /// 把 sequence 计数器重置为 0（例如重新开始一路流），同时强制下一帧为全量关键帧。
+    /// 把 sequence 计数器重置为 0（例如重新开始一路流），同时强制下一帧为全量关键帧并清零 RDO 时域滞回状态。
     pub fn reset_sequence(&mut self) {
         self.sequence = 0;
         self.tdc_frame_idx = 0;
         self.force_keyframe = true;
         self.last_frame_tdc = false;
+        self.reset_rdo_temporal_state();
     }
 
-    /// 强制下一帧编码为全量关键帧（`code = 0`）并重置 TDC 参考缓存。
+    /// 强制下一帧编码为全量关键帧（`code = 0`）并重置 TDC 参考缓存与 RDO 时域滞回状态。
     pub fn force_keyframe(&mut self) {
         self.force_keyframe = true;
         self.tdc_frame_idx = 0;
+        self.reset_rdo_temporal_state();
+    }
+
+    /// 重置 CPU 与 GPU 侧跨帧 RDO 时域滞回状态。
+    fn reset_rdo_temporal_state(&mut self) {
+        if let Some(ws) = self.cpu.as_mut() {
+            ws.rdo_temporal.reset();
+            ws.last_quant_profile = None;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Ok(mut guard) = self.gpu.lock() {
+            if let Some(gpu) = guard.as_mut() {
+                gpu.reset_rdo_hysteresis();
+            }
+        }
     }
 
     /// 动态开关 TDC；状态变化时自动在下一帧插入全量关键帧。
@@ -1836,9 +1858,15 @@ fn prepare_pack_metas_with_ws(
     ws: &mut CpuEncodeWorkspace,
     target_bytes: usize,
     is_tdc_frame: bool,
+    quant_profile: QuantProfile,
 ) -> usize {
     let block_count = geometry.block_count as usize;
     debug_assert_eq!(ws.blocks.len(), block_count * 16);
+
+    if ws.last_quant_profile != Some(quant_profile) {
+        ws.rdo_temporal.reset();
+        ws.last_quant_profile = Some(quant_profile);
+    }
 
     // 按 32x32 块粒度并行聚合 16 个 8x8 子块的 RD 率点；TDC 帧的 SKIP/CLEAR 块不参与 RDO。
     let modes = ws.block_modes.as_slice();
@@ -1864,10 +1892,13 @@ fn prepare_pack_metas_with_ws(
         0
     };
     let target_words = (payload_budget_words(target_bytes) as u64).saturating_sub(clear_words);
-    let (quant, _, _, _) = rdo::resolve_with_scratch(
+    let (quant, _, _, _) = rdo::resolve_with_scratch_temporal(
         &ws.rates,
         geometry.block_index_shamt,
         target_words,
+        geometry.level1_end,
+        Some(&mut ws.rdo_temporal),
+        !is_tdc_frame,
         &mut ws.rdo,
     );
 
@@ -2139,7 +2170,7 @@ fn pack_frame_with_ws(
     is_tdc_frame: bool,
     quant_profile: QuantProfile,
 ) -> Result<EncodedFrame> {
-    let _ = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame);
+    let _ = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame, quant_profile);
     let blocks_slice = ws.blocks.as_slice();
     let metas = ws.pack_metas.as_slice();
     let use_avx2 = has_avx2();
@@ -2214,7 +2245,8 @@ fn pack_bitstream_with_ws(
     quant_profile: QuantProfile,
     out: &mut Vec<u8>,
 ) -> Result<SequenceHeader> {
-    let payload_bytes = prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame);
+    let payload_bytes =
+        prepare_pack_metas_with_ws(geometry, ws, target_bytes, is_tdc_frame, quant_profile);
     let total_blocks = ws.pack_metas.len() as u32;
     let sequence_header = SequenceHeader::with_tdc(info, sequence, total_blocks, is_tdc_frame);
 

@@ -88,6 +88,7 @@ layout(std430, binding = 7) readonly buffer SlotStatsBuf { SlotStats stats[]; } 
 layout(std430, binding = 8) readonly buffer BaseCodes { uint codes[]; } base_codes;
 layout(std430, binding = 9) readonly buffer BlockModes { uint modes[]; } block_modes;
 layout(std430, binding = 10) buffer PrevNonzero { uint nz[]; } prev_nonzero;
+layout(std430, binding = 11) buffer PrevRdoState { uint state[]; } prev_rdo_state;
 
 // 每块 1024 bit 的符号位暂存区（4 块 × 32 字 = 512 B；每 32x32 块最多 1024 个系数符号位）。
 shared uint sign_bank[4][32];
@@ -336,10 +337,17 @@ void main() {
         meta.meta[block_index] = BlockMeta(base, words);
         if (is_tdc_frame == 0u) {
             prev_nonzero.nz[block_index] = (words != 0u) ? 1u : 0u;
-        } else if (emit_clear) {
-            prev_nonzero.nz[block_index] = 0u;
-        } else if (words != 0u) {
-            prev_nonzero.nz[block_index] = 1u;
+            uint st = prev_rdo_state.state[block_index];
+            if ((st & 0x10u) != 0u) {
+                prev_rdo_state.state[block_index] = (st & ~0xfu) | (q & 0xfu);
+            }
+        } else {
+            prev_rdo_state.state[block_index] = 0u;
+            if (emit_clear) {
+                prev_nonzero.nz[block_index] = 0u;
+            } else if (words != 0u) {
+                prev_nonzero.nz[block_index] = 1u;
+            }
         }
     }
     // 整块为空时不占码流空间；但后面的 barrier 必须由所有线程执行，

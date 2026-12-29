@@ -114,6 +114,9 @@ pub struct Geometry {
     pub blocks32: Vec<Block32Layout>,
     /// 最粗层级（level 4）结束后的块数量，用于 partial decode 判定。
     pub level4_end: u32,
+    /// L1–L4 层级结束后的块数量（`0..level1_end` 为 L1–L4，`level1_end..block_count` 为 L0），
+    /// 用于 RDO 时域滞回精确筛选中低频与次高频块。
+    pub level1_end: u32,
     /// 32x32 块总数。
     pub block_count: u32,
     /// RDO 每个子区的块槽位数（2 的幂）。
@@ -193,6 +196,7 @@ impl Geometry {
         let mut bands = Vec::new();
         let mut blocks32 = Vec::new();
         let mut level4_end = 0u32;
+        let mut level1_end = 0u32;
 
         // 严格按 v1 规范顺序：层级从 4 到 0，分量 0..2，频带 0/1..3。
         for level in (0..DECOMPOSITION_LEVELS).rev() {
@@ -251,6 +255,10 @@ impl Geometry {
                 if level == DECOMPOSITION_LEVELS - 1 {
                     level4_end = blocks32.len() as u32;
                 }
+                // L1 遍历完所有分量后，记录 L1–L4 的统一结束位置。
+                if level == 1 {
+                    level1_end = blocks32.len() as u32;
+                }
             }
         }
 
@@ -275,6 +283,7 @@ impl Geometry {
             bands,
             blocks32,
             level4_end,
+            level1_end,
             block_count,
             block_count_per_subdivision: per_subdivision,
             block_index_shamt,

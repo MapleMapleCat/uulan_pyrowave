@@ -164,6 +164,8 @@ pub struct GpuEncoder {
     quant: VkBuf,
     block_modes: VkBuf,
     prev_nonzero: VkBuf,
+    prev_rdo_state: VkBuf,
+    reset_hysteresis: bool,
     contexts: [EncodeContext; FRAME_CONTEXTS],
     active_context: usize,
     next_tdc: GpuTdcFrame,
@@ -269,6 +271,7 @@ impl GpuEncoder {
         let quant = VkBuf::new(ctx.clone(), block_count as u64 * 4, ssbo_rw, false)?;
         let block_modes = VkBuf::new(ctx.clone(), block_count as u64 * 4, ssbo_rw, false)?;
         let prev_nonzero = VkBuf::new(ctx.clone(), block_count as u64 * 4, ssbo_rw, false)?;
+        let prev_rdo_state = VkBuf::new(ctx.clone(), block_count as u64 * 4, ssbo_rw, false)?;
 
         let bitstream_capacity = (block_count * 2560).max(1 << 20);
         let band_count = geometry.bands.len() as u32;
@@ -294,7 +297,7 @@ impl GpuEncoder {
                 .descriptor_count(total_sets + 16),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(total_sets * 13 + 32),
+                .descriptor_count(total_sets * 14 + 32),
         ];
         let desc_pool = unsafe {
             device.create_descriptor_pool(
@@ -453,12 +456,13 @@ impl GpuEncoder {
             first_quant = false;
         }
 
-        // RDO 3 阶段
+        // RDO 3 阶段（20 B push constants：含 L1–L4 时域滞回块上界 `level1_end`）
         let mut rdo_pc = [0u32; 16];
         rdo_pc[0] = block_count as u32;
         rdo_pc[1] = geometry.block_index_shamt;
         rdo_pc[2] = geometry.block_count_per_subdivision;
         rdo_pc[3] = geometry.blocks_aligned;
+        rdo_pc[4] = geometry.level1_end;
         static_ops.push(StaticOp {
             kind: OpKind::RdoAnalyze,
             layout: rdo_pl,
@@ -466,7 +470,7 @@ impl GpuEncoder {
             slot: OpSlot::Rdo,
             groups: [block_count as u32, 1, 1],
             push_constants: rdo_pc,
-            push_bytes: 16,
+            push_bytes: 20,
             barrier_before: true,
             wait_transfer_before: false,
             timestamp: 0,
@@ -490,7 +494,7 @@ impl GpuEncoder {
             slot: OpSlot::Rdo,
             groups: [2048, 1, 1],
             push_constants: rdo_pc,
-            push_bytes: 16,
+            push_bytes: 20,
             barrier_before: true,
             wait_transfer_before: false,
             timestamp: 0,
@@ -811,6 +815,8 @@ impl GpuEncoder {
                     &consumed,
                     &consumed,
                     &block_modes,
+                    &prev_nonzero,
+                    &prev_rdo_state,
                 ],
             );
 
@@ -832,6 +838,7 @@ impl GpuEncoder {
                     &prev_nonzero,
                     &pack_params,
                     &slot_stats,
+                    &prev_rdo_state,
                 ],
             );
 
@@ -952,6 +959,7 @@ impl GpuEncoder {
                 dev.cmd_fill_buffer(cmd, slot_stats.buffer, 0, slot_stats.size, 0);
                 dev.cmd_fill_buffer(cmd, block_modes.buffer, 0, block_modes.size, 0);
                 dev.cmd_fill_buffer(cmd, prev_nonzero.buffer, 0, prev_nonzero.size, 0);
+                dev.cmd_fill_buffer(cmd, prev_rdo_state.buffer, 0, prev_rdo_state.size, 0);
                 for c in &contexts {
                     dev.cmd_fill_buffer(
                         cmd,
@@ -989,6 +997,8 @@ impl GpuEncoder {
             quant,
             block_modes,
             prev_nonzero,
+            prev_rdo_state,
+            reset_hysteresis: true,
             contexts,
             active_context: 0,
             next_tdc: GpuTdcFrame::default(),
@@ -1696,7 +1706,12 @@ impl GpuEncoder {
             c.recorded_mode = None;
         }
         self.quant_profile = profile;
+        self.reset_hysteresis = true;
         Ok(())
+    }
+
+    pub fn reset_rdo_hysteresis(&mut self) {
+        self.reset_hysteresis = true;
     }
 
     fn prepare_and_submit(
@@ -1710,6 +1725,12 @@ impl GpuEncoder {
     ) -> Result<()> {
         self.apply_quant_profile_for_budget(target_words)?;
         let tdc = self.next_tdc;
+        let hyst_flags = if !tdc.is_tdc {
+            1u32 | if self.reset_hysteresis { 2u32 } else { 0u32 }
+        } else {
+            0u32
+        };
+        self.reset_hysteresis = false;
         let cap_words = (self.bitstream_capacity / 4) as u32;
         self.contexts[idx].pack_params_upload.write_slice(
             0,
@@ -1722,7 +1743,7 @@ impl GpuEncoder {
         );
         self.contexts[idx]
             .rdo_params_upload
-            .write_slice(0, &[target_words]);
+            .write_slice(0, &[target_words, hyst_flags, 0, 0]);
         self.contexts[idx].tdc_params_upload.write_slice(
             0,
             &[

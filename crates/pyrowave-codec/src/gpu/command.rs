@@ -59,11 +59,11 @@ impl Workspace {
     pub(crate) fn new(ctx: Arc<GpuContext>, set_count: u32) -> Result<Self> {
         let device = ctx.device();
         let count = set_count.max(1);
-        // 按工作区各类描述符集的最大需求留足余量，避免按布局分别建池。
+        // 按工作区各类描述符集的最大需求留足余量（wide_set_layout 含 12 个 SSBO），避免按布局分别建池。
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(count * 9),
+                .descriptor_count(count * 12),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(count * 2),
