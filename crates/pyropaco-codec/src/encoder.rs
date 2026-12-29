@@ -669,6 +669,18 @@ impl Encoder {
                     band.band,
                     geometry.info.chroma,
                 ) * (1.0 / 256.0);
+                let perceptual =
+                    csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+                let spatial_mults = csf::compute_block32_spatial_multipliers(
+                    &plane.data,
+                    plane.width,
+                    plane.height,
+                    layout.x,
+                    layout.y,
+                    layout.width_8,
+                    layout.height_8,
+                    perceptual,
+                );
 
                 let use_tdc = if is_tdc_frame {
                     let in_refresh = bi >= refresh_start && bi < refresh_end;
@@ -728,7 +740,12 @@ impl Encoder {
                                     .copy_from_slice(&plane.data[row..row + max_lx]);
                             }
                         }
-                        quantize_block_into(&coeffs, quant_res, rdo_scale, &mut slots[slot]);
+                        quantize_block_into(
+                            &coeffs,
+                            quant_res,
+                            rdo_scale * spatial_mults[slot],
+                            &mut slots[slot],
+                        );
                         if slots[slot].code_word != 0 {
                             any_active = true;
                         }

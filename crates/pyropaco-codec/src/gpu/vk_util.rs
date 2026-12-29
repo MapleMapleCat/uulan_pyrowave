@@ -1215,7 +1215,7 @@ impl PacoShared {
                 vk::DescriptorType::STORAGE_BUFFER,
             ],
         )?;
-        let quant_pl = create_pipeline_layout(device, quant_dsl, 48)?;
+        let quant_pl = create_pipeline_layout(device, quant_dsl, 64)?;
 
         let rdo_dsl = create_set_layout(device, &[vk::DescriptorType::STORAGE_BUFFER; 10])?;
         let rdo_pl = create_pipeline_layout(device, rdo_dsl, 16)?;

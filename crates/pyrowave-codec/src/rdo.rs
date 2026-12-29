@@ -235,6 +235,12 @@ fn make_monotonic(buckets: &mut [u32; 16]) {
     }
 }
 
+/// 单步边际斜率相对原点割线桶号的最大上浮档位（每桶约 1.5 dB，+3 桶约 4.5 dB）。
+///
+/// 防止低幅密集纹理块在最后一步整块清零（免除 64-bit 块头 + 24-bit×N 槽头）时被原点平均斜率掩盖真实代价，
+/// 同时以 `+3` 桶封顶避免极小高频块越级抢占中低频主干预算。
+const RDO_STEP_BUCKET_CAP: u32 = 3;
+
 /// 计算单个 32x32 块的 16 个单调化桶号，并返回总可节省字数。
 #[allow(clippy::needless_range_loop)]
 fn bucket_table(rate: &Block32Rate) -> ([u32; 16], u32) {
@@ -243,12 +249,19 @@ fn bucket_table(rate: &Block32Rate) -> ([u32; 16], u32) {
     let base_cost = rate.words[0] as f32;
     let mut buckets = [0u32; 16];
     for q in 1..16 {
-        buckets[q] = distortion_to_bucket(
+        let b_secant = distortion_to_bucket(
             rate.distortion[q],
             rate.words[q] as f32,
             base_distortion,
             base_cost,
         );
+        let b_step = distortion_to_bucket(
+            rate.distortion[q],
+            rate.words[q] as f32,
+            rate.distortion[q - 1],
+            rate.words[q - 1] as f32,
+        );
+        buckets[q] = b_secant.max(b_step.min(b_secant + RDO_STEP_BUCKET_CAP));
     }
     // 强制严格单调并夹紧至 [0, 127]，保证 q 越大桶号越靠后。
     make_monotonic(&mut buckets);

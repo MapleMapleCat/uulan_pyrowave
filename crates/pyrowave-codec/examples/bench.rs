@@ -1,16 +1,17 @@
-//! PyroWave 编解码基准：CPU 与 Vulkan 后端的吞吐、码率和画质。
+//! PyroWave 编解码基准：面向局域网高带宽（60 fps、100–800 Mbps、1080p–4K 4:2:0/4:4:4）的
+//! CPU 与 Vulkan 后端吞吐、码率和画质测试。
 //!
 //! 运行方式（必须用 release，debug 数字没有参考价值）：
 //!
 //! ```text
 //! cargo run --release -p uulan-pyrowave --example bench
-//! cargo run --release -p uulan-pyrowave --example bench -- --frames 40
-//! PYROWAVE_ACCEL=cpu    cargo run --release ... --example bench
-//! PYROWAVE_ACCEL=vulkan cargo run --release ... --example bench
+//! cargo run --release -p uulan-pyrowave --example bench -- --frames 20
+//! PYROWAVE_ACCEL=cpu    cargo run --release -p uulan-pyrowave --example bench
+//! PYROWAVE_ACCEL=vulkan cargo run --release -p uulan-pyrowave --example bench
 //! ```
 //!
-//! 默认 `auto`：有 Vulkan 就用 GPU。输出包含码率扫描、线程扩展、分辨率
-//! 扩展、内容敏感度和 200 Mbps 上限五组数据。
+//! 默认 `auto`：有 Vulkan 就用 GPU。输出包含 4K 高码率扫描、线程扩展、分辨率扩展、
+//! 4K 4:4:4 内容敏感度和 800 Mbps 质量上限五组数据。
 
 use std::sync::Arc;
 use std::sync::Once;
@@ -75,8 +76,8 @@ impl Timing {
 /// 一组基准的汇总结果。
 struct CaseResult {
     label: String,
-    target_kbps: f64,
-    actual_kbps: f64,
+    target_mbps: f64,
+    actual_mbps: f64,
     psnr_y: f64,
     enc: Timing,
     dec: Timing,
@@ -229,14 +230,14 @@ fn luma_psnr(original: &Plane, decoded: &Plane) -> f64 {
 fn run_case(
     label: &str,
     info: VideoInfo,
-    target_kbps: f64,
+    target_mbps: f64,
     fps: f64,
     frames: usize,
     threads: usize,
     content: Content,
 ) -> CaseResult {
     // 目标字节数按输出帧率折算；编码器把 sequence 头也算进预算。
-    let target_bytes = (target_kbps * 1000.0 / 8.0 / fps).round() as usize;
+    let target_bytes = (target_mbps * 1_000_000.0 / 8.0 / fps).round() as usize;
     let pool = Arc::new(
         ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -324,8 +325,8 @@ fn run_case(
     let mean_frame_bytes = total_bytes as f64 / frames as f64;
     CaseResult {
         label: label.to_string(),
-        target_kbps,
-        actual_kbps: mean_frame_bytes * 8.0 * fps / 1000.0,
+        target_mbps,
+        actual_mbps: mean_frame_bytes * 8.0 * fps / 1_000_000.0,
         psnr_y: psnr_sum / frames as f64,
         enc,
         dec,
@@ -337,22 +338,22 @@ fn run_case(
 fn print_header(title: &str) {
     println!("\n{title}");
     println!(
-        "{:<14} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>7}",
+        "{:<14} {:>9} {:>9} {:>8} {:>9} {:>9} {:>9} {:>9} {:>7}",
         "case", "target", "actual", "Y-PSNR", "enc p50", "enc fps", "dec p50", "dec fps", "blocks"
     );
     println!(
-        "{:<14} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>7}",
-        "", "kbps", "kbps", "dB", "ms", "", "ms", "", ""
+        "{:<14} {:>9} {:>9} {:>8} {:>9} {:>9} {:>9} {:>9} {:>7}",
+        "", "Mbps", "Mbps", "dB", "ms", "", "ms", "", ""
     );
 }
 
 /// 打印一行结果。
 fn print_row(result: &CaseResult) {
     println!(
-        "{:<14} {:>10.0} {:>10.0} {:>8.2} {:>9.2} {:>9.1} {:>9.2} {:>9.1} {:>7.1}",
+        "{:<14} {:>9.1} {:>9.1} {:>8.2} {:>9.2} {:>9.1} {:>9.2} {:>9.1} {:>7.1}",
         result.label,
-        result.target_kbps,
-        result.actual_kbps,
+        result.target_mbps,
+        result.actual_mbps,
         result.psnr_y,
         result.enc.median(),
         result.enc.fps(),
@@ -397,24 +398,24 @@ fn main() {
         println!("警告：当前是 debug 构建，耗时数字没有参考价值。");
     }
 
-    // 1. 1080p30 码率扫描：目标码率只决定每帧字节预算。
-    print_header("[1] 1920x1080 @30fps, bitrate sweep, all threads");
-    for kbps in [2_000.0, 4_000.0, 8_000.0, 16_000.0] {
-        let info = VideoInfo::new(1920, 1080, ChromaSubsampling::Chroma420);
+    // 1. 4K60 4:2:0 内网高码率扫描（200–800 Mbps ≈ 0.4–1.6 bpp）。
+    print_header("[1] 3840x2160 @60fps (4:2:0), LAN bitrate sweep, all threads");
+    for mbps in [200.0, 400.0, 600.0, 800.0] {
+        let info = VideoInfo::new(3840, 2160, ChromaSubsampling::Chroma420);
         let result = run_case(
-            &format!("1080p {:.0}M", kbps / 1000.0),
+            &format!("4K {mbps:.0}M"),
             info,
-            kbps,
-            30.0,
-            frames,
+            mbps,
+            60.0,
+            frames.min(12),
             logical,
             Content::Natural,
         );
         print_row(&result);
     }
 
-    // 2. 固定目标码率，观察 Rayon 线程扩展。
-    print_header("[2] 1920x1080 @30fps, 8 Mbps, thread scaling");
+    // 2. 1080p60 200 Mbps（约 1.6 bpp），观察 Rayon 线程扩展。
+    print_header("[2] 1920x1080 @60fps (4:2:0), 200 Mbps, thread scaling");
     let mut thread_counts = vec![1usize, 2, 4, 8];
     if logical > 8 {
         thread_counts.push(logical);
@@ -424,8 +425,8 @@ fn main() {
         let result = run_case(
             &format!("{threads} thread{}", if threads == 1 { "" } else { "s" }),
             info,
-            8_000.0,
-            30.0,
+            200.0,
+            60.0,
             frames.min(12),
             threads,
             Content::Natural,
@@ -433,15 +434,15 @@ fn main() {
         print_row(&result);
     }
 
-    // 3. 固定码率与线程数，观察分辨率对吞吐的影响。
-    print_header("[3] 8 Mbps @30fps, resolution scaling, all threads");
-    for (w, h) in [(640, 360), (1280, 720), (1920, 1080), (2560, 1440)] {
+    // 3. 400 Mbps @60fps，观察主流桌面分辨率（1080p / 1440p / 4K）吞吐扩展。
+    print_header("[3] 400 Mbps @60fps (4:2:0), resolution scaling, all threads");
+    for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
         let info = VideoInfo::new(w, h, ChromaSubsampling::Chroma420);
         let result = run_case(
             &format!("{w}x{h}"),
             info,
-            8_000.0,
-            30.0,
+            400.0,
+            60.0,
             frames.min(12),
             logical,
             Content::Natural,
@@ -449,49 +450,42 @@ fn main() {
         print_row(&result);
     }
 
-    // 4. 高细节内容在同样预算下的质量，作为码率受限的对照。
-    print_header("[4] 1920x1080 @30fps, 8 Mbps, content sensitivity");
-    let info = VideoInfo::new(1920, 1080, ChromaSubsampling::Chroma420);
-    let natural = run_case(
-        "natural",
-        info,
-        8_000.0,
-        30.0,
-        frames.min(12),
-        logical,
-        Content::Natural,
-    );
-    print_row(&natural);
-    let screen = run_case(
-        "screen",
-        info,
-        8_000.0,
-        30.0,
-        frames.min(12),
-        logical,
-        Content::Screen,
-    );
-    print_row(&screen);
-    let noisy = run_case(
-        "noise 0.10",
-        info,
-        8_000.0,
-        30.0,
-        frames.min(12),
-        logical,
-        Content::Noise(0.10),
-    );
-    print_row(&noisy);
-
-    // 5. 200 Mbps 目标：码率远超 q=0 质量上限时，观察真实上限与吞吐。
-    print_header("[5] 1920x1080 @30fps, 200 Mbps target, quality ceiling");
+    // 4. 4K60 4:4:4 @ 400 Mbps，不同桌面/视频内容在典型内网高码率下的画质与速度。
+    print_header("[4] 3840x2160 @60fps (4:4:4), 400 Mbps, content sensitivity");
+    let info444 = VideoInfo::new(3840, 2160, ChromaSubsampling::Chroma444);
     for (label, content) in [
         ("natural", Content::Natural),
         ("screen", Content::Screen),
         ("noise 0.10", Content::Noise(0.10)),
     ] {
-        let info = VideoInfo::new(1920, 1080, ChromaSubsampling::Chroma420);
-        let result = run_case(label, info, 200_000.0, 30.0, frames, logical, content);
+        let result = run_case(
+            label,
+            info444,
+            400.0,
+            60.0,
+            frames.min(12),
+            logical,
+            content,
+        );
+        print_row(&result);
+    }
+
+    // 5. 4K60 4:4:4 @ 800 Mbps：观察高带宽上限下的画质天花板与吞吐。
+    print_header("[5] 3840x2160 @60fps (4:4:4), 800 Mbps target, quality ceiling");
+    for (label, content) in [
+        ("natural", Content::Natural),
+        ("screen", Content::Screen),
+        ("noise 0.10", Content::Noise(0.10)),
+    ] {
+        let result = run_case(
+            label,
+            info444,
+            800.0,
+            60.0,
+            frames.min(12),
+            logical,
+            content,
+        );
         print_row(&result);
     }
 }

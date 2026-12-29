@@ -90,6 +90,15 @@ layout(std430, binding = 7) readonly buffer TdcParams {
 shared float s_intra_e[16];
 shared float s_diff_e[16];
 shared uint s_any_active;
+// 空间自适应感知加权：存放 32x32 块内 16 个 8x8 槽位的截尾归一化 L1 活动度（越界槽为 -1.0）。
+shared float s_slot_act[16];
+
+const float EDGE_PEAK_MIN = 12.0;
+const float BG_FLAT_THRESH = 2.5;
+const float CREST_MIN = 3.5;
+const float CREST_SCALE = 4.0;
+const float SPATIAL_MULT_MIN = 0.25;
+const float SPATIAL_MULT_MAX = 4.0;
 
 layout(push_constant) uniform Registers {
     uint bw;               // 子带像素宽
@@ -101,6 +110,10 @@ layout(push_constant) uniform Registers {
     float quant_resolution;// 频带基础量化分辨率（即基础量化步长的倒数 1/base_quant）
     float rdo_scale;       // 子带能量/视觉权重（将量化平方误差折算为全局可比失真）
     vec2 inv_res;          // 1.0 / vec2(bw, bh)
+    float norm_scale;      // 源系数归一化尺度（Fp32 基础步长倒数；0 表示关闭空间感知加权）
+    float mask_min;        // 强纹理对比度掩蔽下限（L1=0.35，其余 1.0）
+    float mask_thresh;     // 强纹理活动度半衰阈值（8.0）
+    float edge_boost;      // 孤立锐边消振铃提权上限（L0=2.5，L1=1.5）
 } pc;
 
 // 8-lane 确定性二叉树浮点归约：((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))，与 CPU `block.rs` 顺序一致。
@@ -135,6 +148,30 @@ void main() {
     bool use_tdc = false;
     vec4 v0;
     vec4 v1;
+
+    // 1.5) 空间自适应感知统计（仅亮度 Y L0/L1 细节带启用；始终基于源系数 w 而非帧差 d）：
+    //      与 CPU `csf::compute_block32_spatial_multipliers` 严格逐 ULP 对齐。
+    bool use_perceptual = pc.norm_scale > 0.0;
+    float a_trim = 0.0;
+    float a_sub_min = 0.0;
+    float slot_max_w = 0.0;
+    if (use_perceptual) {
+        vec4 nw0 = in_range ? abs(w0) * pc.norm_scale : vec4(0.0);
+        vec4 nw1 = in_range ? abs(w1) * pc.norm_scale : vec4(0.0);
+        float sub_l1 = (((nw0.x + nw0.y) + (nw0.z + nw0.w)) + ((nw1.x + nw1.y) + (nw1.z + nw1.w)));
+        vec4 nm4 = max(nw0, nw1);
+        vec2 nm2 = max(nm4.xy, nm4.zw);
+        float sub_max_w = max(nm2.x, nm2.y);
+        float slot_l1 = cluster_add8f(sub_l1);
+        float slot_max_sub_l1 = subgroupClusteredMax(sub_l1, SUB);
+        float slot_min_sub_l1 = subgroupClusteredMin(sub_l1, SUB);
+        slot_max_w = subgroupClusteredMax(sub_max_w, SUB);
+        a_trim = max(slot_l1 - slot_max_sub_l1, 0.0) * (1.0 / 56.0);
+        a_sub_min = slot_min_sub_l1 * 0.125;
+        if (sub == 0u) {
+            s_slot_act[slot] = in_range ? a_trim : -1.0;
+        }
+    }
 
     if (is_tdc_frame) {
         vec4 r0 = textureGatherOffset(uRefBand, uv, ivec2(1, 1)).wxzy;
@@ -175,8 +212,42 @@ void main() {
         if (lid == 0u) {
             block_modes.modes[block_index] = 0u;
         }
+        if (use_perceptual) {
+            barrier();
+        }
         v0 = w0 * pc.quant_resolution;
         v1 = w1 * pc.quant_resolution;
+    }
+
+    float spatial_mult = 1.0;
+    if (use_perceptual) {
+        uint sx = slot & 3u;
+        uint sy = slot >> 2u;
+        float nbr_sum = 0.0;
+        float nbr_cnt = 0.0;
+        float nbr_min = 1e20;
+        if (sx > 0u) { float a = s_slot_act[slot - 1u]; if (a >= 0.0) { nbr_sum += a; nbr_cnt += 1.0; nbr_min = min(nbr_min, a); } }
+        if (sx < 3u) { float a = s_slot_act[slot + 1u]; if (a >= 0.0) { nbr_sum += a; nbr_cnt += 1.0; nbr_min = min(nbr_min, a); } }
+        if (sy > 0u) { float a = s_slot_act[slot - 4u]; if (a >= 0.0) { nbr_sum += a; nbr_cnt += 1.0; nbr_min = min(nbr_min, a); } }
+        if (sy < 3u) { float a = s_slot_act[slot + 4u]; if (a >= 0.0) { nbr_sum += a; nbr_cnt += 1.0; nbr_min = min(nbr_min, a); } }
+        float avg_nbr = nbr_cnt > 0.0 ? (nbr_sum / nbr_cnt) : a_trim;
+        float min_nbr = nbr_cnt > 0.0 ? nbr_min : a_trim;
+
+        float a_mask = min(a_trim, avg_nbr);
+        float r_m = a_mask / pc.mask_thresh;
+        float m_mask = pc.mask_min + (1.0 - pc.mask_min) / (1.0 + r_m * r_m);
+
+        float a_flat = min(a_sub_min, min_nbr);
+        float r_bg = a_flat / BG_FLAT_THRESH;
+        float g_flat = 1.0 / (1.0 + r_bg * r_bg);
+        float peak_excess = max(slot_max_w - EDGE_PEAK_MIN, 0.0);
+        float g_peak = peak_excess / (peak_excess + EDGE_PEAK_MIN);
+        float crest = slot_max_w / (a_trim + 1.0);
+        float crest_excess = max(crest - CREST_MIN, 0.0);
+        float g_sparse = crest_excess / (crest_excess + CREST_SCALE);
+        float m_edge = 1.0 + pc.edge_boost * g_flat * g_peak * g_sparse;
+
+        spatial_mult = clamp(m_mask * m_edge, SPATIAL_MULT_MIN, SPATIAL_MULT_MAX);
     }
 
     vec4 av0 = abs(v0);
@@ -303,7 +374,7 @@ void main() {
     //      打包为 fp16 写入 words[q] 高 16 位，低 16 位存 bit 成本（8*plane_bytes + sign_bits）。
     float overall = pc.quant_resolution * quant_scale;
     float inv_quant = overall > 0.0 ? 1.0 / overall : 0.0;
-    float factor = pc.rdo_scale * inv_quant * inv_quant;
+    float factor = (pc.rdo_scale * spatial_mult) * inv_quant * inv_quant;
 
     uint qmax = min(msb, 15u);
     for (uint q = 1u; q <= qmax; ++q) {

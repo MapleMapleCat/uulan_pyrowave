@@ -274,8 +274,8 @@ struct StaticOp {
     slot: OpSlot,
     /// `vkCmdDispatch` 的工作组三维网格尺寸 `[x, y, z]`。
     groups: [u32; 3],
-    /// 预打包的 Push Constants 原始 32 位字缓冲（最多 48 B）。
-    push_constants: [u32; 12],
+    /// 预打包的 Push Constants 原始 32 位字缓冲（最多 64 B）。
+    push_constants: [u32; 16],
     /// 实际需要通过 `vkCmdPushConstants` 推送的字节数（0 表示不推送）。
     push_bytes: u32,
     /// 是否在本条 dispatch 前插入 `COMPUTE_SHADER` 内存屏障以等待前序写操作完成。
@@ -620,7 +620,7 @@ impl GpuEncoder {
                 // [0..2] `resolution`（有效采样分辨率，首级为真实平面尺寸以配合镜像补边，后续级为对齐尺寸）
                 // [2..4] `inv_resolution`（归一化 UV 步长 `1.0 / resolution`）
                 // [4..6] `aligned_resolution`（输出对齐尺寸，每 WG 处理 32×32 → 16×16×4 子带）
-                let mut pc = [0u32; 12];
+                let mut pc = [0u32; 16];
                 pc[0] = res_w;
                 pc[1] = res_h;
                 pc[2] = (1.0f32 / res_w as f32).to_bits();
@@ -668,10 +668,12 @@ impl GpuEncoder {
                 geometry.info.chroma,
                 precision,
             ) * (1.0 / 256.0);
+            let perceptual =
+                csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
             let blocks_x32 = band.width.div_ceil(32);
             let blocks_y32 = band.height.div_ceil(32);
 
-            let mut pc = [0u32; 12];
+            let mut pc = [0u32; 16];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.blocks_x_8 as u32;
@@ -682,6 +684,10 @@ impl GpuEncoder {
             pc[7] = rdo_scale.to_bits();
             pc[8] = (1.0f32 / band.width as f32).to_bits();
             pc[9] = (1.0f32 / band.height as f32).to_bits();
+            pc[10] = perceptual.norm_scale.to_bits();
+            pc[11] = perceptual.mask_min.to_bits();
+            pc[12] = perceptual.mask_thresh.to_bits();
+            pc[13] = perceptual.edge_boost.to_bits();
 
             static_ops.push(StaticOp {
                 kind: PipelineKind::Quant,
@@ -690,7 +696,7 @@ impl GpuEncoder {
                 slot: OpSlot::Quant(band_idx),
                 groups: [blocks_x32 as u32, blocks_y32 as u32, 1],
                 push_constants: pc,
-                push_bytes: 40,
+                push_bytes: 56,
                 barrier_before: first_quant,
                 wait_transfer_before: first_quant,
                 timestamp: 0,
@@ -706,7 +712,7 @@ impl GpuEncoder {
         //      反求截断红线并用 `atomicMax` 写出每块最终 `quant`。
         //    `rdo_analyze`/`rdo_resolve` Push Constants（16 B）：
         //    [0] `block_count`、[1] `shamt`（subdivision 位移）、[2] `per_subdivision`、[3] `blocks_aligned`。
-        let mut rdo_pc = [0u32; 12];
+        let mut rdo_pc = [0u32; 16];
         rdo_pc[0] = block_count as u32;
         rdo_pc[1] = shamt;
         rdo_pc[2] = per_subdivision;
@@ -730,7 +736,7 @@ impl GpuEncoder {
             shared_set: vk::DescriptorSet::null(),
             slot: OpSlot::Rdo,
             groups: [1, 1, 1],
-            push_constants: [0; 12],
+            push_constants: [0; 16],
             push_bytes: 0,
             barrier_before: true,
             wait_transfer_before: false,
@@ -759,7 +765,7 @@ impl GpuEncoder {
             shared_set: vk::DescriptorSet::null(),
             slot: OpSlot::Pack,
             groups: [(block_count.div_ceil(4).max(1)) as u32, 1, 1],
-            push_constants: [0; 12],
+            push_constants: [0; 16],
             push_bytes: 0,
             barrier_before: true,
             wait_transfer_before: false,
@@ -773,7 +779,7 @@ impl GpuEncoder {
         for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
             let blocks_x_32 = band.width.div_ceil(32).max(1) as u32;
             let blocks_y_32 = band.height.div_ceil(32).max(1) as u32;
-            let mut pc = [0u32; 12];
+            let mut pc = [0u32; 16];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.block32_start;

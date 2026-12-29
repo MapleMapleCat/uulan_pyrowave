@@ -1452,6 +1452,7 @@ fn quantize_band_tdc_into(
     let rdo_scale =
         csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
             * (1.0 / 256.0);
+    let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
 
     let start = band.block32_start as usize;
     let count = band.block32_count as usize;
@@ -1471,6 +1472,18 @@ fn quantize_band_tdc_into(
             let in_refresh = bi >= refresh_start && bi < refresh_end;
             let bx0 = layout.x as usize * 32;
             let by0 = layout.y as usize * 32;
+
+            // 基于当前帧源小波系数 w（而非帧差 d = w - r）计算空间自适应感知乘子。
+            let spatial_mults = csf::compute_block32_spatial_multipliers(
+                pdata,
+                pw,
+                ph,
+                layout.x,
+                layout.y,
+                layout.width_8,
+                layout.height_8,
+                perceptual,
+            );
 
             // 1) 单遍 L2 能量门控：比较块内 Σ W² 与 Σ (W - Ref)²，决定本块走 TDC 还是 Intra。
             let use_tdc = if in_refresh {
@@ -1500,6 +1513,7 @@ fn quantize_band_tdc_into(
                     for sx in 0..layout.width_8 {
                         let x0 = (4 * layout.x + sx) as usize * 8;
                         let slot = (sy * 4 + sx) as usize;
+                        let slot_rdo_scale = rdo_scale * spatial_mults[slot];
                         let mut coeffs = [0.0f32; 64];
                         let max_ly = ph.saturating_sub(y0).min(8);
                         let max_lx = pw.saturating_sub(x0).min(8);
@@ -1513,7 +1527,7 @@ fn quantize_band_tdc_into(
                         quantize_block_compact_into(
                             &coeffs,
                             quant_resolution,
-                            rdo_scale,
+                            slot_rdo_scale,
                             use_avx2,
                             &mut slots[slot],
                         );
@@ -1534,6 +1548,7 @@ fn quantize_band_tdc_into(
                     for sx in 0..layout.width_8 {
                         let x0 = (4 * layout.x + sx) as usize * 8;
                         let slot = (sy * 4 + sx) as usize;
+                        let slot_rdo_scale = rdo_scale * spatial_mults[slot];
                         if y_in_bounds && x0 + 8 <= pw {
                             // SAFETY: y0 + 8 <= ph 且 x0 + 8 <= pw，连续 8 行每行 8 个 f32 均在界内。
                             unsafe {
@@ -1541,7 +1556,7 @@ fn quantize_band_tdc_into(
                                     pdata.as_ptr().add(y0 * pw + x0),
                                     pw,
                                     quant_resolution,
-                                    rdo_scale,
+                                    slot_rdo_scale,
                                     use_avx2,
                                     &mut slots[slot],
                                 );
@@ -1561,7 +1576,7 @@ fn quantize_band_tdc_into(
                             quantize_block_compact_into(
                                 &coeffs,
                                 quant_resolution,
-                                rdo_scale,
+                                slot_rdo_scale,
                                 use_avx2,
                                 &mut slots[slot],
                             );
@@ -1608,6 +1623,7 @@ fn quantize_band_into(
     let rdo_scale =
         csf::rdo_distortion_scale(band.level, band.component, band.band, geometry.info.chroma)
             * (1.0 / 256.0);
+    let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
 
     // 该子带在全局 blocks32 数组中的切片。
     let start = band.block32_start as usize;
@@ -1622,12 +1638,23 @@ fn quantize_band_into(
     out.par_chunks_mut(16)
         .zip(layouts.par_iter())
         .for_each(|(slots, layout)| {
+            let spatial_mults = csf::compute_block32_spatial_multipliers(
+                pdata,
+                pw,
+                ph,
+                layout.x,
+                layout.y,
+                layout.width_8,
+                layout.height_8,
+                perceptual,
+            );
             for sy in 0..layout.height_8 {
                 let y0 = (4 * layout.y + sy) as usize * 8;
                 let y_in_bounds = y0 + 8 <= ph;
                 for sx in 0..layout.width_8 {
                     let x0 = (4 * layout.x + sx) as usize * 8;
                     let slot = (sy * 4 + sx) as usize;
+                    let slot_rdo_scale = rdo_scale * spatial_mults[slot];
                     if y_in_bounds && x0 + 8 <= pw {
                         // 内部块零拷贝路径：直接从源平面加载 8 行到寄存器，空块零写回早退。
                         // SAFETY: y0 + 8 <= ph 且 x0 + 8 <= pw，连续 8 行每行 8 个 f32 均在界内。
@@ -1636,7 +1663,7 @@ fn quantize_band_into(
                                 pdata.as_ptr().add(y0 * pw + x0),
                                 pw,
                                 quant_resolution,
-                                rdo_scale,
+                                slot_rdo_scale,
                                 use_avx2,
                                 &mut slots[slot],
                             );
@@ -1657,7 +1684,7 @@ fn quantize_band_into(
                         quantize_block_compact_into(
                             &coeffs,
                             quant_resolution,
-                            rdo_scale,
+                            slot_rdo_scale,
                             use_avx2,
                             &mut slots[slot],
                         );

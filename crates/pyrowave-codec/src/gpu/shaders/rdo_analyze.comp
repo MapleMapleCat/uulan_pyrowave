@@ -200,9 +200,12 @@ void main() {
         uint lane = gl_SubgroupInvocationID;
         float cost_f = lane < 16u ? float(s_words[lane]) : float(w0);
         float dist_f = lane < 16u ? s_dist[lane] : 0.0;
-        uint b = (lane == 0u || lane >= 16u)
-            ? 0u
-            : distortion_to_bucket(dist_f, cost_f, s_dist[0], float(w0));
+        uint b = 0u;
+        if (lane > 0u && lane < 16u) {
+            uint b_secant = distortion_to_bucket(dist_f, cost_f, s_dist[0], float(w0));
+            uint b_step = distortion_to_bucket(dist_f, cost_f, s_dist[lane - 1u], float(s_words[lane - 1u]));
+            b = max(b_secant, min(b_step, b_secant + 3u));
+        }
         uint mono_bucket = inclusive_max_clustered16(b, lane);
 
         if (lane == 0u) {

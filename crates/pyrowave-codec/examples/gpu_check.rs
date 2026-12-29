@@ -167,6 +167,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             band_layout.band,
             geometry.info.chroma,
         ) * (1.0 / 256.0);
+        let perceptual = csf::PerceptualBandParams::for_band(
+            band_layout.level,
+            band_layout.component,
+            band_layout.band,
+        );
+        let spatial_mults = csf::compute_block32_spatial_multipliers(
+            &cpu_band.data,
+            cpu_band.width,
+            cpu_band.height,
+            layout.x,
+            layout.y,
+            layout.width_8,
+            layout.height_8,
+            perceptual,
+        );
         for sy in 0..4u32 {
             for sx in 0..4u32 {
                 if sx >= layout.width_8 || sy >= layout.height_8 {
@@ -181,8 +196,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cpu_band.get(x8 as usize * 8 + lx, y8 as usize * 8 + ly);
                     }
                 }
-                let reference = quantize_block(&coeffs, quant_resolution, rdo_scale);
-                let gpu = &gpu_blocks[global * 16 + (sy * 4 + sx) as usize];
+                let slot = (sy * 4 + sx) as usize;
+                let reference =
+                    quantize_block(&coeffs, quant_resolution, rdo_scale * spatial_mults[slot]);
+                let gpu = &gpu_blocks[global * 16 + slot];
                 checked += 1;
                 // GPU 不再保留幅值数组（位平面已前移到 payload 暂存区），
                 // 这里比较控制字与平面数。符号位不逐位比较：DWT 有 ~5e-7 的

@@ -83,7 +83,7 @@ struct StaticOp {
     shared_set: vk::DescriptorSet,
     slot: OpSlot,
     groups: [u32; 3],
-    push_constants: [u32; 12],
+    push_constants: [u32; 16],
     push_bytes: u32,
     barrier_before: bool,
     wait_transfer_before: bool,
@@ -360,7 +360,7 @@ impl GpuEncoder {
                         OpKind::Dwt(level_precision),
                     )
                 };
-                let mut pc = [0u32; 12];
+                let mut pc = [0u32; 16];
                 pc[0] = res_w;
                 pc[1] = res_h;
                 pc[2] = (1.0f32 / res_w as f32).to_bits();
@@ -403,9 +403,11 @@ impl GpuEncoder {
                 geometry.info.chroma,
                 precision,
             ) * (1.0 / 256.0);
+            let perceptual =
+                csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
             let bx32 = band.width.div_ceil(32);
             let by32 = band.height.div_ceil(32);
-            let mut pc = [0u32; 12];
+            let mut pc = [0u32; 16];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.blocks_x_8 as u32;
@@ -417,6 +419,10 @@ impl GpuEncoder {
             pc[8] = (1.0f32 / band.width as f32).to_bits();
             pc[9] = (1.0f32 / band.height as f32).to_bits();
             pc[10] = band.band as u32;
+            pc[11] = perceptual.norm_scale.to_bits();
+            pc[12] = perceptual.mask_min.to_bits();
+            pc[13] = perceptual.mask_thresh.to_bits();
+            pc[14] = perceptual.edge_boost.to_bits();
             static_ops.push(StaticOp {
                 kind: OpKind::Quant,
                 layout: quant_pl,
@@ -424,7 +430,7 @@ impl GpuEncoder {
                 slot: OpSlot::Quant(band_idx),
                 groups: [bx32 as u32, by32 as u32, 1],
                 push_constants: pc,
-                push_bytes: 44,
+                push_bytes: 60,
                 barrier_before: first_quant,
                 wait_transfer_before: first_quant,
                 timestamp: 0,
@@ -433,7 +439,7 @@ impl GpuEncoder {
         }
 
         // RDO 3 阶段
-        let mut rdo_pc = [0u32; 12];
+        let mut rdo_pc = [0u32; 16];
         rdo_pc[0] = block_count as u32;
         rdo_pc[1] = geometry.block_index_shamt;
         rdo_pc[2] = geometry.block_count_per_subdivision;
@@ -456,7 +462,7 @@ impl GpuEncoder {
             shared_set: vk::DescriptorSet::null(),
             slot: OpSlot::Rdo,
             groups: [1, 1, 1],
-            push_constants: [0; 12],
+            push_constants: [0; 16],
             push_bytes: 0,
             barrier_before: true,
             wait_transfer_before: false,
@@ -482,7 +488,7 @@ impl GpuEncoder {
             shared_set: vk::DescriptorSet::null(),
             slot: OpSlot::Pack,
             groups: [block_count.div_ceil(4).max(1) as u32, 1, 1],
-            push_constants: [0; 12],
+            push_constants: [0; 16],
             push_bytes: 0,
             barrier_before: true,
             wait_transfer_before: false,
@@ -494,7 +500,7 @@ impl GpuEncoder {
         for (band_idx, band) in geometry.bands.iter().enumerate().rev() {
             let bx32 = band.width.div_ceil(32).max(1) as u32;
             let by32 = band.height.div_ceil(32).max(1) as u32;
-            let mut pc = [0u32; 12];
+            let mut pc = [0u32; 16];
             pc[0] = band.width as u32;
             pc[1] = band.height as u32;
             pc[2] = band.block32_start;

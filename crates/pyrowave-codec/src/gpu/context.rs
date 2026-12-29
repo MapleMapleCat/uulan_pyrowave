@@ -300,7 +300,7 @@ pub struct GpuContext {
     pub(crate) dwt_pipeline_layout: vk::PipelineLayout,
     /// Quant 描述符集布局：binding 0 = combined image sampler，binding 1..=3 = storage buffer。
     pub(crate) quant_set_layout: vk::DescriptorSetLayout,
-    /// Quant 管线布局（绑定 `quant_set_layout` + 48 B push constant）。
+    /// Quant 管线布局（绑定 `quant_set_layout` + 64 B push constant）。
     pub(crate) quant_pipeline_layout: vk::PipelineLayout,
     /// Dequant 描述符集布局：binding 0..=1 = storage buffer，binding 2 = storage image。
     pub(crate) dequant_set_layout: vk::DescriptorSetLayout,
@@ -1993,7 +1993,7 @@ impl GpuContext {
             vk::DescriptorType::STORAGE_BUFFER,
         ])?;
         self.quant_pipeline_layout =
-            self.create_pipeline_layout(self.quant_set_layout, 48)?;
+            self.create_pipeline_layout(self.quant_set_layout, 64)?;
 
         // Dequant / UpdateRef: binding 0..=1 = storage buffer, binding 2 = storage image, binding 3 = frame_params + 32 B push constant
         self.dequant_set_layout = self.create_typed_set_layout(&[
