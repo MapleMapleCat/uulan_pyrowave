@@ -678,8 +678,12 @@ impl Encoder {
                     Precision::Fp32,
                     quant_profile,
                 ) * (1.0 / 256.0);
-                let perceptual =
-                    csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+                let perceptual = csf::PerceptualBandParams::for_band(
+                    band.level,
+                    band.component,
+                    band.band,
+                    geometry.info.chroma,
+                );
                 let spatial_mults = csf::compute_block32_spatial_multipliers(
                     &plane.data,
                     plane.width,

@@ -8,7 +8,7 @@ use uulan_pyrowave::geometry::{BandLayout, ComponentGeometry, Geometry};
 use uulan_pyrowave::gpu::{GpuContext, GpuEncoder};
 use uulan_pyrowave::quant::block::quantize_block_for_band;
 use uulan_pyrowave::quant::csf;
-use uulan_pyrowave::quant::scale::effective_quant_resolution;
+use uulan_pyrowave::quant::scale::{effective_quant_resolution_with_profile, QuantProfile};
 use uulan_pyrowave::{
     Acceleration, Decoder, DecoderOptions, Encoder, EncoderOptions, Precision,
 };
@@ -153,24 +153,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("max DWT coefficient error: {max_dwt_error:.3e}");
 
     // ---- 2. 量化块对比 ----
+    let quant_profile = QuantProfile::for_pyrowave_v1(&info, target_bytes);
     let mut mismatches = 0usize;
     let mut checked = 0usize;
     for global in 0..geometry.block_count as usize {
         let layout = &geometry.blocks32[global];
         let band_layout = &geometry.bands[layout.band as usize];
         let cpu_band = cpu_band(&cpu_waves[band_layout.component], band_layout);
-        let quant_resolution =
-            effective_quant_resolution(band_layout.level, band_layout.component, band_layout.band);
-        let rdo_scale = csf::rdo_distortion_scale(
+        let quant_resolution = effective_quant_resolution_with_profile(
+            band_layout.level,
+            band_layout.component,
+            band_layout.band,
+            encoder.precision(),
+            quant_profile,
+        );
+        let rdo_scale = csf::rdo_distortion_scale_with_profile(
             band_layout.level,
             band_layout.component,
             band_layout.band,
             geometry.info.chroma,
+            encoder.precision(),
+            quant_profile,
         ) * (1.0 / 256.0);
         let perceptual = csf::PerceptualBandParams::for_band(
             band_layout.level,
             band_layout.component,
             band_layout.band,
+            geometry.info.chroma,
         );
         let spatial_mults = csf::compute_block32_spatial_multipliers(
             &cpu_band.data,

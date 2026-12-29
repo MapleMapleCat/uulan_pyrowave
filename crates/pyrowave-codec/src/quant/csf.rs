@@ -8,8 +8,8 @@
 //!    每多分解一级，逆 DWT 对该层系数误差的空域幅度增益翻倍（+1 bit）；同层级内
 //!    LL 频带增益最高（+2 bit）、HL/LH 次之（+1 bit）、HH 最低（+0 bit）；色度分量（Cb/Cr）
 //!    再降 1 档（-1 bit）。
-//! 2. **Mannos–Sakrison CSF 频率感知权重**（[`rdo_distortion_scale_for_precision`]）：
-//!    以 96 DPI、1 米观看距离为基准，把子带中心归一化频率（低频 0.25、高频 0.75）
+//! 2. **平滑追踪时空 Mannos–Sakrison CSF 频率感知权重**（[`rdo_distortion_scale_for_precision`]）：
+//!    以 96 DPI、0.65 米桌面近距 + 平滑追踪工作点为基准，把子带中心归一化频率（低频 0.25、高频 0.75）
 //!    与分解层级映射为视角空间频率 `cpd`（cycles per degree），代入 CSF 响应曲线并结合
 //!    4:2:0 色度衰减因子，最后平方得到作用在 MSE 上的功率权重 `(csf * resolution)^2`。
 
@@ -24,14 +24,13 @@ use crate::quant::scale::QuantProfile;
 ///   额外放大，确保不同 `base_bits` 档位下的 RDO 失真量纲一致且避免 `f16` 60000 饱和；
 /// - `band`：`0 = LL`（+2 bit）、`1 = HL` / `2 = LH`（+1 bit）、`3 = HH`（+0 bit）；
 /// - `level`：绝对分解层级 `0..DECOMPOSITION_LEVELS`，每升高一级（更低频）+1 bit；
-/// - `component`：`0 = Y`（+0 bit）；非 0 色度在 `!profile.chroma_parity` 时 `-1 bit`，
-///   启用色度平权后与亮度同权（+0 bit）。
+/// - `component`：`0 = Y`（+0 bit），非 0 为色度 `Cb/Cr`（-1 bit）。
 pub fn noise_power_normalized_quant_resolution_with_profile(
     level: usize,
     component: usize,
     band: usize,
     precision: Precision,
-    profile: QuantProfile,
+    _profile: QuantProfile,
 ) -> f32 {
     let mut bits = match precision {
         Precision::Fp16 => 6i32,
@@ -45,8 +44,8 @@ pub fn noise_power_normalized_quant_resolution_with_profile(
     }
     // 每分解一级，低频能量与逆变换噪声幅度放大一倍（+1 bit）。
     bits += level as i32;
-    // 非平权模式下色度分量人眼敏感度低一档（-1 bit）；4:4:4 或高码率色度平权时取消。
-    if component != 0 && !profile.chroma_parity {
+    // 色度分量人眼敏感度低一档（-1 bit）。
+    if component != 0 {
         bits -= 1;
     }
     // 与量化器基础步长不同，这里保留完整 1 << bits 范围（参考实现只在实际量化步长处 clamp）。
@@ -79,7 +78,6 @@ pub fn noise_power_normalized_quant_resolution(level: usize, component: usize, b
 /// 计算指定精度与自适应量化档位下“逆 DWT 噪声增益 × 人眼 CSF”的综合感知权重。
 ///
 /// 返回值直接乘在系数域**平方误差**上，因此已是功率单位：`(csf * resolution)^2`。
-/// 当 `profile.relax_chroma_420_csf` 启用时，4:2:0 非最粗层级色度 CSF 衰减因子从 `0.6` 上调至 `0.85`。
 pub fn rdo_distortion_scale_with_profile(
     level: usize,
     component: usize,
@@ -92,12 +90,14 @@ pub fn rdo_distortion_scale_with_profile(
     let horiz_midpoint = if band & 1 != 0 { 0.75f32 } else { 0.25f32 };
     let vert_midpoint = if band & 2 != 0 { 0.75f32 } else { 0.25f32 };
 
-    // 参考实现的标准观看条件：96 DPI 屏幕、1 米观看距离。
+    // 桌面近距 + 运动目标平滑追踪（Smooth-Pursuit）工作点：96 DPI 屏幕、0.65 米有效观看距离。
+    // 相比 1.0 m 静态沙发观看，使 L0 HL/LH 与 L0 HH 的 RDO 失真权重分别提升约 5.05× 与 12.95×，
+    // L1 适度提升（1.36×–2.10×），L2+ 因 8 cpd 下限基本不变，阻止 RDO 在中低频接近无损时削光高频运动纹理。
     /// 假设显示器像素密度（dots per inch）。
     const DPI: f32 = 96.0;
-    /// 假设观看距离（米）。
-    const VIEWING_DISTANCE: f32 = 1.0;
-    /// 像素奈奎斯特频率对应的视角空间频率（cycles per degree，约 `0.5 * DPI * (1m / 0.0254) * (π / 180)`）。
+    /// 假设有效观看距离（米）。
+    const VIEWING_DISTANCE: f32 = 0.65;
+    /// 像素奈奎斯特频率对应的视角空间频率（cycles per degree，约 `0.5 * DPI * (VIEWING_DISTANCE / 0.0254) * (π / 180)`）。
     const CPD_NYQUIST: f32 = 0.34 * VIEWING_DISTANCE * DPI;
 
     // 按二维欧氏径向频率与分解层级衰减 2^(-level) 计算该子带中心空间频率（cpd）。
@@ -109,14 +109,10 @@ pub fn rdo_distortion_scale_with_profile(
     // Mannos–Sakrison 经典 CSF 响应曲线：CSF(f) = 2.6 * (0.0192 + 0.114*f) * exp(-(0.114*f)^1.1)。
     let mut csf = 2.6 * (0.0192 + 0.114 * cpd) * (-(0.114 * cpd).powf(1.1)).exp();
 
-    // 4:2:0 色度已在输入前下采样 2×，在非最粗层级降权 0.6（高码率放宽至 0.85）；最粗层级与 4:4:4 保持原权重。
+    // 4:2:0 色度已在输入前下采样 2×，在非最粗层级额外降权 0.6；最粗层级与 4:4:4 保持原权重。
     if component != 0 && level != DECOMPOSITION_LEVELS - 1 && chroma == ChromaSubsampling::Chroma420
     {
-        csf *= if profile.relax_chroma_420_csf {
-            0.85
-        } else {
-            0.6
-        };
+        csf *= 0.6;
     }
 
     // 逆 DWT 会按层级/子带放大低频误差，与 CSF 相乘后平方统一到功率（MSE）尺度。
@@ -170,9 +166,12 @@ pub const SPATIAL_MULT_MAX: f32 = 4.0;
 
 /// 单个子带的空间自适应感知加权参数（纯有理算术，CPU 与 GPU 共用）。
 ///
-/// 仅在亮度 `Y`（`component == 0`）的 `level 0..=1` 细节带（`HL/LH/HH`，即 `band != 0`）启用：
-/// - **L1 抗自掩蔽强纹理降权**：`mask_min = 0.35, mask_thresh = 8.0`（L0 与 L2+ 不降权，`mask_min = 1.0`）；
-/// - **L0/L1 平坦背景旁孤立锐边消振铃提权**：L0 `edge_boost = 2.5`，L1 `edge_boost = 1.5`。
+/// 在以下细节带（`HL/LH/HH`，即 `band != 0`）启用：
+/// - **亮度 `Y` `L0`**：不做纹理降权（`mask_min = 1.0`），孤立锐边消振铃提权 `edge_boost = 2.5`；
+/// - **亮度 `Y` `L1`**：抗自掩蔽强纹理降权（`mask_min = 0.35, mask_thresh = 8.0`），孤立锐边提权 `edge_boost = 1.5`；
+/// - **亮度 `Y` `L2`**：适度强纹理降权（`mask_min = 0.55, mask_thresh = 8.0`），孤立大边缘提权 `edge_boost = 1.0`，
+///   抑制运动大边缘周围 16–32 px 跨度的中频吉布斯振铃光晕（Mosquito Ringing）；
+/// - **4:4:4 色度 `Cb/Cr` `L0/L1`**：不做纹理降权（`mask_min = 1.0`），孤立彩色锐边提权 `edge_boost = 1.5`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PerceptualBandParams {
     /// 源系数幅值归一化系数（恒取 `Fp32` 噪声功率归一化分辨率，跨精度一致；`0.0` 表示关闭）。
@@ -186,20 +185,41 @@ pub struct PerceptualBandParams {
 }
 
 impl PerceptualBandParams {
-    /// 返回指定 `(level, component, band)` 的空间自适应感知参数。
-    pub fn for_band(level: usize, component: usize, band: usize) -> Self {
-        if component == 0 && band != 0 && level <= 1 {
+    /// 返回指定 `(level, component, band, chroma)` 的空间自适应感知参数。
+    pub fn for_band(
+        level: usize,
+        component: usize,
+        band: usize,
+        chroma: ChromaSubsampling,
+    ) -> Self {
+        if band == 0 {
+            return Self {
+                norm_scale: 0.0,
+                mask_min: 1.0,
+                mask_thresh: 8.0,
+                edge_boost: 0.0,
+            };
+        }
+        if component == 0 && level <= 2 {
             let norm_scale = noise_power_normalized_quant_resolution(level, component, band);
-            let (mask_min, edge_boost) = if level == 0 {
-                (1.0, 2.5)
-            } else {
-                (0.35, 1.5)
+            let (mask_min, edge_boost) = match level {
+                0 => (1.0, 2.5),
+                1 => (0.35, 1.5),
+                _ => (0.55, 1.0),
             };
             Self {
                 norm_scale,
                 mask_min,
                 mask_thresh: 8.0,
                 edge_boost,
+            }
+        } else if component != 0 && chroma == ChromaSubsampling::Chroma444 && level <= 1 {
+            let norm_scale = noise_power_normalized_quant_resolution(level, component, band);
+            Self {
+                norm_scale,
+                mask_min: 1.0,
+                mask_thresh: 8.0,
+                edge_boost: 1.5,
             }
         } else {
             Self {
@@ -408,76 +428,119 @@ mod tests {
     }
 
     #[test]
-    fn quant_profile_chroma_parity_and_420_csf_relaxation() {
-        let boosted_parity = QuantProfile {
-            base_bits_boost: 2,
-            chroma_parity: true,
-            relax_chroma_420_csf: true,
-        };
-        // 亮度噪声归一化锚定在 8-bit，不随 base_bits_boost 放大。
+    fn quant_profile_boost_preserves_rdo_noise_anchor_and_chroma_weights() {
+        let boosted = QuantProfile { base_bits_boost: 2 };
+        // 亮度与色度噪声归一化始终锚定在基准 8-bit / 色度 -1 bit，不随 base_bits_boost 放大。
         assert_eq!(
             noise_power_normalized_quant_resolution_with_profile(
                 4,
                 0,
                 0,
                 Precision::Fp32,
-                boosted_parity
+                boosted
             ),
             16384.0
         );
-        // 色度平权后与亮度分辨率一致。
         assert_eq!(
             noise_power_normalized_quant_resolution_with_profile(
                 4,
                 1,
                 0,
                 Precision::Fp32,
-                boosted_parity
+                boosted
             ),
-            16384.0
+            8192.0
         );
-        // 4:2:0 非最粗层色度：平权 (+4×) 叠加 CSF 从 0.6 放宽至 0.85 (*(0.85/0.6)^2)。
-        let legacy_l1_cb = rdo_distortion_scale_with_profile(
+        // 4:2:0 非最粗层色度保持 0.6 CSF 衰减（相对 4:4:4 功率比为 0.36）。
+        let l1_cb_420 = rdo_distortion_scale_with_profile(
             1,
             1,
             1,
             ChromaSubsampling::Chroma420,
             Precision::Fp32,
-            QuantProfile::LEGACY,
+            boosted,
         );
-        let relaxed_l1_cb = rdo_distortion_scale_with_profile(
+        let l1_cb_444 = rdo_distortion_scale_with_profile(
             1,
             1,
             1,
-            ChromaSubsampling::Chroma420,
+            ChromaSubsampling::Chroma444,
             Precision::Fp32,
-            boosted_parity,
+            boosted,
         );
-        let expected_ratio = 4.0 * (0.85f32 / 0.6f32).powi(2);
         assert!(
-            ((relaxed_l1_cb / legacy_l1_cb) - expected_ratio).abs() < 1e-4,
-            "ratio = {}, expected = {expected_ratio}",
-            relaxed_l1_cb / legacy_l1_cb
+            ((l1_cb_420 / l1_cb_444) - 0.36).abs() < 1e-5,
+            "ratio = {}",
+            l1_cb_420 / l1_cb_444
         );
     }
 
     #[test]
-    fn spatial_perceptual_params_enable_only_luma_l0_l1_details() {
-        assert!(PerceptualBandParams::for_band(0, 0, 1).is_enabled());
-        assert_eq!(PerceptualBandParams::for_band(0, 0, 1).mask_min, 1.0);
-        assert_eq!(PerceptualBandParams::for_band(0, 0, 1).edge_boost, 2.5);
-        assert!(PerceptualBandParams::for_band(1, 0, 3).is_enabled());
-        assert_eq!(PerceptualBandParams::for_band(1, 0, 3).mask_min, 0.35);
-        assert_eq!(PerceptualBandParams::for_band(1, 0, 3).edge_boost, 1.5);
-        assert!(!PerceptualBandParams::for_band(2, 0, 1).is_enabled());
-        assert!(!PerceptualBandParams::for_band(1, 1, 1).is_enabled());
-        assert!(!PerceptualBandParams::for_band(0, 0, 0).is_enabled());
+    fn smooth_pursuit_csf_boosts_l0_high_freq_weights() {
+        // 0.65 m 工作点下，L0 HH 与 L0 HL 的纯 CSF 平方相对 L2 HL 应维持高灵敏度（避免 1.0 m 下的过度衰减）。
+        let l0_hh = rdo_distortion_scale(0, 0, 3, ChromaSubsampling::Chroma444)
+            / noise_power_normalized_quant_resolution(0, 0, 3).powi(2);
+        let l0_hl = rdo_distortion_scale(0, 0, 1, ChromaSubsampling::Chroma444)
+            / noise_power_normalized_quant_resolution(0, 0, 1).powi(2);
+        let l2_hl = rdo_distortion_scale(2, 0, 1, ChromaSubsampling::Chroma444)
+            / noise_power_normalized_quant_resolution(2, 0, 1).powi(2);
+        // 0.65 m: csf(L0 HH) ≈ 0.401 -> csf^2 ≈ 0.161; csf(L0 HL) ≈ 0.653 -> csf^2 ≈ 0.426; csf(L2 HL) ≈ 0.981 -> csf^2 ≈ 0.962。
+        assert!(l0_hh > 0.15 && l0_hh < 0.17, "l0_hh csf^2 = {l0_hh}");
+        assert!(l0_hl > 0.41 && l0_hl < 0.44, "l0_hl csf^2 = {l0_hl}");
+        assert!(l2_hl > 0.95 && l2_hl < 0.98, "l2_hl csf^2 = {l2_hl}");
+    }
+
+    #[test]
+    fn spatial_perceptual_params_enable_luma_l0_l2_and_444_chroma_l0_l1() {
+        let c420 = ChromaSubsampling::Chroma420;
+        let c444 = ChromaSubsampling::Chroma444;
+
+        // 亮度 L0/L1/L2 细节带
+        let y0 = PerceptualBandParams::for_band(0, 0, 1, c420);
+        assert!(y0.is_enabled());
+        assert_eq!(y0.mask_min, 1.0);
+        assert_eq!(y0.edge_boost, 2.5);
+
+        let y1 = PerceptualBandParams::for_band(1, 0, 3, c420);
+        assert!(y1.is_enabled());
+        assert_eq!(y1.mask_min, 0.35);
+        assert_eq!(y1.edge_boost, 1.5);
+
+        let y2 = PerceptualBandParams::for_band(2, 0, 1, c420);
+        assert!(y2.is_enabled());
+        assert_eq!(y2.mask_min, 0.55);
+        assert_eq!(y2.edge_boost, 1.0);
+        assert_eq!(y2.norm_scale, 2048.0);
+
+        // 亮度 L3+ 与 LL 关闭
+        assert!(!PerceptualBandParams::for_band(3, 0, 1, c444).is_enabled());
+        assert!(!PerceptualBandParams::for_band(0, 0, 0, c444).is_enabled());
+
+        // 4:4:4 色度 L0/L1 细节带启用（不做纹理降权，锐边提权 1.5），L2+ 与 LL 关闭
+        let cb0 = PerceptualBandParams::for_band(0, 1, 1, c444);
+        assert!(cb0.is_enabled());
+        assert_eq!(cb0.mask_min, 1.0);
+        assert_eq!(cb0.edge_boost, 1.5);
+        assert_eq!(cb0.norm_scale, 256.0);
+
+        let cr1 = PerceptualBandParams::for_band(1, 2, 3, c444);
+        assert!(cr1.is_enabled());
+        assert_eq!(cr1.mask_min, 1.0);
+        assert_eq!(cr1.edge_boost, 1.5);
+        assert_eq!(cr1.norm_scale, 256.0);
+
+        assert!(!PerceptualBandParams::for_band(2, 1, 1, c444).is_enabled());
+        assert!(!PerceptualBandParams::for_band(0, 1, 0, c444).is_enabled());
+
+        // 4:2:0 色度全层级关闭
+        assert!(!PerceptualBandParams::for_band(0, 1, 1, c420).is_enabled());
+        assert!(!PerceptualBandParams::for_band(1, 1, 1, c420).is_enabled());
     }
 
     #[test]
     fn spatial_multipliers_distinguish_texture_isolated_edge_and_cjk() {
         // L1 Y HL: norm_scale = 1024.0
-        let l1 = PerceptualBandParams::for_band(1, 0, 1);
+        let l1 = PerceptualBandParams::for_band(1, 0, 1, ChromaSubsampling::Chroma444);
         let inv = 1.0 / l1.norm_scale;
 
         // 1) 全块均匀高幅杂乱强纹理：应显著降权（接近 0.35）。
@@ -502,5 +565,31 @@ mod tests {
         }
         let m_cjk = compute_block32_spatial_multipliers(&cjk, 32, 32, 0, 0, 4, 4, l1);
         assert!(m_cjk[5] >= 0.99, "isolated dense glyph should not self-mask: {}", m_cjk[5]);
+
+        // 4) L2 Y HL（mask_min = 0.55, edge_boost = 1.0）：杂乱纹理降权到 ~0.55，孤立大边缘提权 > 1.3。
+        let l2 = PerceptualBandParams::for_band(2, 0, 1, ChromaSubsampling::Chroma420);
+        let inv2 = 1.0 / l2.norm_scale;
+        let dense_l2 = vec![40.0 * inv2; 32 * 32];
+        let m_l2_tex = compute_block32_spatial_multipliers(&dense_l2, 32, 32, 0, 0, 4, 4, l2);
+        assert!(m_l2_tex[5] < 0.62 && m_l2_tex[5] >= 0.55, "l2 dense tex mult = {}", m_l2_tex[5]);
+        let mut edge_l2 = vec![0.0f32; 32 * 32];
+        for y in 8..16 {
+            edge_l2[y * 32 + 10] = 80.0 * inv2;
+        }
+        let m_l2_edge = compute_block32_spatial_multipliers(&edge_l2, 32, 32, 0, 0, 4, 4, l2);
+        assert!(m_l2_edge[5] > 1.3 && m_l2_edge[5] <= 2.0, "l2 edge mult = {}", m_l2_edge[5]);
+
+        // 5) 4:4:4 色度 L0 HL（mask_min = 1.0, edge_boost = 1.5）：杂乱纹理不降权，孤立彩色锐边提权 > 1.5。
+        let cb0 = PerceptualBandParams::for_band(0, 1, 1, ChromaSubsampling::Chroma444);
+        let inv_cb = 1.0 / cb0.norm_scale;
+        let dense_cb = vec![40.0 * inv_cb; 32 * 32];
+        let m_cb_tex = compute_block32_spatial_multipliers(&dense_cb, 32, 32, 0, 0, 4, 4, cb0);
+        assert!((m_cb_tex[5] - 1.0).abs() < 1e-6, "4:4:4 chroma tex mult = {}", m_cb_tex[5]);
+        let mut edge_cb = vec![0.0f32; 32 * 32];
+        for y in 8..16 {
+            edge_cb[y * 32 + 10] = 80.0 * inv_cb;
+        }
+        let m_cb_edge = compute_block32_spatial_multipliers(&edge_cb, 32, 32, 0, 0, 4, 4, cb0);
+        assert!(m_cb_edge[5] > 1.5 && m_cb_edge[5] <= 2.5, "4:4:4 chroma edge mult = {}", m_cb_edge[5]);
     }
 }

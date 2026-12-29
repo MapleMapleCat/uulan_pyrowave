@@ -1483,7 +1483,12 @@ fn quantize_band_tdc_into(
         Precision::Fp32,
         quant_profile,
     ) * (1.0 / 256.0);
-    let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+    let perceptual = csf::PerceptualBandParams::for_band(
+        band.level,
+        band.component,
+        band.band,
+        geometry.info.chroma,
+    );
     let qparams = BandQuantParams::for_band(band.band);
 
     let start = band.block32_start as usize;
@@ -1670,7 +1675,12 @@ fn quantize_band_into(
         Precision::Fp32,
         quant_profile,
     ) * (1.0 / 256.0);
-    let perceptual = csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+    let perceptual = csf::PerceptualBandParams::for_band(
+        band.level,
+        band.component,
+        band.band,
+        geometry.info.chroma,
+    );
     let qparams = BandQuantParams::for_band(band.band);
 
     // 该子带在全局 blocks32 数组中的切片。

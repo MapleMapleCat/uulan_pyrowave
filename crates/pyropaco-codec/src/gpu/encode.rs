@@ -414,8 +414,12 @@ impl GpuEncoder {
                 precision,
                 initial_profile,
             ) * (1.0 / 256.0);
-            let perceptual =
-                csf::PerceptualBandParams::for_band(band.level, band.component, band.band);
+            let perceptual = csf::PerceptualBandParams::for_band(
+                band.level,
+                band.component,
+                band.band,
+                geometry.info.chroma,
+            );
             let bx32 = band.width.div_ceil(32);
             let by32 = band.height.div_ceil(32);
             let mut pc = [0u32; 16];

@@ -22,5 +22,5 @@ pub use scale::{
     block_adaptive_scale, decode_quant, decode_quant_scale, effective_quant_resolution,
     effective_quant_resolution_for_precision, effective_quant_resolution_with_profile,
     encode_quant, encode_quant_scale, modify_quant_code, quantize_code_word, QuantProfile,
-    BPP_BOOST_THRESHOLD, BPP_CHROMA_PARITY_THRESHOLD, MAX_BOOST_PYROPACO, MAX_BOOST_PYROWAVE_V1,
+    BPP_BOOST_THRESHOLD, MAX_BOOST_PYROPACO, MAX_BOOST_PYROWAVE_V1,
 };

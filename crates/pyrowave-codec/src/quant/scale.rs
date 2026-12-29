@@ -15,21 +15,19 @@
 //! 本模块的所有公式必须逐位/逐浮点与参考实现一致，否则同一码流解码出的幅度会出现漂移。
 
 use crate::accel::Precision;
-use crate::format::{ChromaSubsampling, VideoInfo};
+use crate::format::VideoInfo;
 
 /// 高带宽动态范围解锁门槛（bits per pixel）：`bpp >= 1.5` 时上调 `base_bits`。
 pub const BPP_BOOST_THRESHOLD: f64 = 1.5;
-/// 色度高频平权门槛（bits per pixel）：4:2:0 在 `bpp >= 1.2` 时启用色度平权并放宽 CSF 折减。
-pub const BPP_CHROMA_PARITY_THRESHOLD: f64 = 1.2;
 /// PyroPaCo（HT-v2 16-bit `max_p` 安全）的最大 `base_bits` 增量（`8 -> 9`，上限 `32768`）。
 pub const MAX_BOOST_PYROPACO: u8 = 1;
 /// PyroWave v1（18-bit 幅值上限）的最大 `base_bits` 增量（`8 -> 10`，上限 `65536`）。
 pub const MAX_BOOST_PYROWAVE_V1: u8 = 2;
 
-/// 帧级自适应量化档位配置（高带宽动态范围解锁 + 色度高频平权）。
+/// 帧级自适应量化档位配置（高带宽动态范围解锁）。
 ///
 /// 解码端完全通过 32×32 块头 8-bit `quant_code` 自描述还原步长，因此编码端可按单帧预算
-/// `bpp = target_bytes * 8 / pixels` 与色度采样格式动态切换本配置，与既有解码器 100% 兼容。
+/// `bpp = target_bytes * 8 / pixels` 动态切换本配置，与既有解码器 100% 兼容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QuantProfile {
     /// `Mixed` / `Fp32` 下的基础量化位数增量（相对基准 8 位，范围 `0..=2`）：
@@ -38,18 +36,12 @@ pub struct QuantProfile {
     /// - `2`：PyroWave v1 宽松带宽档（`base_bits = 10`，`max_res = 65536`，18-bit 满动态范围）。
     /// `Fp16` 精度下保持基准 6 位 / 上限 512，忽略此增量。
     pub base_bits_boost: u8,
-    /// 色度高频平权：为 `true` 时取消 `component != 0` 的 `bits -= 1` 惩罚（4:4:4 启用；4:2:0 保留 `-1 bit` 以防抽干亮度比特）。
-    pub chroma_parity: bool,
-    /// 4:2:0 非最粗层级色度 CSF 折减放宽：为 `true` 时将 `csf *= 0.6` 上调至 `0.85`（4:2:0 且 `bpp >= 1.2` 启用）。
-    pub relax_chroma_420_csf: bool,
 }
 
 impl QuantProfile {
-    /// 历史固定默认配置（`base_bits = 8`、保留色度 `-1 bit` 惩罚与 4:2:0 `0.6` CSF 折减）。
+    /// 历史固定默认配置（`base_bits = 8`）。
     pub const LEGACY: Self = Self {
         base_bits_boost: 0,
-        chroma_parity: false,
-        relax_chroma_420_csf: false,
     };
 
     /// 根据帧几何、帧字节预算与编解码器允许的最大 `base_bits` 增量动态选择量化档位。
@@ -66,16 +58,7 @@ impl QuantProfile {
         } else {
             0
         };
-        let is_444 = info.chroma == ChromaSubsampling::Chroma444;
-        // 仅 4:4:4 取消色度 -1 bit（+4x MSE 权重）；4:2:0 保留 -1 bit，仅在高码率温和放宽 CSF（0.6 -> 0.85，约 2x），
-        // 避免两者叠加产生 8x 权重暴涨而过度抢占亮度比特。
-        let chroma_parity = is_444;
-        let relax_chroma_420_csf = !is_444 && bpp >= BPP_CHROMA_PARITY_THRESHOLD;
-        Self {
-            base_bits_boost,
-            chroma_parity,
-            relax_chroma_420_csf,
-        }
+        Self { base_bits_boost }
     }
 
     /// PyroWave v1 编码器使用的自适应档位（宽松带宽可上调至 `base_bits = 10` / `65536`）。
@@ -170,7 +153,7 @@ pub fn encode_quant_scale(scale: f32) -> u8 {
 /// - `Fp16`（`precision == 0`）：基准 6 位（64），上限 512（9 位，避免对 FP16 舍入底噪过度细化）；
 /// - 频带增量：`band == 0`（LL）+2 位，`band == 1/2`（HL/LH）+1 位，`band == 3`（HH）+0 位；
 /// - 层级增量：`+level` 位（每分解一级低频能量放大 2×）；
-/// - 色度减量：`component != 0 && !profile.chroma_parity` 时 -1 位（启用色度平权后取消）。
+/// - 色度减量：`component != 0` 时 -1 位（人眼对色度精度敏感度低一档）。
 pub fn base_quant_resolution_with_profile(
     level: usize,
     component: usize,
@@ -195,8 +178,8 @@ pub fn base_quant_resolution_with_profile(
     }
     // 每分解一级，低频能量放大一档（+1 位）。
     bits += level as i32;
-    // 非平权模式下色度基础分辨率粗一档（-1 位）；4:4:4 或高码率色度平权时取消。
-    if component != 0 && !profile.chroma_parity {
+    // 色度分量基础分辨率粗一档（-1 位）。
+    if component != 0 {
         bits -= 1;
     }
     let value = 1u32 << bits.clamp(0, max_bits);
@@ -503,36 +486,25 @@ mod tests {
         assert_eq!(effective_quant_resolution(4, 0, 0), 16384.0);
     }
 
-    /// 验证方案 A1 的 `bpp` 分档、色度平权以及 `32768 / 65536` 基础步长头码精确往返。
+    /// 验证 `bpp` 动态范围分档以及 `32768 / 65536` 基础步长头码精确往返（色度保持 `-1 bit`）。
     #[test]
     fn adaptive_quant_profile_tiers_and_roundtrip() {
+        use crate::format::ChromaSubsampling;
+
         let info_420 = VideoInfo::new(256, 256, ChromaSubsampling::Chroma420); // 65536 px -> 1.0 bpp = 8192 B
         let info_444 = VideoInfo::new(256, 256, ChromaSubsampling::Chroma444);
 
-        // 低码率（1.0 bpp）：4:2:0 保持基准，4:4:4 仅开启色度平权。
-        let p420_low = QuantProfile::for_pyrowave_v1(&info_420, 8192);
-        assert_eq!(p420_low, QuantProfile::LEGACY);
-        let p444_low = QuantProfile::for_pyrowave_v1(&info_444, 8192);
-        assert_eq!(p444_low.base_bits_boost, 0);
-        assert!(p444_low.chroma_parity);
-        assert!(!p444_low.relax_chroma_420_csf);
-
-        // 中高码率（1.25 bpp = 10240 B）：4:2:0 保持 -1 bit，仅开启 0.85 CSF 放宽，尚未上调 base_bits。
-        let p420_mid = QuantProfile::for_pyrowave_v1(&info_420, 10240);
-        assert_eq!(p420_mid.base_bits_boost, 0);
-        assert!(!p420_mid.chroma_parity);
-        assert!(p420_mid.relax_chroma_420_csf);
+        // 低于 1.5 bpp：4:2:0 与 4:4:4 均保持基准档。
+        assert_eq!(QuantProfile::for_pyrowave_v1(&info_420, 8192), QuantProfile::LEGACY);
+        assert_eq!(QuantProfile::for_pyrowave_v1(&info_444, 8192), QuantProfile::LEGACY);
+        assert_eq!(QuantProfile::for_pyrowave_v1(&info_420, 10240), QuantProfile::LEGACY);
 
         // 宽松带宽（1.5 bpp = 12288 B）：PyroPaCo 升至 +1（32768），PyroWave v1 升至 +2（65536）。
         let p_paco_hi = QuantProfile::for_pyropaco(&info_420, 12288);
         assert_eq!(p_paco_hi.base_bits_boost, MAX_BOOST_PYROPACO);
-        assert!(!p_paco_hi.chroma_parity);
-        assert!(p_paco_hi.relax_chroma_420_csf);
 
         let p_v1_hi = QuantProfile::for_pyrowave_v1(&info_444, 12288);
         assert_eq!(p_v1_hi.base_bits_boost, MAX_BOOST_PYROWAVE_V1);
-        assert!(p_v1_hi.chroma_parity);
-        assert!(!p_v1_hi.relax_chroma_420_csf);
 
         // 未对齐字节数与对齐后还原的 target_words*4+8 产生完全一致的档位。
         assert_eq!(
@@ -540,7 +512,7 @@ mod tests {
             QuantProfile::for_pyrowave_v1(&info_420, 12288)
         );
 
-        // PyroPaCo 4:2:0 (+1, 非平权): L0 Y HH = 512, L0 Cb HH = 256, LL4 = 32768。
+        // PyroPaCo (+1): L0 Y HH = 512, L0 Cb HH = 256, LL4 = 32768。
         assert_eq!(
             base_quant_resolution_with_profile(0, 0, 3, Precision::Fp32, p_paco_hi),
             512.0
@@ -558,14 +530,14 @@ mod tests {
             32768.0
         );
 
-        // PyroWave v1 (+2, chroma_parity): L0 Y/Cb HH = 1024, L0 Y/Cb HL = 2048, LL4 = 65536。
+        // PyroWave v1 (+2): L0 Y HH = 1024, L0 Cb HL = 1024 (-1 bit), LL4 = 65536。
         assert_eq!(
             base_quant_resolution_with_profile(0, 0, 3, Precision::Fp32, p_v1_hi),
             1024.0
         );
         assert_eq!(
             base_quant_resolution_with_profile(0, 1, 1, Precision::Fp32, p_v1_hi),
-            2048.0
+            1024.0
         );
         assert_eq!(
             base_quant_resolution_with_profile(4, 0, 0, Precision::Fp32, p_v1_hi),
@@ -586,7 +558,7 @@ mod tests {
         );
         assert_eq!(
             base_quant_resolution_with_profile(0, 1, 3, Precision::Fp16, p_v1_hi),
-            64.0
+            32.0
         );
     }
 }
