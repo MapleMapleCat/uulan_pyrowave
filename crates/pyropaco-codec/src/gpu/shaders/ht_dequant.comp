@@ -156,7 +156,7 @@ void store_v1_subblock(
 ) {
     bvec4 nz0 = notEqual(m_lo, uvec4(0u));
     bvec4 nz1 = notEqual(m_hi, uvec4(0u));
-    float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.25;
+    float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.40;
     float bias_hi = (pc.band_type == 0u) ? 0.5 : 0.45;
     vec4 b0 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_lo, uvec4(1u)));
     vec4 b1 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_hi, uvec4(1u)));
@@ -368,7 +368,7 @@ void decode_ht_slot_to_image(
             }
             bvec4 nz0 = notEqual(m_lo, uvec4(0u));
             bvec4 nz1 = notEqual(m_hi, uvec4(0u));
-            float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.25;
+            float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.40;
             float bias_hi = (pc.band_type == 0u) ? 0.5 : 0.45;
             vec4 b0 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_lo, uvec4(1u)));
             vec4 b1 = mix(vec4(bias_hi), vec4(bias_m1), equal(m_hi, uvec4(1u)));

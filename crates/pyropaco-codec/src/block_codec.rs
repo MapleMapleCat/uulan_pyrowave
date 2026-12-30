@@ -19,7 +19,9 @@ use uulan_pyrowave::bitstream::{BlockHeader, BLOCK_HEADER_SIZE};
 use uulan_pyrowave::dwt::Band;
 use uulan_pyrowave::error::{Error, Result};
 use uulan_pyrowave::geometry::{BandLayout, Block32Layout};
-use uulan_pyrowave::quant::block::{dequantize_coefficient_for_band, QuantizedBlock, RD_POINTS};
+use uulan_pyrowave::quant::block::{
+    dequantize_coefficient_for_nested_band, QuantizedBlock, RD_POINTS,
+};
 use uulan_pyrowave::quant::scale::{
     base_quant_code_with_profile, decode_quant, modify_quant_code, quantize_code_word, QuantProfile,
 };
@@ -850,7 +852,8 @@ fn decode_ht_slot(
                 != 0;
             let px = sx + lx;
             if py < plane.height && px < plane.width {
-                let val = dequantize_coefficient_for_band(m, neg, block_scale, qsc, band_type);
+                let val =
+                    dequantize_coefficient_for_nested_band(m, neg, block_scale, qsc, band_type);
                 if accumulate {
                     plane.data[row + px] += val;
                 } else {
@@ -986,7 +989,13 @@ fn decode_v1_fallback(
                 let px = sb_x + (k >> 1);
                 let py = sb_y + (k & 1);
                 if py < plane.height && px < plane.width {
-                    let val = dequantize_coefficient_for_band(m, neg, block_scale, qsc, band_type);
+                    let val = dequantize_coefficient_for_nested_band(
+                        m,
+                        neg,
+                        block_scale,
+                        qsc,
+                        band_type,
+                    );
                     if accumulate {
                         plane.data[py * plane.width + px] += val;
                     } else {

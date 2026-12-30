@@ -54,6 +54,15 @@ impl BandQuantParams {
         recon_bias_hi: 0.45,
     };
 
+    /// 嵌套位平面编码器（HT-PyroPaCo v2）高频细节子带参数：
+    /// 全档位统一双倍硬死区 `z = 1.0` + 拉普拉斯 MMSE 质心 `(0.40, 0.45)`，
+    /// 确保所有截断档位 `q >= 0` 的量化区间 `[1.0, 2.0) * 2^q` 与重建质心严格一致。
+    pub const NESTED_DETAIL: Self = Self {
+        narrow_deadzone: false,
+        recon_bias_m1: 0.40,
+        recon_bias_hi: 0.45,
+    };
+
     /// 根据子带号（`0 = LL`，`1..=3 = HL/LH/HH`）返回对应的量化/反量化参数。
     #[inline]
     pub const fn for_band(band: usize) -> Self {
@@ -61,6 +70,16 @@ impl BandQuantParams {
             Self::LL
         } else {
             Self::DETAIL
+        }
+    }
+
+    /// 嵌套位平面编码器（HT-PyroPaCo v2）按子带号返回量化/反量化参数。
+    #[inline]
+    pub const fn for_nested_band(band: usize) -> Self {
+        if band == 0 {
+            Self::LL
+        } else {
+            Self::NESTED_DETAIL
         }
     }
 
@@ -1381,8 +1400,8 @@ pub fn quantize_block_into(
 }
 
 /// 嵌套位平面版 8x8 块量化（供 HT-PyroPaCo v2 等单趟嵌套位平面编码器使用）：
-/// - `q = 0` 按子带启用 7/8 缩窄死区阈值（高频细节带 `band != 0`）；
-/// - `q >= 1` 保持嵌套位平面截断 `m >> q`，并按分档质心 `(0.25, 0.45)` / `0.5` 估算 RD 失真。
+/// - 全档位（`q >= 0`）统一双倍硬死区 `z = 1.0` 与嵌套右移截断 `m >> q`；
+/// - 高频细节带按拉普拉斯 MMSE 质心 `(0.40, 0.45)`、LL 按中点 `0.5` 估算 RD 失真。
 pub fn quantize_block_nested_for_band_into(
     coeffs: &[f32; 64],
     quant_resolution: f32,
@@ -1390,7 +1409,7 @@ pub fn quantize_block_nested_for_band_into(
     band: usize,
     out: &mut QuantizedBlock,
 ) {
-    let params = BandQuantParams::for_band(band);
+    let params = BandQuantParams::for_nested_band(band);
     let mut scaled = [0.0f32; 64];
     let mut max_scaled = 0.0f32;
     for (dst, &src) in scaled.iter_mut().zip(coeffs) {
@@ -1633,6 +1652,27 @@ pub fn dequantize_coefficient_for_band(
     }
 }
 
+/// 按子带反量化嵌套位平面（HT-PyroPaCo v2）系数（LL 用中点 `0.5`，高频细节带用拉普拉斯 MMSE 质心 `0.40 / 0.45`）。
+#[inline]
+pub fn dequantize_coefficient_for_nested_band(
+    magnitude: u32,
+    negative: bool,
+    block_scale: f32,
+    quant_scale_code: u8,
+    band: usize,
+) -> f32 {
+    if magnitude == 0 {
+        return 0.0;
+    }
+    let scale = block_scale * decode_quant_scale(quant_scale_code);
+    let value = BandQuantParams::for_nested_band(band).reconstruct_abs(magnitude, scale);
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
 /// 反量化一个系数（测试/校验用，LL 标准中点重建）。
 ///
 /// 非零幅值加 0.5 做死区中点重建，再乘块基础 32x32 scale 和 8x8 缩放码。
@@ -1793,5 +1833,28 @@ mod tests {
         assert_eq!(a_blk.promote_low, s_blk.promote_low);
         assert_eq!(a_blk.cost_bits, s_blk.cost_bits);
         assert_eq!(a_blk.distortion_f16, s_blk.distortion_f16);
+    }
+
+    /// 验证 HT-PyroPaCo v2 嵌套量化全档位统一 `z = 1.0` 死区与拉普拉斯 MMSE 质心 `(0.40, 0.45)`。
+    #[test]
+    fn nested_detail_uses_unit_deadzone_and_laplace_centroid() {
+        // `[0.875, 1.0)` 在嵌套量化下应归零（不再触发 0.875 窄死区提升）。
+        let mut sub_unit = [0.0f32; 64];
+        sub_unit[0] = 0.95;
+        sub_unit[1] = -0.875;
+        let mut out = QuantizedBlock::default();
+        quantize_block_nested_for_band_into(&sub_unit, 1.0, 1.0, 1, &mut out);
+        assert_eq!(out.code_word, 0);
+        assert_eq!(out.num_planes, 0);
+
+        // 反量化质心：高频细节带 m == 1 用 1.40，m >= 2 用 m + 0.45；LL 带恒用 m + 0.50。
+        let scale_code = crate::quant::scale::ENCODE_QUANT_IDENTITY;
+        assert!((dequantize_coefficient_for_nested_band(1, false, 1.0, scale_code, 1) - 1.40).abs() < 1e-6);
+        assert!((dequantize_coefficient_for_nested_band(1, true, 1.0, scale_code, 2) + 1.40).abs() < 1e-6);
+        assert!((dequantize_coefficient_for_nested_band(2, false, 1.0, scale_code, 3) - 2.45).abs() < 1e-6);
+        assert!((dequantize_coefficient_for_nested_band(1, false, 1.0, scale_code, 0) - 1.50).abs() < 1e-6);
+
+        // 确认 PyroWave v1 的 `for_band(1)` 仍保持 `(0.875, 0.25, 0.45)` 不受影响。
+        assert!((dequantize_coefficient_for_band(1, false, 1.0, scale_code, 1) - 1.25).abs() < 1e-6);
     }
 }

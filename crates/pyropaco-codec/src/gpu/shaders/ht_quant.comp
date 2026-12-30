@@ -240,12 +240,9 @@ void main() {
     av0 = abs(v0);
     av1 = abs(v1);
 
+    // 全档位统一双倍硬死区 z = 1.0，保证嵌套右移截断 m >> q 与解码端拉普拉斯质心（bias_m1 = 0.40）在所有 q 上严格一致。
     uvec4 m0 = uvec4(trunc(min(av0, vec4(65535.0))));
     uvec4 m1 = uvec4(trunc(min(av1, vec4(65535.0))));
-    if (pc.band_type != 0u) {
-        m0 |= uvec4(equal(m0, uvec4(0u))) & uvec4(greaterThanEqual(av0, vec4(0.875)));
-        m1 |= uvec4(equal(m1, uvec4(0u))) & uvec4(greaterThanEqual(av1, vec4(0.875)));
-    }
     uvec4 um4 = max(m0, m1);
     uvec2 um2 = max(um4.xy, um4.zw);
     uint sub_max = max(um2.x, um2.y);
@@ -350,7 +347,7 @@ void main() {
         uint high = head;
         if (q != 0u) {
             float scale_q = exp2(float(q));
-            float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.25;
+            float bias_m1 = (pc.band_type == 0u) ? 0.5 : 0.40;
             float bias_hi = (pc.band_type == 0u) ? 0.5 : 0.45;
             vec4 b0 = mix(vec4(bias_hi), vec4(bias_m1), equal(qm0, uvec4(1u)));
             vec4 b1 = mix(vec4(bias_hi), vec4(bias_m1), equal(qm1, uvec4(1u)));
