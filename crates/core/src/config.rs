@@ -1,5 +1,6 @@
 //! Persistent settings, quality presets and remembered devices.
 
+use crate::code::Code;
 use crate::discovery::Found;
 use crate::keymap::KeyMap;
 use crate::net::Params;
@@ -475,7 +476,7 @@ pub struct SavedHost {
 }
 
 /// This computer as a host ("允许被控").
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
     pub enabled: bool,
@@ -483,11 +484,30 @@ pub struct HostConfig {
     pub port: u16,
     /// "允许网页控制": a browser can be the viewer too (crates/web).
     pub web: bool,
+    /// 本机 › 外网: others reach this one from other networks (crates/p2p).
+    pub p2p: bool,
+    /// Where those devices find it besides iroh's servers: https://…, one of the person's own or a
+    /// name whose TXT records tell where that is (`check_server`); or "".
+    pub p2p_server: String,
+    /// By what they find it, without the server (`Code`). "": none made yet.
+    pub p2p_code: String,
+}
+
+impl HostConfig {
+    /// 设备码, once there is one.
+    pub fn code(&self) -> Option<Code> {
+        Some(Code::parse(&self.p2p_code)?.met_at(self.p2p_server.clone()))
+    }
+
+    /// For `set_p2p`: None while it is off.
+    pub fn found_by(&self) -> Option<Code> {
+        self.code().filter(|_| self.p2p)
+    }
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false, p2p: false, p2p_server: String::new(), p2p_code: String::new() }
     }
 }
 
@@ -640,7 +660,7 @@ fn read_privacy_image() -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn write_atomic(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = dst.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -648,7 +668,12 @@ fn write_atomic(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = dst.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let mut open = std::fs::File::options();
+    open.write(true).create(true).truncate(true);
+    // (Passwords are in there.)
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::io::Write::write_all(&mut open.open(&tmp)?, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -722,30 +747,35 @@ fn path() -> Option<PathBuf> {
     Some(data_dir()?.join("config.json"))
 }
 
-/// A password the person chose for this host: 4 to 32 characters, without spaces at either end
-/// (dropped) or control characters. Ok: what to keep; Err: what to tell them.
-pub fn check_password(typed: &str) -> Result<&str, &'static str> {
-    let pw = typed.trim();
-    match pw.chars().count() {
-        0 => Err("密码不能为空"),
-        n if n < 4 => Err("密码至少要 4 个字符"),
-        n if n > 32 => Err("密码最多 32 个字符"),
-        _ if pw.chars().any(char::is_control) => Err("密码里不能有换行、制表符这类字符"),
-        _ => Ok(pw),
+/// The address of the person's own server for 外网直连 as they typed it, https:// or not. Ok: what to
+/// keep ("": none, only iroh's are used); Err: what to tell them.
+pub fn check_server(typed: &str) -> Result<String, &'static str> {
+    let t = typed.trim().trim_end_matches('/').to_ascii_lowercase();
+    if t.is_empty() {
+        return Ok(t);
     }
+    let at = match t.split_once("://") {
+        None => &t[..],
+        Some(("https", at)) => at,
+        Some(_) => return Err("地址要以 https:// 开头"),
+    };
+    let (name, port) = at.split_once(':').map_or((at, "443"), |(n, p)| (n, p));
+    let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !name.contains('.') || !name.split('.').all(label) || !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err("地址不对，应该像 relay.example.com 或 1.2.3.4:8443 这样");
+    }
+    Ok(format!("https://{at}"))
 }
 
-/// A random 6-digit password for a new host.
-pub fn new_password() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    format!("{:06}", h.finish() % 1_000_000)
+/// 设备码 for the command-line host: this computer's, met at `server`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn own_code(server: String) -> Code {
+    let mut c = Config::load();
+    if c.host.code().is_none() {
+        c.host.p2p_code = Code::random().address();
+        c.save();
+    }
+    c.host.code().expect("just made").met_at(server)
 }
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -773,6 +803,8 @@ impl Config {
     }
 
     fn save_unlocked(&self) {
+        let gone = |h: &&SavedHost| !self.hosts.iter().any(|x| x.addr == h.addr && x.port == h.port);
+        crate::known::forget(&Self::load_unlocked().hosts.iter().filter(gone).map(|h| (h.addr.clone(), h.port)).collect::<Vec<_>>());
         if let Some(p) = path() {
             if let Ok(b) = serde_json::to_vec_pretty(self) {
                 // Write-then-rename: a crash mid-write must not wipe saved hosts and passwords.
@@ -897,15 +929,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chosen_passwords() {
-        assert_eq!(check_password("  我的密码 1  "), Ok("我的密码 1"));
-        assert_eq!(check_password("abcd"), Ok("abcd"));
-        assert_eq!(check_password("   "), Err("密码不能为空"));
-        assert_eq!(check_password("abc"), Err("密码至少要 4 个字符"));
-        assert!(check_password(&"x".repeat(32)).is_ok());
-        assert_eq!(check_password(&"x".repeat(33)), Err("密码最多 32 个字符"));
-        assert!(check_password("ab\tcd").is_err());
-        assert!(check_password(&new_password()).is_ok());
+    fn a_servers_address_as_typed() {
+        for ok in ["relay.example.com", " https://Relay.Example.com/ "] {
+            assert_eq!(check_server(ok).as_deref(), Ok("https://relay.example.com"));
+        }
+        assert_eq!(check_server("192.0.2.1:8443").as_deref(), Ok("https://192.0.2.1:8443"));
+        assert_eq!(check_server("  ").as_deref(), Ok(""));
+        for bad in ["http://relay.example.com", "relay", "relay..com", "a.b:0", "a.b:x", "a.b/path", "a b.c", "u@a.b", "https://"] {
+            assert!(check_server(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

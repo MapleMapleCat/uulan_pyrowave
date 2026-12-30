@@ -1,21 +1,27 @@
 import SwiftUI
 import UulanAppleCore
 
-enum KeyboardTab {
+enum KeyboardTab: String, Codable {
     /// The phone's own keyboard.
     case ime
     /// Shortcuts and the keys a phone keyboard doesn't have.
     case shortcuts
+    /// A computer's keyboard.
+    case pc
 }
 
 // MARK: - Keyboard Dock
 
-/// The keyboard: a bar over the full width with two tabs, 输入法 and 快捷键, on top of whichever one is
-/// open. The modifier keys stay down until the next key.
+/// The keyboard: a bar over the full width with three tabs, 输入法, 快捷键 and 电脑键盘, on top of
+/// whichever one is open. The modifier keys stay down until the next key.
 struct KeyboardDock: View {
     @ObservedObject var viewModel: SessionViewModel
     /// A phone held upright: the keys get a row of their own under the tabs.
     let upright: Bool
+    /// 电脑键盘: what is in the bar with it, its keys and their height.
+    let pcStrip: [PCKeyboard.Key]
+    let pcKeys: PCKeyboard.Block
+    let pcHeight: CGFloat
     /// Height of the 快捷键 page below the bar.
     let shortcutsHeight: CGFloat
     /// Side insets of the screen (rounded corners, camera).
@@ -54,6 +60,12 @@ struct KeyboardDock: View {
                     .padding(.leading, max(leading, 12))
                     .padding(.trailing, max(trailing, 12))
             }
+            if viewModel.keyboardTab == .pc {
+                PCKeyboardView(viewModel: viewModel, block: pcKeys, held: viewModel.stickyModifiers)
+                    .frame(height: pcHeight)
+                    .padding(.leading, max(leading, 6))
+                    .padding(.trailing, max(trailing, 6))
+            }
         }
         .background(PanelStyle.ground)
         .environment(\.colorScheme, .dark)
@@ -64,6 +76,7 @@ struct KeyboardDock: View {
         HStack(spacing: 18) {
             tab("输入法", .ime)
             tab("快捷键", .shortcuts)
+            tab("电脑键盘", .pc)
         }
     }
 
@@ -75,6 +88,7 @@ struct KeyboardDock: View {
             Text(title)
                 .font(.system(size: 14, weight: on ? .semibold : .regular))
                 .foregroundStyle(on ? .white : PanelStyle.secondary)
+                .fixedSize()
                 .frame(height: 44)
                 .overlay(alignment: .bottom) {
                     Capsule()
@@ -136,31 +150,42 @@ struct KeyboardDock: View {
         Key(label: "F11", code: UulanScancode.f11), Key(label: "F12", code: UulanScancode.f12),
     ]
 
-    private var keyStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(modifiers, id: \.self) { k in
-                    keyCap(k.label, down: viewModel.stickyModifiers.contains(k.code)) {
-                        viewModel.toggleStickyModifier(k.code)
+    @ViewBuilder private var keyStrip: some View {
+        // (Two views, so that each begins at its left.)
+        if viewModel.keyboardTab == .pc {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(pcStrip, id: \.self) { k in
+                        keyCap(k.label, minWidth: 36) { viewModel.sendSpecialKey(k.code) }
                     }
                 }
-                Rectangle()
-                    .fill(Color.white.opacity(0.2))
-                    .frame(width: 1, height: 18)
-                ForEach(Self.stripKeys, id: \.self) { k in
-                    keyCap(k.label) { viewModel.sendSpecialKey(k.code) }
+            }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(modifiers, id: \.self) { k in
+                        keyCap(k.label, down: viewModel.stickyModifiers.contains(k.code)) {
+                            viewModel.toggleStickyModifier(k.code)
+                        }
+                    }
+                    Rectangle()
+                        .fill(Color.white.opacity(0.2))
+                        .frame(width: 1, height: 18)
+                    ForEach(Self.stripKeys, id: \.self) { k in
+                        keyCap(k.label) { viewModel.sendSpecialKey(k.code) }
+                    }
                 }
             }
         }
     }
 
-    private func keyCap(_ label: String, down: Bool = false, action: @escaping () -> Void) -> some View {
+    private func keyCap(_ label: String, minWidth: CGFloat = 40, down: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
-                .frame(minWidth: 40, minHeight: 34)
+                .frame(minWidth: minWidth, minHeight: 34)
                 .background(down ? PanelStyle.accent : PanelStyle.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .contentShape(Rectangle())
         }

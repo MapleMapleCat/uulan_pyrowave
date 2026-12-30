@@ -4,8 +4,9 @@
 
 import { Bar, drawStats, Fab } from './bar.js';
 import { $, el, icon, toast } from './dom.js';
+import { Far } from './far.js';
 import { Browser, drawTransfers, dropped, picked, save, shrink } from './files.js';
-import { Home, store, theme } from './home.js';
+import { Home, isFar, store, theme } from './home.js';
 import { Keyboard, Mouse } from './input.js';
 import { Layout, u16 } from './layout.js';
 import * as menu from './menu.js';
@@ -24,6 +25,12 @@ const engine = new Worker('engine.js', { type: 'module' });
 const send = (m, transfer) => engine.postMessage(m, transfer ?? []);
 const core = (...call) => engine.postMessage(call);
 const ask = (v) => send({ op: 'ask', v });
+/** Ways to computers somewhere on the internet. */
+const far = new Far((b) => new Promise((done) => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = ({ data }) => done(data);
+  send({ op: 'sign', b, port: port2 }, [port2]);
+}));
 /** What the gateway knows this page by. */
 const page = crypto.randomUUID();
 
@@ -38,13 +45,16 @@ let settings = store.get('settings');
 let cursors = new Map(), cursorId = null;
 let using = coarse ? 'touch' : 'mouse';
 let game = false;
+/** The engine is. */
+let begin;
+const ready = new Promise((r) => (begin = r));
 /** The last `stats` event. */
 let stats = null;
 
 // ---- the picture's place, and what of the window it gets ----
 
 /** What this browser keeps for fingers: the core's settings are the same on a computer. */
-const prefs = { mode: 'trackpad', sensitivity: 1, natural: true, buttons: true, buzz: true, hide: 'never', awake: true, ...store.get('touch', {}) };
+const prefs = { mode: 'trackpad', sensitivity: 1, natural: true, buttons: true, buzz: true, hide: 'never', awake: true, keyboard: 'ime', ...store.get('touch', {}) };
 const buzz = () => prefs.buzz && navigator.vibrate?.(15);
 
 const touch = new Touch(layout, {
@@ -283,12 +293,15 @@ new Mouse(stage, {
   },
 });
 const soft = new SoftKeyboard({
-  core,
+  tab: prefs.keyboard,
+  used: (tab) => pref('keyboard', tab),
   ask,
   codes: {},
+  layouts: null,
   os: () => (session?.os === 0 ? 'mac' : 'windows'),
   combos: () => ui?.items.Combo ?? [],
   pick: (id) => pick(id),
+  buzz,
   arrange: () => arrange(),
 });
 const mouse = new MouseButtons({
@@ -482,6 +495,8 @@ navigator.clipboard?.addEventListener?.('clipboardchange', () => fromClipboard(f
 // A clipboard is written to on the user's doing only (Safari).
 for (const t of ['pointerup', 'keydown']) {
   addEventListener(t, () => {
+    // (From a link, nobody has clicked yet.)
+    if (session && audio?.state === 'suspended') audio.resume();
     if (hostText !== null) toClipboard(hostText);
     if (session?.up) fromClipboard(true);
   }, true);
@@ -639,11 +654,54 @@ function connect(device, password, keep) {
   const k = devicePixelRatio, v = viewport();
   send({ op: 'start', v: {
     page,
-    here: !!device.here, host: device.host ?? '', port: device.port, password, display: device.display ?? 0, native: device.native, os: device.os, mac, decoder,
+    here: !!device.here, host: device.host ?? '', port: device.port ?? 0, far: isFar(device), password, display: device.display ?? 0, native: device.native, os: device.os, mac, decoder,
     screen: [Math.round(screen.width * k), Math.round(screen.height * k), Math.round(k * 100)], viewport: [v.w, v.h], settings,
     no_quic: new URLSearchParams(location.search).has('websocket'),
   } });
   awake();
+}
+
+/** The engine wants a connection to a computer far away, which workers can't open. */
+async function farChannel(n) {
+  const s = session, { device } = s, before = far.way;
+  try {
+    const way = await far.open(device.code, () => send({ op: 'no_channel' }));
+    if (session !== s) return;
+    const packets = way === before ? null : far.channel(way, true), channel = far.channel(way);
+    try {
+      // (Only in this very moment can they be moved.)
+      send({ op: 'channel', n, channel, packets }, [channel, packets].filter(Boolean));
+    } catch (e) {
+      if (e.name !== 'DataCloneError') throw e;
+      const port = { channel: passOn(channel), packets: packets && passOn(packets) };
+      send({ op: 'channel', n, port }, Object.values(port).filter(Boolean));
+    }
+  } catch (e) {
+    if (session === s) send({ op: 'no_channel', why: e.message });
+  }
+}
+
+/** The channel's words through a port, for browsers that can't move one to a worker. */
+function passOn(channel) {
+  const { port1, port2 } = new MessageChannel();
+  channel.onmessage = ({ data }) => port1.postMessage(data, [data]);
+  channel.onclose = () => port1.postMessage('closed');
+  if (channel.readyState === 'open') port1.postMessage('open');
+  else channel.onopen = () => port1.postMessage('open');
+  let told = 0, waiting = 0;
+  const tell = () => {
+    const left = waiting - channel.bufferedAmount;
+    if (left > told) port1.postMessage(left - told);
+    told = left;
+    if (channel.bufferedAmount) setTimeout(tell, 4);
+  };
+  port1.onmessage = ({ data }) => {
+    if (data === 'close') return channel.close();
+    if (channel.readyState === 'open') channel.send(data);
+    if (told === waiting) setTimeout(tell);
+    waiting += data.byteLength;
+  };
+  return port2;
 }
 
 /** What a phone's browser shows around the page, black around a screen. */
@@ -663,6 +721,7 @@ function over(why) {
   const s = session;
   if (!s) return;
   session = null;
+  far.leave();
   awake();
   if (game) setGame(false);
   touch.watching = false;
@@ -696,9 +755,13 @@ addEventListener('popstate', () => {
 });
 addEventListener('beforeunload', (e) => session?.up && e.preventDefault());
 // Nothing the engine says now gets out any more.
-addEventListener('pagehide', () => session && fetch(`api/leave?page=${page}`, { keepalive: true }));
+addEventListener('pagehide', () => {
+  if (session && !isFar(session.device)) fetch(`api/leave?page=${page}`, { keepalive: true });
+  far.close();
+});
 document.addEventListener('visibilitychange', () => {
   const on = !document.hidden;
+  if (!on) soft.lift();
   ask({ do: 'visible', on });
   if (on && session) {
     audio?.resume();
@@ -726,11 +789,14 @@ const events = {
     options = e;
     settings = { ...e.settings, ...settings };
     keyboard.s.codes = soft.s.codes = e.keys;
+    soft.s.layouts = e.pc_keyboard;
     about.push(['版本', e.version]);
     drawSettings();
+    begin();
   },
   broken: (e) => home.trouble(`网页出错了：${e.why}`),
   way: (e) => console.log(`connected over ${e.how}`),
+  channel: ({ n }) => session && farChannel(n),
   connected(e) {
     if (!session) return;
     const first = !session.up;
@@ -825,4 +891,8 @@ if (!isSecureContext) {
   // `?draw=planes`, `?draw=rgb`: as on browsers that can't do better, to test it.
   send({ op: 'open', canvas, draw: new URLSearchParams(location.search).get('draw') }, [canvas]);
 }
-home.start().catch(() => home.trouble('连不上提供这个网页的电脑。'));
+home.start().then(() => ready).then(() => {
+  home.link();
+  addEventListener('hashchange', () => !session && home.link());
+}).catch(() => home.trouble('连不上提供这个网页的电脑。'));
+if ('site' in document.documentElement.dataset) navigator.serviceWorker?.register('sw.js').catch((e) => console.log('not kept for offline:', e));

@@ -77,6 +77,8 @@ struct MobileControlPrefs: Equatable, Codable {
     /// 显示鼠标按键: the left / right / middle buttons and the wheel over the picture (鼠标指针 only).
     var showMouseButtons: Bool = true
     var toolbarHiding: ToolbarHiding = .never
+    /// The keyboard's page used last: it opens there.
+    var keyboardTab: KeyboardTab = .ime
 
     private static let storageKey = "uulan.mobile.controlPrefs"
     /// Versions before the four-button rail kept "folded" here.
@@ -96,6 +98,7 @@ struct MobileControlPrefs: Equatable, Codable {
         showTouchCursor = (try? c.decode(Bool.self, forKey: .showTouchCursor)) ?? d.showTouchCursor
         showMouseButtons = (try? c.decode(Bool.self, forKey: .showMouseButtons)) ?? d.showMouseButtons
         toolbarHiding = (try? c.decode(ToolbarHiding.self, forKey: .toolbarHiding)) ?? d.toolbarHiding
+        keyboardTab = (try? c.decode(KeyboardTab.self, forKey: .keyboardTab)) ?? d.keyboardTab
     }
 
     static func load() -> MobileControlPrefs {
@@ -119,55 +122,42 @@ struct MobileControlPrefs: Equatable, Codable {
 
 // MARK: - Connection Preset
 
-enum ConnectionPreset: String, CaseIterable, Identifiable {
-    case officeSmooth
-    case balanced120
+/// The same as on Android (ConnectionPreset.ALL).
+enum ConnectionPreset: CaseIterable, Identifiable {
+    case balanced
+    case best60
+    case lowData
     case gaming144
-    case crispText444
+    case crispText
 
-    var id: String { rawValue }
+    var id: Self { self }
 
     var title: String {
         switch self {
-        case .officeSmooth: return "省流"
-        case .balanced120: return "高帧日常"
-        case .gaming144: return "最高帧率"
-        case .crispText444: return hevc444Supported() ? "4:4:4 清晰文字" : "原画 90fps"
+        case .balanced: return "超清 120fps"
+        case .best60: return "原画 60fps"
+        case .lowData: return "省流 60fps"
+        case .gaming144: return "原画 144fps"
+        case .crispText: return hevc444Supported() ? "4:4:4 清晰文字" : "原画 90fps"
         }
     }
 
-    var subtitle: String {
+    private var values: (fps: Int, quality: UulanQuality, codec: UulanCodecPref, chroma444: Bool) {
         switch self {
-        case .officeSmooth: return "60 fps · 流畅 · 自动编码"
-        case .balanced120: return "120 fps · 超清 · 自动编码"
-        case .gaming144: return "144 fps · 原画 · 自动编码"
-        case .crispText444: return hevc444Supported() ? "90 fps · 原画 · HEVC 4:4:4" : "90 fps · 原画 · 自动编码"
+        case .balanced: return (120, .ultra, .auto, false)
+        case .best60: return (60, .original, hevcDecodeSupported() ? .hevc : .auto, false)
+        case .lowData: return (60, .smooth, .auto, false)
+        case .gaming144: return (144, .original, .auto, false)
+        case .crispText: return (90, .original, .auto, hevc444Supported())
         }
     }
 
     func apply(to settings: inout UulanConnectionSettings) {
-        switch self {
-        case .officeSmooth:
-            settings.fps = 60
-            settings.quality = .smooth
-            settings.codec = .auto
-            settings.chroma444 = false
-        case .balanced120:
-            settings.fps = 120
-            settings.quality = .ultra
-            settings.codec = .auto
-            settings.chroma444 = false
-        case .gaming144:
-            settings.fps = 144
-            settings.quality = .original
-            settings.codec = .auto
-            settings.chroma444 = false
-        case .crispText444:
-            settings.fps = 90
-            settings.quality = .original
-            settings.codec = .auto
-            settings.chroma444 = hevc444Supported()
-        }
+        (settings.fps, settings.quality, settings.codec, settings.chroma444) = values
+    }
+
+    func matches(_ s: UulanConnectionSettings) -> Bool {
+        values == (s.fps, s.quality, s.codec, s.chroma444)
     }
 }
 
@@ -210,14 +200,21 @@ struct SecondScreenMemory: Equatable {
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var config: UulanMobileConfig
+    @Published var config: UulanMobileConfig {
+        didSet { if config.hosts != oldValue.hosts { arrange() } }
+    }
     @Published var mobilePrefs: MobileControlPrefs {
         didSet { mobilePrefs.save() }
     }
     @Published private(set) var secondScreens = SecondScreenMemory.load() {
         didSet { secondScreens.save() }
     }
-    @Published var discoveredHosts: [DiscoveredHost] = []
+    /// 设备页's computers, each once, in 局域网 or 外网.
+    @Published private(set) var devices: [KnownDevice] = []
+    /// A search has come back: only then can one be missing.
+    @Published private(set) var looked = false
+    /// On Wi-Fi (or a cable).
+    @Published private(set) var onLan = true
     @Published var isDiscovering = false
     @Published var isConnecting = false
     @Published var connectError: String?
@@ -227,7 +224,9 @@ final class AppState: ObservableObject {
 
     private var connectionEpoch: UInt64 = 0
     private var saveConfigWork: DispatchWorkItem?
-    private var savePrefsWork: DispatchWorkItem?
+    /// What the last search came back with.
+    private var found: (hosts: [DiscoveredHost], raw: String) = ([], "[]")
+    private var network: NetworkWatch?
 
     init() {
         MobileBridge.initialize()
@@ -251,6 +250,13 @@ final class AppState: ObservableObject {
         ViewerSession.localScreen = (
             Int(max(px.width, px.height)), Int(min(px.width, px.height)), Int(UIScreen.main.nativeScale * 100)
         )
+        arrange()
+        network = NetworkWatch { [weak self] onLan in
+            MainActor.assumeIsolated {
+                self?.onLan = onLan
+                if self?.activeSession == nil { self?.refreshDiscovery() }
+            }
+        }
     }
 
     var connectionSettings: UulanConnectionSettings {
@@ -310,14 +316,39 @@ final class AppState: ObservableObject {
             let found = MobileBridge.discover(port: 47800, saved: saved, timeoutMs: 800)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.discoveredHosts = found
+                self.found = found
+                self.looked = true
+                self.arrange()
                 self.isDiscovering = false
             }
         }
     }
 
-    /// Parses "192.168.1.20" or "192.168.1.20:47800" into (host, port).
+    /// Sorts the computers into their areas again: something was found, or is kept or forgotten.
+    private func arrange() {
+        let (devices, moved) = MobileBridge.devices(hosts: config.hosts, found: found, looked: looked)
+        self.devices = devices
+        if let moved, moved != config.hosts {
+            config.hosts = moved
+            saveConfig()
+        }
+    }
+
+    /// The computer at an address or 设备码 that was typed: a known one, or a new one. nil: it is neither.
+    func device(at typed: String) -> KnownDevice? {
+        guard let at = Self.parseAddress(typed) else { return nil }
+        let code = MobileBridge.deviceCode(typed) ?? ""
+        return devices.first { d in
+            d.addr == at.host && d.port == at.port || !code.isEmpty && d.code == code
+                || d.saved.contains { $0.addr == at.host && $0.port == at.port }
+        } ?? KnownDevice(far: !code.isEmpty, addr: at.host, port: at.port, code: code)
+    }
+
+    /// Parses "192.168.1.20", "192.168.1.20:47800" or a 设备码 into (host, port).
     static func parseAddress(_ raw: String, defaultPort: UInt16 = 47800) -> (host: String, port: UInt16)? {
+        if let code = MobileBridge.deviceCode(raw) {
+            return code.isEmpty ? nil : (code.replacingOccurrences(of: " ", with: ""), defaultPort)
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         // IPv6 [addr]:port
@@ -355,8 +386,8 @@ final class AppState: ObservableObject {
     }
 
     /// Whether it was last a second screen of that computer (and not its remote control).
-    func wasScreen(of addr: String, port: UInt16) -> Bool {
-        secondScreens.screenOf.contains("\(addr):\(port)")
+    func wasScreen(of device: KnownDevice) -> Bool {
+        ([device.id] + device.saved.map(\.id)).contains { secondScreens.screenOf.contains($0) }
     }
 
     private func keep(_ use: SecondScreenUse) {
@@ -366,8 +397,9 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
-    func forgetHost(_ host: SavedHostEntry) {
-        config.hosts.removeAll { $0.addr == host.addr && $0.port == host.port }
+    func forget(_ device: KnownDevice) {
+        let gone = Set(device.saved.map(\.id))
+        config.hosts.removeAll { gone.contains($0.id) }
         saveConfig()
     }
 
@@ -381,7 +413,7 @@ final class AppState: ObservableObject {
         secondScreen: SecondScreenUse? = nil
     ) {
         guard let parsed = Self.parseAddress(rawAddress) else {
-            connectError = "请输入有效的 IP 地址或 IP:端口"
+            connectError = "地址或设备码不对"
             return
         }
         guard !password.isEmpty else {
@@ -401,7 +433,7 @@ final class AppState: ObservableObject {
             settings.chroma444 = false
         }
         let resolvedNative: (width: Int, height: Int)? = nativeSize ?? {
-            guard let host = discoveredHosts.first(where: { $0.addr == parsed.host && $0.port == parsed.port }) else {
+            guard let host = found.hosts.first(where: { $0.addr == parsed.host && $0.port == parsed.port }) else {
                 return nil
             }
             let disp = host.displays.first(where: { $0.id == displayId })
@@ -417,7 +449,7 @@ final class AppState: ObservableObject {
             nativeSize: resolvedNative,
             viewport: ScreenOrientation.sessionPixels
         )
-        let knownOS = discoveredHosts.first { $0.addr == parsed.host && $0.port == parsed.port }?.os
+        let knownOS = found.hosts.first { $0.addr == parsed.host && $0.port == parsed.port }?.os
             ?? savedHost(addr: parsed.host, port: parsed.port)?.os
         let screen = secondScreen.map { OwnScreen.size(portrait: $0.portrait) }
         let deviceName = UIDevice.current.name
@@ -448,7 +480,8 @@ final class AppState: ObservableObject {
                         // A second screen's display is gone afterwards: the one watched before stays.
                         displayId: secondScreen == nil ? session.info.displayId : displayId,
                         lastUsed: UInt64(Date().timeIntervalSince1970),
-                        os: session.info.hostOS
+                        os: session.info.hostOS,
+                        deviceId: session.info.hostId.isEmpty ? nil : session.info.hostId
                     )
                     self.rememberHost(entry)
                     if let secondScreen {
@@ -500,11 +533,12 @@ final class AppState: ObservableObject {
     }
 
     private func rememberHost(_ host: SavedHostEntry) {
-        config.hosts.removeAll { $0.addr == host.addr && $0.port == host.port }
-        config.hosts.insert(host, at: 0)
-        if config.hosts.count > 20 {
-            config.hosts.removeLast(config.hosts.count - 20)
+        // (By its own id, wherever it was before.)
+        var hosts = config.hosts.filter {
+            $0.id != host.id && !($0.deviceId != nil && $0.deviceId == host.deviceId && $0.port == host.port)
         }
+        hosts.insert(host, at: 0)
+        config.hosts = Array(hosts.prefix(20))
         saveConfig()
     }
 }

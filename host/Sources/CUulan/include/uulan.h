@@ -73,7 +73,6 @@ void uulan_net_clipboard_files(const UulanNet *h, const char *clip_json);
 void uulan_net_withdraw_clipboard_files(const UulanNet *h);
 void uulan_net_viewport(const UulanNet *h, uint32_t w, uint32_t hgt);
 void uulan_net_visible(const UulanNet *h, bool visible);
-void uulan_net_privacy(const UulanNet *h, bool on);
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY
 /// (a = state, data = what to tell the user).
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
@@ -176,8 +175,6 @@ uint16_t uulan_key_from_mac(uint16_t keycode);
 /// `files`: files and pictures copied here are announced.
 uint64_t uulan_clip_new(bool files);
 void uulan_clip_free(uint64_t h);
-/// Files or a picture copied here were announced last.
-bool uulan_clip_announced(uint64_t h);
 void uulan_clip_reset(uint64_t h);
 /// The pasteboard changed here. `kind`: 0 something else, 1 files (`data` a JSON array of paths),
 /// 2 a picture (PNG), 3 text (UTF-8). Returns 0 nothing, 1 send the text, 2 announce the files,
@@ -324,8 +321,6 @@ char *uulan_host_files_list(uint32_t token, uint32_t clip);
 /// Host, off the main thread: fetches viewer's `clip` into a staged folder over host's file connection.
 /// JSON {"paths": [...]} or {"error": "..."}.
 char *uulan_host_files_fetch(uint32_t token, uint32_t clip);
-/// Host: cancels an incoming file batch on host's file connection.
-bool uulan_host_files_cancel_recv(uint32_t token);
 /// Host: sends a notice text to the viewer over the file connection.
 void uulan_host_notice(uint32_t token, const char *text);
 

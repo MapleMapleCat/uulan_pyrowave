@@ -1,7 +1,7 @@
 {
   "name": "uulan 网页控制",
   "short_name": "uulan",
-  "start_url": "/",
+  "start_url": "./",
   "display": "fullscreen",
   "display_override": ["fullscreen", "standalone"],
   "background_color": "#101216",

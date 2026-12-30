@@ -515,12 +515,6 @@ impl RegionCoder {
         self
     }
 
-    /// Updates the session's target frame rate so the mode chooser can trigger region updates
-    /// when full-size encoding falls short of it on localized changes.
-    pub fn set_target_fps(&mut self, fps: u32) {
-        self.chooser.target_fps = fps;
-    }
-
     /// Whether atlas encoders can be had at once. Until then changes go as plain pictures (or
     /// without an encoder): opening the first one takes a few hundred milliseconds. True unless
     /// told otherwise.

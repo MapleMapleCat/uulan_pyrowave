@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::net::frame_msg;
+use crate::secure::{FileNonce, Keys, Opener, Sealer, Side, TAG};
 
 /// What the page does for the link.
 pub trait Page: Send {
@@ -104,8 +105,26 @@ enum Wanted {
     Fetch,
 }
 
-pub struct CarriedFiles {
+/// The page, for what goes to the host: encrypted once there are keys.
+struct Out {
     page: Box<dyn Page>,
+    seal: Option<Sealer>,
+}
+
+impl Out {
+    fn send(&mut self, frame: Vec<u8>) {
+        match &self.seal {
+            Some(s) => self.page.send(&s.message(frame)),
+            None => self.page.send(&frame),
+        }
+    }
+}
+
+pub struct CarriedFiles {
+    page: Out,
+    /// The session is encrypted: what this connection's keys come from.
+    keys: Option<(Keys, FileNonce)>,
+    unseal: Option<Opener>,
     unread: Vec<u8>,
     /// The host has taken the connection.
     open: bool,
@@ -134,9 +153,13 @@ const GONE: &str = "连接已断开";
 impl CarriedFiles {
     /// A new connection to the host's control port carries this, for the session with `token`.
     pub fn new(token: u32, mut page: Box<dyn Page>) -> CarriedFiles {
-        page.send(&frame_msg(FILE_HELLO, &token.to_le_bytes()));
+        let sealed = crate::secure::session_keys(token).map(|k| (k.file_hello(token), k));
+        let hello = sealed.as_ref().map_or(token.to_le_bytes().to_vec(), |((hello, _), _)| hello.clone());
+        page.send(&frame_msg(FILE_HELLO, &hello));
         CarriedFiles {
-            page,
+            page: Out { page, seal: None },
+            keys: sealed.map(|((_, mine), k)| (k, mine)),
+            unseal: None,
             unread: Vec::new(),
             open: false,
             closed: false,
@@ -235,7 +258,7 @@ impl CarriedFiles {
                 let Some(b) = self.inc.as_mut().filter(|b| !b.stopped) else { return false };
                 b.stopped = true;
                 let (id, label) = (b.id, b.label.clone());
-                self.page.save(id, Save::Discard);
+                self.page.page.save(id, Save::Discard);
                 let mut w = Writer::with_capacity(8);
                 w.u32(id).u8(FILE_CANCEL_USER).str16("");
                 self.message(FILE_CANCEL, &w.0);
@@ -263,7 +286,7 @@ impl CarriedFiles {
         s.at = Some(at + bytes.len() as u64);
         s.done += bytes.len() as u64;
         for part in bytes.chunks(FILE_CHUNK) {
-            self.page.send(&frame_msg(FILE_DATA, part));
+            self.page.send(frame_msg(FILE_DATA, part));
         }
         self.progress();
         self.go_on();
@@ -274,7 +297,7 @@ impl CarriedFiles {
         let Some(b) = self.inc.as_mut().filter(|b| b.id == id && !b.stopped) else { return };
         b.stopped = true;
         let label = b.label.clone();
-        self.page.save(id, Save::Discard);
+        self.page.page.save(id, Save::Discard);
         let mut c = Writer::with_capacity(8 + why.len());
         c.u32(id).u8(FILE_CANCEL_ERROR).str16(&why);
         self.message(FILE_CANCEL, &c.0);
@@ -317,13 +340,19 @@ impl CarriedFiles {
         let mut left = &unread[..];
         while let Some((head, rest)) = left.split_first_chunk::<4>() {
             let len = u32::from_le_bytes(*head) as usize;
-            if len == 0 || len > 1 << 21 {
+            if len == 0 || len > (1 << 21) + TAG {
                 self.refused("被控端版本较旧，不支持文件传输，请更新它");
                 return;
             }
             let Some((msg, rest)) = rest.split_at_checked(len) else { break };
             left = rest;
-            self.got(msg[0], &msg[1..]);
+            match &mut self.unseal {
+                None => self.got(msg[0], &msg[1..]),
+                Some(o) => match o.message(msg.to_vec()).filter(|m| !m.is_empty()) {
+                    Some(m) => self.got(m[0], &m[1..]),
+                    None => return self.lost(),
+                },
+            }
             if self.closed {
                 return;
             }
@@ -343,9 +372,14 @@ impl CarriedFiles {
         match ty {
             FILE_HELLO if !self.open => match body.first() {
                 Some(0) => {
+                    if let Some((keys, mine)) = self.keys.take() {
+                        let Some(theirs) = FileNonce::read(&body[1..]) else { return self.refused("被控端没有加密文件连接") };
+                        let (seal, open) = keys.files(&mine, &theirs, Side::Viewer);
+                        (self.page.seal, self.unseal) = (Some(seal), Some(open));
+                    }
                     self.open = true;
                     for m in std::mem::take(&mut self.early) {
-                        self.page.send(&m);
+                        self.page.send(m);
                     }
                     self.go_on();
                 }
@@ -359,7 +393,7 @@ impl CarriedFiles {
                 self.wants.remove(&req);
                 let purpose = if code == FILE_FOR_FETCH { Purpose::Fetch(req) } else { Purpose::Save };
                 let now = now_us();
-                self.page.save(id, Save::Begin { purpose, label: &label, files, total });
+                self.page.page.save(id, Save::Begin { purpose, label: &label, files, total });
                 self.events.push(FileEvent::Progress { dir: Dir::Recv, id, label: label.clone(), done: 0, total, bytes_per_s: 0.0, queued: 0, purpose });
                 self.inc = Some(Receiving { id, label, total, done: 0, purpose, cur: None, stopped: false, started: now, last: now, meter: Meter::new(now) });
             }
@@ -375,9 +409,9 @@ impl CarriedFiles {
                             return Err(format!("无效的文件名「{path}」"));
                         }
                         if kind == 1 {
-                            self.page.save(id, Save::Folder(&clean));
+                            self.page.page.save(id, Save::Folder(&clean));
                         } else {
-                            self.page.save(id, Save::File { path: &clean, size });
+                            self.page.page.save(id, Save::File { path: &clean, size });
                             b.cur = Some((path, size, 0));
                         }
                         Ok(())
@@ -390,7 +424,7 @@ impl CarriedFiles {
                                 if got > size {
                                     Err(format!("「{path}」收到的数据比大小多"))
                                 } else {
-                                    self.page.save(id, Save::Data(body));
+                                    self.page.page.save(id, Save::Data(body));
                                     Ok(())
                                 }
                             }
@@ -400,7 +434,7 @@ impl CarriedFiles {
                     _ => match b.cur.take() {
                         Some((path, want, got)) if want != got => Err(format!("「{path}」没有收完整（{} / {}）", size(got), size(want))),
                         Some(_) => {
-                            self.page.save(id, Save::FileEnd);
+                            self.page.page.save(id, Save::FileEnd);
                             Ok(())
                         }
                         None => Ok(()),
@@ -486,7 +520,7 @@ impl CarriedFiles {
     fn end_receiving(&mut self, how: Result<bool, String>) {
         let Some(b) = self.inc.take().filter(|b| !b.stopped) else { return };
         let (dir, id, label) = (Dir::Recv, b.id, b.label);
-        self.page.save(id, if how == Ok(true) { Save::Done } else { Save::Discard });
+        self.page.page.save(id, if how == Ok(true) { Save::Done } else { Save::Discard });
         self.events.push(match how {
             Ok(true) => {
                 let secs = now_us().saturating_sub(b.started) as f64 / 1e6;
@@ -523,7 +557,7 @@ impl CarriedFiles {
                 let Some(o) = self.queue.pop_front() else { return };
                 let total = o.source.items().iter().map(|i| i.size).sum();
                 let files = o.source.items().iter().filter(|i| !i.dir).count() as u32;
-                self.page.send(&frame_msg(FILE_BATCH, &batch_head(o.id, files, total, &o.label, o.code, o.req)));
+                self.page.send(frame_msg(FILE_BATCH, &batch_head(o.id, files, total, &o.label, o.code, o.req)));
                 let now = now_us();
                 self.out = Some(Sending { o, total, done: 0, index: 0, at: None, skipped: 0, started: now, last: 0, meter: Meter::new(now) });
                 self.progress();
@@ -532,7 +566,7 @@ impl CarriedFiles {
             let Some(item) = s.o.source.items().get(s.index) else {
                 let mut end = Writer::with_capacity(8);
                 end.u32(s.o.id).u8(FILE_END_OK);
-                self.page.send(&frame_msg(FILE_BATCH_END, &end.0));
+                self.page.send(frame_msg(FILE_BATCH_END, &end.0));
                 let s = self.out.take().unwrap();
                 let secs = now_us().saturating_sub(s.started) as f64 / 1e6;
                 let (dir, id, label, purpose) = (Dir::Send, s.o.id, s.o.label, s.o.purpose);
@@ -544,7 +578,7 @@ impl CarriedFiles {
                 None => {
                     let mut b = Writer::with_capacity(item.rel.len() + 16);
                     b.u8(item.dir as u8).u64(if item.dir { 0 } else { item.size }).str16(&item.rel);
-                    self.page.send(&frame_msg(FILE_BEGIN, &b.0));
+                    self.page.send(frame_msg(FILE_BEGIN, &b.0));
                     if item.dir {
                         s.index += 1;
                         continue;
@@ -554,16 +588,16 @@ impl CarriedFiles {
                 }
             };
             if at == item.size {
-                self.page.send(&frame_msg(FILE_END, &[]));
+                self.page.send(frame_msg(FILE_END, &[]));
                 s.index += 1;
                 s.at = None;
                 continue;
             }
             match &s.o.source {
-                Source::Page(_) => return self.page.read(s.o.id, s.index, at, (item.size - at).min(READ as u64) as usize),
+                Source::Page(_) => return self.page.page.read(s.o.id, s.index, at, (item.size - at).min(READ as u64) as usize),
                 Source::Memory(item, bytes) => {
                     for part in bytes[s.o.from as usize..][..item.size as usize].chunks(FILE_CHUNK) {
-                        self.page.send(&frame_msg(FILE_DATA, part));
+                        self.page.send(frame_msg(FILE_DATA, part));
                     }
                     s.at = Some(item.size);
                     s.done = item.size;
@@ -595,7 +629,7 @@ impl CarriedFiles {
             _ => end.u32(id).u8(FILE_END_FAILED),
         };
         if !matches!(stop, Stop::Lost) {
-            self.page.send(&frame_msg(FILE_BATCH_END, &end.0));
+            self.page.send(frame_msg(FILE_BATCH_END, &end.0));
         }
         self.events.push(match stop {
             Stop::Cancelled => FileEvent::Cancelled { dir, id, label, by_peer: false },
@@ -637,7 +671,7 @@ impl CarriedFiles {
 
     fn message(&mut self, ty: u8, body: &[u8]) {
         if !self.closed {
-            self.page.send(&frame_msg(ty, body));
+            self.page.send(frame_msg(ty, body));
         }
     }
 

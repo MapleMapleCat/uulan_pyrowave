@@ -550,23 +550,12 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
 /// (`detachCurrent` ends the session there is, `ViewerSession.leave`, and returns what that did.)
 public final class ViewerReconnectCoordinator {
     private let lock = NSLock()
-    private var _lastGoodParams: ViewerParams
+    private var lastGoodParams: ViewerParams
     private var generation: UInt64 = 0
     private var isCancelled = false
 
-    public var lastGoodParams: ViewerParams {
-        lock.lock(); defer { lock.unlock() }
-        return _lastGoodParams
-    }
-
     public init(initialParams: ViewerParams) {
-        self._lastGoodParams = initialParams
-    }
-
-    public func updateBaseline(_ params: ViewerParams) {
-        lock.lock()
-        _lastGoodParams = params
-        lock.unlock()
+        self.lastGoodParams = initialParams
     }
 
     public func cancel() {
@@ -598,7 +587,7 @@ public final class ViewerReconnectCoordinator {
         }
         generation &+= 1
         let gen = generation
-        var fallback = _lastGoodParams
+        var fallback = lastGoodParams
         lock.unlock()
 
         var attempt = newParams
@@ -618,7 +607,7 @@ public final class ViewerReconnectCoordinator {
                         return
                     }
                     self.lock.lock()
-                    self._lastGoodParams = newParams
+                    self.lastGoodParams = newParams
                     self.lock.unlock()
                     attachSession(next)
                     onReconnected(next.info)
@@ -672,7 +661,7 @@ public final class ViewerReconnectCoordinator {
         }
         generation &+= 1
         let gen = generation
-        var attempt = _lastGoodParams
+        var attempt = lastGoodParams
         lock.unlock()
 
         if let sc = screen, sc.width > 0, sc.height > 0 {
@@ -699,7 +688,7 @@ public final class ViewerReconnectCoordinator {
                             return
                         }
                         self.lock.lock()
-                        self._lastGoodParams = attempt
+                        self.lastGoodParams = attempt
                         self.lock.unlock()
                         attachSession(next)
                         onReconnected(next.info)

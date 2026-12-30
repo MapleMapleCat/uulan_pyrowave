@@ -61,7 +61,8 @@ pub fn window_size(base: (u32, u32), viewport: Option<(u32, u32)>, congest: usiz
 /// The controller's bitrate is for the full session size; a smaller stream needs less: by its
 /// pixels down to 2560×1440, below that by the square root (smaller pictures get more bits per
 /// pixel, so text stays crisp), at least half of what 2560×1440 gets. So a window of some size takes
-/// the same whether the display behind it is 2K or 4K.
+/// the same whether the display behind it is 2K or 4K. Never less than 2 Mbit/s, unless a far link
+/// has no more.
 pub fn effective_kbps(kbps: u32, base: (u32, u32), cur: (u32, u32)) -> u32 {
     effective_kbps_for(kbps, base, cur, false)
 }
@@ -75,7 +76,7 @@ pub fn effective_kbps_for(kbps: u32, base: (u32, u32), cur: (u32, u32), pyrowave
     let (base, cur) = (area(base), area(cur));
     let knee = base.min(2560.0 * 1440.0);
     let ratio = (cur.min(knee) / knee).sqrt().max(0.5) * cur.clamp(knee, base) / base;
-    ((kbps as f64 * ratio) as u32).max(floor)
+    ((kbps as f64 * ratio) as u32).max(kbps.min(floor))
 }
 
 /// The kbps for a minimized viewer: the frame rate drops to HIDDEN_FPS and the bitrate with it.
@@ -138,14 +139,16 @@ impl RegionRates {
         }
     }
 
-    /// The frame rate and bitrate (at the session's full size) now, for `ctrl`'s.
-    pub fn now(&self, fps: u32, kbps: u32, net_cap_kbps: u32) -> (u32, u32) {
-        if !self.active || self.fps <= fps {
+    /// The frame rate and bitrate (at the session's full size) now, for `ctrl`'s. `most`: the link
+    /// isn't worth more.
+    pub fn now(&self, fps: u32, kbps: u32, net_cap_kbps: u32, most: u32) -> (u32, u32) {
+        let region = self.fps.min(most);
+        if !self.active || region <= fps {
             return (fps, kbps);
         }
         // The controller turned the bitrate down with the frame rate.
-        let up = (kbps as u64 * self.fps as u64).div_ceil(fps.max(1) as u64);
-        (self.fps, (up.min(net_cap_kbps as u64) as u32).max(kbps))
+        let up = (kbps as u64 * region as u64).div_ceil(fps.max(1) as u64);
+        (region, (up.min(net_cap_kbps as u64) as u32).max(kbps))
     }
 }
 
@@ -259,21 +262,23 @@ mod tests {
         // Whole pictures: the controller's rates.
         assert!(!r.sent(60, Some(60), 144));
         r.changed(&cut(144, 100, REASON_ENCODE));
-        assert_eq!(r.now(100, 69_444, 100_000), (100, 69_444));
+        assert_eq!(r.now(100, 69_444, 100_000, u32::MAX), (100, 69_444));
         // Region updates go on at the rate from before, within what the network is good for.
         assert!(!r.sent(50, Some(6), 100));
-        assert_eq!(r.now(100, 69_444, 100_000), (144, 100_000));
-        assert_eq!(r.now(100, 50_000, 50_000), (144, 50_000));
+        assert_eq!(r.now(100, 69_444, 100_000, u32::MAX), (144, 100_000));
+        assert_eq!(r.now(100, 50_000, 50_000, u32::MAX), (144, 50_000));
+        // Far away: not that many.
+        assert_eq!(r.now(40, 4_000, 4_000, 60), (60, 4_000));
         // Whole pictures again: what they did at that rate is not the controller's doing.
         assert!(r.sent(55, Some(50), 100));
-        assert_eq!(r.now(100, 69_444, 100_000), (100, 69_444));
+        assert_eq!(r.now(100, 69_444, 100_000, u32::MAX), (100, 69_444));
         assert!(!r.sent(50, Some(50), 100));
         // Few pictures, or none: the next change starts at the full rate.
         assert!(!r.sent(5, Some(5), 100));
-        assert_eq!(r.now(100, 69_444, 100_000).0, 144);
+        assert_eq!(r.now(100, 69_444, 100_000, u32::MAX).0, 144);
         // Too fast for the viewer.
         r.changed(&cut(100, 90, REASON_DECODE));
-        assert_eq!(r.now(90, 62_500, 100_000), (90, 62_500));
+        assert_eq!(r.now(90, 62_500, 100_000, u32::MAX), (90, 62_500));
         // Region updates themselves too many for the encoder: back to the controller's rate first.
         let mut r = RegionRates::new(144);
         r.changed(&cut(144, 100, REASON_ENCODE));
@@ -281,9 +286,9 @@ mod tests {
             r.sent(70, Some(0), 100);
         }
         r.changed(&cut(100, 90, REASON_ENCODE));
-        assert_eq!(r.now(90, 62_500, 100_000).0, 100);
+        assert_eq!(r.now(90, 62_500, 100_000, u32::MAX).0, 100);
         r.changed(&cut(90, 72, REASON_ENCODE));
-        assert_eq!(r.now(72, 50_000, 100_000).0, 90);
+        assert_eq!(r.now(72, 50_000, 100_000, u32::MAX).0, 90);
         // A drag after a still screen starts with whole pictures, few but slow: not their doing.
         let mut r = RegionRates::new(144);
         for _ in 0..4 {
@@ -291,10 +296,10 @@ mod tests {
         }
         r.sent(44, Some(8), 144);
         r.changed(&cut(144, 120, REASON_ENCODE));
-        assert_eq!(r.now(120, 100_000, 120_000).0, 144);
+        assert_eq!(r.now(120, 100_000, 120_000, u32::MAX).0, 144);
         // A stream without them.
         r.sent(70, None, 72);
-        assert_eq!(r.now(72, 50_000, 100_000).0, 72);
+        assert_eq!(r.now(72, 50_000, 100_000, u32::MAX).0, 72);
     }
 
     #[test]

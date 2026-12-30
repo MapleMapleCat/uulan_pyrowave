@@ -21,6 +21,7 @@ class TouchGestureStateMachineTest {
     private fun createMachine(
         mode: TouchMode = TouchMode.Trackpad,
         naturalScroll: Boolean = true,
+        zoom: Float = 1f,
     ): Pair<TouchGestureStateMachine, MutableList<Event>> {
         val events = ArrayList<Event>()
         val layout = PictureLayout().apply {
@@ -28,6 +29,7 @@ class TouchGestureStateMachineTest {
             viewHeight = 1000
             pictureWidth = 1000
             pictureHeight = 1000
+            this.zoom = zoom
         }
         val sm = TouchGestureStateMachine(
             layout = layout,
@@ -212,5 +214,34 @@ class TouchGestureStateMachineTest {
         assertTrue(events.any { it is Event.Haptic })
         assertTrue(events.any { it is Event.Btn && it.button == UulanNative.BUTTON_RIGHT && it.down })
         sm.onUp(250f, 750f, 700L, false)
+    }
+
+    @Test
+    fun directModeSecondTapCloseByClicksWhereTheFirstDid() {
+        fun lefts(second: Pair<Float, Float>, at: Long, zoomed: Boolean = false): List<Pair<Float, Float>> {
+            val (sm, events) = createMachine(TouchMode.Direct, zoom = if (zoomed) 2f else 1f)
+            sm.onDown(250f, 750f, 1000L)
+            sm.onUp(252f, 751f, 1060L, false)
+            sm.onDown(second.first, second.second, at)
+            sm.onUp(second.first, second.second, at + 60, false)
+            return events.filterIsInstance<Event.Btn>().filter { it.button == UulanNative.BUTTON_LEFT && it.down }.map { it.x to it.y }
+        }
+        for (zoomed in listOf(false, true)) {
+            val (a, b) = lefts(270f to 735f, 1180L, zoomed)
+            assertEquals(a, b)
+        }
+        // Somewhere else, or later: a click of its own.
+        assertEquals(0.4f to 0.75f, lefts(400f to 750f, 1180L)[1])
+        assertEquals(0.27f to 0.735f, lefts(270f to 735f, 1500L)[1])
+
+        // A drag starts where the finger is.
+        val (sm, events) = createMachine(TouchMode.Direct)
+        sm.onDown(250f, 750f, 1000L)
+        sm.onUp(250f, 750f, 1060L, false)
+        sm.onDown(270f, 735f, 1180L)
+        sm.onSingleMove(400f, 700f, 1220L)
+        val down = events.filterIsInstance<Event.Btn>().last { it.down }
+        assertEquals(0.27f to 0.735f, down.x to down.y)
+        sm.onUp(400f, 700f, 1300L, false)
     }
 }

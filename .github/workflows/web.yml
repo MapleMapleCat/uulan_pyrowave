@@ -1,0 +1,100 @@
+name: web
+
+# The browser viewer as a website (tools/package-web.sh): every push to main that changes it goes
+# to the gh-pages branch, which GitHub Pages serves at the address of PAGE (crates/core/src/code.rs).
+# Pull requests only build and check it. The Rust tests are in build.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/web/page/**"
+      - "crates/web/site/**"
+      - "crates/web-viewer/**"
+      - "crates/core/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/package-web.sh"
+      - ".github/workflows/web.yml"
+  pull_request:
+    paths:
+      - "crates/web/page/**"
+      - "crates/web/site/**"
+      - "crates/web-viewer/**"
+      - "crates/core/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/package-web.sh"
+      - ".github/workflows/web.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web:
+    name: Website
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+
+      - name: Package
+        run: tools/package-web.sh
+
+      # Every script and the WebAssembly must load: only then does the start page say more than that.
+      - name: The page starts
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/web &
+          sleep 1
+          google-chrome --headless=new --no-sandbox --virtual-time-budget=10000 --dump-dom http://localhost:8000/ > page.html
+          grep -q 'id="via"' page.html
+          if grep -q '正在准备…' page.html; then
+            echo "::error::the page does not start"
+            exit 1
+          fi
+
+      - name: Publish
+        if: github.repository == 'jizizr/uulan' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --depth=1 origin gh-pages
+          git worktree add --detach site FETCH_HEAD
+          # By content: sw.js keeps its size from version to version.
+          rsync -rc --delete --exclude=.git dist/web/ site/
+          cd site
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing new."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -qm "uulan 网页控制端（${GITHUB_SHA::7}）"
+          git push origin HEAD:gh-pages
+          # A push with the workflow's own token does not make GitHub Pages take the new version.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
+          version=$(grep -o 'uulan-[0-9a-f]\{16\}' sw.js | head -1)
+          for _ in $(seq 60); do
+            if curl -fsS "https://$(cat CNAME)/sw.js?$GITHUB_SHA" | grep -qF "$version"; then
+              echo "https://$(cat CNAME)/ serves $version."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::https://$(cat CNAME)/ still serves another version"
+          exit 1

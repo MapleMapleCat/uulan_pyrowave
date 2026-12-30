@@ -70,7 +70,11 @@ pub fn connect_failed(addr: std::net::SocketAddr, e: &std::io::Error) -> String 
     } else {
         ""
     };
+    let far = matches!(addr.ip(), std::net::IpAddr::V4(ip) if crate::discovery::is_overlay(ip));
     match e.kind() {
+        TimedOut | HostUnreachable | NetworkUnreachable if far => {
+            format!("连不上 {addr}：这是远程地址，两台设备都要登录并打开 Tailscale（或同类软件），对方电脑也要开着")
+        }
         TimedOut => format!(
             "连接 {addr} 超时：对方电脑没开机、不在同一个局域网，或被防火墙挡住了\
              （Windows 第一次打开 uulan 时，防火墙弹窗要允许它访问「专用网络」）"
@@ -537,6 +541,8 @@ mod tests {
         assert!(t.contains("超时") && t.contains("防火墙"), "{t}");
         let t = connect_failed(addr, &Error::from(ErrorKind::HostUnreachable));
         assert!(t.contains("网络不通"), "{t}");
+        let t = connect_failed("100.64.0.9:47800".parse().unwrap(), &Error::from(ErrorKind::TimedOut));
+        assert!(t.contains("远程") && !t.contains("局域网"), "{t}");
         assert!(connection_broke(&Error::from(ErrorKind::UnexpectedEof)).contains("关闭了连接"));
         assert!(connection_broke(&Error::from(ErrorKind::ConnectionReset)).contains("重置"));
         assert!(host_not_found("studio-mac.local").contains("「studio-mac.local」"));
@@ -548,9 +554,10 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let host = std::thread::spawn(move || {
+            // Before anything is agreed on, a refusal comes as it always did.
             let (mut s, _) = l.accept().unwrap();
             let (ty, _) = read_msg(&mut s).unwrap();
-            assert_eq!(ty, crate::proto::T_HELLO);
+            assert_eq!(ty, crate::proto::T_SECURE);
             write_msg(&mut s, crate::proto::T_HELLO_ACK, &ack).unwrap();
         });
         let p = Params {

@@ -162,10 +162,6 @@ final class ClipboardSync {
         }
     }
 
-    var isOwnFilesActive: Bool {
-        ownFiles >= 0 && pb.changeCount == ownFiles
-    }
-
     private func poll() {
         guard !isStopped else { return }
         let cc = pb.changeCount

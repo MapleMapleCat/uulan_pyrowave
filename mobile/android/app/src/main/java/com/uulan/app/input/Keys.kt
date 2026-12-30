@@ -44,12 +44,6 @@ object Keys {
 
     fun isExtended(scancode: Int): Boolean = (scancode and 0xFF00) == 0xE000
 
-    fun isModifier(scancode: Int): Boolean =
-        scancode == CTRL || scancode == CTRL_RIGHT ||
-            scancode == SHIFT || scancode == SHIFT_RIGHT ||
-            scancode == ALT || scancode == ALT_RIGHT ||
-            scancode == WIN || scancode == WIN_RIGHT
-
     /** Maps a printable ASCII character to `(scancode, needsShift)` on a US keyboard layout. */
     fun forChar(c: Char): Pair<Int, Boolean>? {
         val v = UulanNative.keyForChar(c.code)

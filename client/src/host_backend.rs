@@ -96,6 +96,17 @@ impl uulan_ui::HostBackend for WinHost {
         uulan_web::available()
     }
 
+    fn set_p2p(&self, code: Option<&uulan_core::code::Code>) -> Result<(), String> {
+        let g = self.server.lock().unwrap();
+        // (The system host does as the saved settings say.)
+        let Some(s) = g.as_ref() else { return Ok(()) };
+        s.set_p2p(code).map_err(|e| format!("{e:#}"))
+    }
+
+    fn try_p2p_server(&self, server: &str) -> uulan_ui::ServersTried {
+        uulan_core::known::try_server(server)
+    }
+
     fn disconnect(&self) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             return s.disconnect();

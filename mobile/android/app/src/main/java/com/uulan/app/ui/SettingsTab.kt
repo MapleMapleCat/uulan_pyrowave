@@ -86,7 +86,7 @@ fun SettingsTab(
                 SmallTitle(text = "画质与编码")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     WindowDropdownPreference(
-                        title = "目标帧率",
+                        title = "帧率",
                         items = FPS_CHOICES.map { "$it fps" },
                         selectedIndex = FPS_CHOICES.indexOf(settings.fps).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -94,8 +94,7 @@ fun SettingsTab(
                         },
                     )
                     WindowDropdownPreference(
-                        title = "画质档位",
-                        summary = "只影响压缩程度（码率），不改变画面大小",
+                        title = "画质",
                         items = Quality.entries.map { it.label },
                         selectedIndex = Quality.entries.indexOf(settings.quality).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -136,7 +135,7 @@ fun SettingsTab(
                     }
                     val hevcAvailable = uiState.codecSummary?.hevcAvailable != false
                     val codecItems = CodecPref.entries.map { c ->
-                        if (c == CodecPref.Hevc && !hevcAvailable) "${c.label}（本机不支持硬解）" else c.label
+                        if (c == CodecPref.Hevc && !hevcAvailable) "${c.label}（这台设备不能解码）" else c.label
                     }
                     val effectiveCodecIdx = if (!hevcAvailable && settings.codec == CodecPref.Hevc) {
                         0
@@ -144,12 +143,8 @@ fun SettingsTab(
                         CodecPref.entries.indexOf(settings.codec).coerceAtLeast(0)
                     }
                     WindowDropdownPreference(
-                        title = "视频编码",
-                        summary = if (hevcAvailable) {
-                            "自动模式优先用 HEVC，对方显卡编 HEVC 更慢时用 H.264"
-                        } else {
-                            "当前设备不支持 HEVC 硬件解码，已限制使用 H.264"
-                        },
+                        title = "编码",
+                        summary = if (hevcAvailable) null else "这台设备不能解码 HEVC，用 H.264",
                         items = codecItems,
                         selectedIndex = effectiveCodecIdx,
                         onSelectedIndexChange = { idx ->
@@ -163,9 +158,9 @@ fun SettingsTab(
                     SwitchPreference(
                         title = "4:4:4 清晰文字（办公/代码）",
                         summary = when {
-                            !hevc444Supported -> "当前设备不支持 4:4:4 硬件解码"
-                            settings.codec == CodecPref.H264 -> "仅 H.265 (HEVC) 支持 4:4:4，请切换为自动或 HEVC"
-                            else -> "需要双方硬件编解码支持，不支持时自动回退 4:2:0"
+                            !hevc444Supported -> "这台设备不能解码"
+                            settings.codec == CodecPref.H264 -> "需要 HEVC，现在选的是 H.264"
+                            else -> "小字和彩色文字更清楚，要对方显卡支持"
                         },
                         checked = allow444 && settings.chroma444,
                         enabled = allow444,
@@ -177,7 +172,7 @@ fun SettingsTab(
                     )
                     WindowDropdownPreference(
                         title = "传输分辨率上限",
-                        summary = "默认按手机屏幕的大小传，放大时自动更清楚。对方显卡编码太慢、帧率上不去时可以限制",
+                        summary = "对方编码 4K 太慢、帧率上不去时再限制",
                         items = Resolution.entries.map { it.label },
                         selectedIndex = Resolution.entries.indexOf(settings.maxResolution).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -191,11 +186,11 @@ fun SettingsTab(
 
         item(key = "audio_clipboard") {
             SettingsCenteredGroup {
-                SmallTitle(text = "声音与剪贴板")
+                SmallTitle(text = "会话")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
-                        title = "传输系统声音",
-                        summary = "48 kHz 立体声低延迟音频流",
+                        title = "声音",
+                        summary = "播放对方电脑的声音",
                         checked = settings.audio,
                         onCheckedChange = { on ->
                             engine.updateSettings { it.copy(audio = on) }
@@ -203,7 +198,7 @@ fun SettingsTab(
                     )
                     SwitchPreference(
                         title = "剪贴板同步",
-                        summary = "文本双向同步，支持文件剪贴板收发",
+                        summary = "两边复制的文字和文件自动同步",
                         checked = settings.clipboard,
                         onCheckedChange = { on ->
                             engine.updateSettings { it.copy(clipboard = on) }
@@ -211,15 +206,15 @@ fun SettingsTab(
                     )
                     SwitchPreference(
                         title = "光标画进视频",
-                        summary = "关闭时本地叠加绘制远程光标以获得最低延迟",
+                        summary = "显示对方画面里的鼠标指针；关着时用本机的，手感更快",
                         checked = settings.cursorInVideo,
                         onCheckedChange = { on ->
                             engine.updateSettings { it.copy(cursorInVideo = on) }
                         },
                     )
                     SwitchPreference(
-                        title = "Ctrl 与 Command 互换",
-                        summary = "外接键盘控制不同系统主机时自动映射快捷键",
+                        title = "Ctrl 与 ⌘ 互换",
+                        summary = "接了实体键盘时用",
                         checked = settings.swapCtrlCmd,
                         onCheckedChange = { on ->
                             engine.updateSettings { it.copy(swapCtrlCmd = on) }
@@ -232,10 +227,10 @@ fun SettingsTab(
 
         item(key = "touch_control") {
             SettingsCenteredGroup {
-                SmallTitle(text = "触控与操控")
+                SmallTitle(text = "触摸")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     WindowDropdownPreference(
-                        title = "默认操控模式",
+                        title = "触控方式",
                         summary = mobile.touchMode.note,
                         items = TouchMode.entries.map { it.label },
                         selectedIndex = TouchMode.entries.indexOf(mobile.touchMode).coerceAtLeast(0),
@@ -276,7 +271,7 @@ fun SettingsTab(
                     }
                     SwitchPreference(
                         title = "显示鼠标按键",
-                        summary = "鼠标指针模式下，在画面上显示左键、右键、中键和滚轮",
+                        summary = "触控方式是「鼠标指针」时，画面上有左键、右键、中键和滚轮",
                         checked = mobile.showMouseButtons,
                         onCheckedChange = { on ->
                             engine.updateMobilePrefs { it.copy(showMouseButtons = on) }
@@ -292,24 +287,22 @@ fun SettingsTab(
                         },
                     )
                     SwitchPreference(
-                        title = "自然滚轮方向",
-                        summary = "双指滑动方向与手机列表滚动方向一致",
+                        title = "自然滚动",
+                        summary = "双指滑动时，画面跟着手指走",
                         checked = mobile.naturalScroll,
                         onCheckedChange = { on ->
                             engine.updateMobilePrefs { it.copy(naturalScroll = on) }
                         },
                     )
                     SwitchPreference(
-                        title = "触觉反馈",
-                        summary = "长按右键或拖拽触发轻微震动反馈",
+                        title = "震动反馈",
                         checked = mobile.hapticFeedback,
                         onCheckedChange = { on ->
                             engine.updateMobilePrefs { it.copy(hapticFeedback = on) }
                         },
                     )
                     SwitchPreference(
-                        title = "会话期间屏幕常亮",
-                        summary = "防止远程桌面查看期间自动熄屏断流",
+                        title = "保持屏幕常亮",
                         checked = mobile.keepScreenOn,
                         onCheckedChange = { on ->
                             engine.updateMobilePrefs { it.copy(keepScreenOn = on) }
@@ -322,10 +315,10 @@ fun SettingsTab(
 
         item(key = "appearance_section") {
             SettingsCenteredGroup {
-                SmallTitle(text = "外观与界面")
+                SmallTitle(text = "外观")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     WindowDropdownPreference(
-                        title = "主题外观",
+                        title = "主题",
                         items = Appearance.entries.map { it.label },
                         selectedIndex = Appearance.entries.indexOf(appearance).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -333,7 +326,7 @@ fun SettingsTab(
                         },
                     )
                     SwitchPreference(
-                        title = "会话中显示统计浮窗",
+                        title = "显示统计",
                         checked = settings.showStats,
                         onCheckedChange = { on ->
                             engine.updateSettings { it.copy(showStats = on) }
@@ -342,9 +335,9 @@ fun SettingsTab(
                     BasicComponent(
                         title = "隐私屏图片",
                         summary = if (uiState.hasPrivacyImage) {
-                            "已设置自定义图片，开启隐私屏时将在对方电脑显示（点此更换）"
+                            "开启隐私屏时，对方屏幕显示你选的图片"
                         } else {
-                            "默认黑屏，开启隐私屏时在对方电脑显示（点此选图）"
+                            "开启隐私屏时，对方屏幕显示黑屏。点这里选图片"
                         },
                         onClick = {
                             engine.clearPrivacyImageMessage()
@@ -353,7 +346,7 @@ fun SettingsTab(
                     )
                     if (uiState.hasPrivacyImage) {
                         BasicComponent(
-                            title = "恢复隐私屏黑屏",
+                            title = "恢复黑屏",
                             onClick = { engine.clearPrivacyImage() },
                         )
                     }

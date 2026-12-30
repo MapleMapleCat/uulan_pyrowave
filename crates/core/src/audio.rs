@@ -10,9 +10,11 @@
 //!   less latency) once there were none for a while. It is got there by playing up to 0.4 % faster
 //!   or slower, which nobody hears. That also makes up for the two sound cards' clocks, which never
 //!   quite agree.
+//! - From far away it comes as Opus ([`crate::opus`]), whose decoder covers holes itself.
 //! - When it does run dry, the sound fades out, and in again once there is enough for delays like
 //!   this one.
 
+use crate::proto::AUDIO_OPUS;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -48,13 +50,23 @@ pub struct AudioQueue {
     pub lost: AtomicU64,
     /// Times the queue ran dry in the middle of the sound.
     pub dropouts: AtomicU64,
+    /// Lost packets are put together again from others up to this much later (0: they aren't): the
+    /// queue holds that much.
+    pub repair_ms: AtomicU64,
     /// Packets are missing (so that `missing` costs nothing while none are).
     holes: AtomicBool,
 }
 
 struct Packet {
     capture_us: u64,
-    pcm: Vec<i16>,
+    frames: usize,
+    sound: Sound,
+}
+
+enum Sound {
+    Pcm(Vec<i16>),
+    /// Unpacked in sequence: each goes on from the one before.
+    Opus(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -69,6 +81,8 @@ struct Inner {
     /// The sequence number `buf` goes on with, and the capture time that has.
     next: Option<u32>,
     next_us: u64,
+    /// The sound at the end of `buf` came out of this.
+    opus: Option<Opus>,
     /// Packets after a hole.
     ahead: BTreeMap<u32, Packet>,
     /// When a missing packet was last asked for, and how often.
@@ -79,6 +93,8 @@ struct Inner {
     /// How late a packet came that found the queue dry (ms), or that the source had paused.
     dry: Option<Dry>,
     last_arrival_us: u64,
+    /// At least this is left after the tightest pull, if more than SPARE_MS.
+    spare_ms: f64,
     /// Wait for this much before playing (ms): what the queue usually holds, more after a dropout.
     start_ms: f64,
     /// Frames consumed for each one played.
@@ -88,6 +104,21 @@ struct Inner {
     /// The least left after a pull, less `gained`, in each of the last periods; the current first.
     least: VecDeque<f64>,
     period_frames: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::opus::Decoder as Opus;
+/// (Not offered by the browser page.)
+#[cfg(target_arch = "wasm32")]
+struct Opus;
+#[cfg(target_arch = "wasm32")]
+impl Opus {
+    fn new(_: u32, _: usize) -> Option<Opus> {
+        None
+    }
+    fn packet(&mut self, _: &[u8], _: usize) -> Vec<i16> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +141,15 @@ impl AudioQueue {
         let (Some(seq), Some(cap), Some(rate), Some(ch), Some(frames)) = (r.u32(), r.u64(), r.u32(), r.u8(), r.u16()) else {
             return false;
         };
+        if ch & AUDIO_OPUS != 0 {
+            let (Some(len), data) = (r.u16(), r.rest()) else { return false };
+            if data.is_empty() || data.len() != len as usize || !(1..=5760).contains(&frames) {
+                return false;
+            }
+            let packet = Packet { capture_us: cap, frames: frames as usize, sound: Sound::Opus(data.to_vec()) };
+            self.put(seq, rate, (ch & !AUDIO_OPUS) as u16, packet, now_us);
+            return true;
+        }
         let pcm = r.rest();
         if ch == 0 || pcm.len() != frames as usize * ch as usize * 2 {
             return false;
@@ -121,7 +161,12 @@ impl AudioQueue {
     /// `pcm`: interleaved s16le, whole frames.
     pub(crate) fn push(&self, seq: u32, capture_us: u64, rate: u32, channels: u16, pcm: &[u8], now_us: u64) {
         let pcm: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-        if rate < 1000 || channels == 0 || pcm.is_empty() {
+        let frames = pcm.len() / channels.max(1) as usize;
+        self.put(seq, rate, channels, Packet { capture_us, frames, sound: Sound::Pcm(pcm) }, now_us);
+    }
+
+    fn put(&self, seq: u32, rate: u32, channels: u16, packet: Packet, now_us: u64) {
+        if rate < 1000 || channels == 0 || packet.frames == 0 {
             return;
         }
         let mut i = self.inner.lock().unwrap();
@@ -129,8 +174,8 @@ impl AudioQueue {
             *i = Inner { rate, channels: channels as usize, speed: 1.0, ..Default::default() };
         }
         self.packets.fetch_add(1, Relaxed);
-        i.arrived(capture_us, now_us);
-        let packet = Packet { capture_us, pcm };
+        i.arrived(packet.capture_us, now_us);
+        i.spare_ms = self.repair_ms.load(Relaxed) as f64;
         match i.next.map(|n| seq.wrapping_sub(n) as i32) {
             Some(d) if (-FAR..0).contains(&d) => return, // a copy, or covered up by now
             Some(d) if (1..FAR).contains(&d) => {
@@ -139,8 +184,9 @@ impl AudioQueue {
             Some(0) => i.append(packet),
             Some(_) => {
                 i.ahead.clear();
+                i.opus = None;
                 i.join(packet, 0);
-                i.next = Some(seq);
+                i.next = Some(seq.wrapping_add(1));
             }
             None => {
                 i.next = Some(seq);
@@ -150,7 +196,7 @@ impl AudioQueue {
         i.append_ahead();
         self.holes.store(!i.ahead.is_empty(), Relaxed);
         if i.level_ms() > MAX_MS {
-            let surplus = i.frames(i.level_ms() - i.start_ms.max(SPARE_MS));
+            let surplus = i.frames(i.level_ms() - i.start_ms.max(i.spare()));
             i.skip(surplus);
         }
     }
@@ -256,6 +302,10 @@ impl Inner {
         (ms.max(0.0) * self.rate as f64 / 1000.0) as usize
     }
 
+    fn spare(&self) -> f64 {
+        self.spare_ms.max(SPARE_MS)
+    }
+
     fn ms(&self, frames: f64) -> f64 {
         frames * 1000.0 / self.rate as f64
     }
@@ -269,7 +319,7 @@ impl Inner {
     fn level(&self) -> f64 {
         let ahead = self.ahead.values().next_back().map_or(0, |p| {
             p.capture_us.saturating_sub(self.next_us).min(1_000_000) as usize * self.rate as usize / 1_000_000
-                + p.pcm.len() / self.channels
+                + p.frames
         });
         (self.left() + ahead) as f64
     }
@@ -289,9 +339,35 @@ impl Inner {
     }
 
     fn append(&mut self, p: Packet) {
-        self.next_us = p.capture_us + (p.pcm.len() / self.channels) as u64 * 1_000_000 / self.rate as u64;
         self.next = self.next.map(|n| n.wrapping_add(1));
-        self.buf.extend(p.pcm);
+        if matches!(p.sound, Sound::Opus(_)) != self.opus.is_some() && !self.buf.is_empty() {
+            // The host went over to the other kind: what comes doesn't quite meet what was.
+            self.opus = None;
+            self.join(p, 0);
+        } else {
+            let pcm = self.unpack(p);
+            self.buf.extend(pcm);
+        }
+    }
+
+    /// The samples of the next packet.
+    fn unpack(&mut self, p: Packet) -> Vec<i16> {
+        self.next_us = p.capture_us + p.frames as u64 * 1_000_000 / self.rate as u64;
+        match p.sound {
+            Sound::Pcm(pcm) => {
+                self.opus = None;
+                pcm
+            }
+            Sound::Opus(data) => {
+                if self.opus.is_none() {
+                    self.opus = Opus::new(self.rate, self.channels);
+                }
+                match &mut self.opus {
+                    Some(o) => o.packet(&data, p.frames),
+                    None => vec![0; p.frames * self.channels],
+                }
+            }
+        }
     }
 
     fn append_ahead(&mut self) {
@@ -305,6 +381,18 @@ impl Inner {
         let (&seq, _) = self.ahead.first_key_value()?;
         let p = self.ahead.remove(&seq)?;
         let lost = seq.wrapping_sub(self.next.unwrap_or(seq));
+        if let (Some(o), Sound::Opus(_), true) = (&mut self.opus, &p.sound, lost <= 20) {
+            // It goes on by itself, and into what follows.
+            for _ in 0..lost {
+                self.buf.extend(o.packet(&[], p.frames));
+            }
+            let pcm = self.unpack(p);
+            self.buf.extend(pcm);
+            self.next = Some(seq.wrapping_add(1));
+            self.append_ahead();
+            return Some(lost);
+        }
+        self.opus = None;
         // As long as the capture times say, at most 5.3 ms a packet.
         let hole = (p.capture_us.saturating_sub(self.next_us) * self.rate as u64 / 1_000_000) as usize;
         self.join(p, hole.min(lost as usize * self.frames(16.0 / 3.0)));
@@ -314,18 +402,22 @@ impl Inner {
     }
 
     /// Appends a packet that doesn't go on where the last one ended, `hole` frames later.
-    fn join(&mut self, mut p: Packet, hole: usize) {
+    fn join(&mut self, p: Packet, hole: usize) {
         let ch = self.channels;
-        let fade = self.frames(2.5).min(p.pcm.len() / ch).max(1);
+        // What a decoder starts with is late by this much, with nothing before it.
+        let late = if self.opus.is_none() && matches!(p.sound, Sound::Opus(_)) { self.frames(2.5).min(p.frames / 2) } else { 0 };
+        let mut pcm = self.unpack(p);
+        let new = &mut pcm[late * ch..];
+        let fade = self.frames(2.5).min(new.len() / ch).max(1);
+        let hole = hole + late;
         let cover = self.carry_on(hole + fade);
         self.buf.extend(&cover[..hole * ch]);
-        for (f, (new, old)) in p.pcm.chunks_exact_mut(ch).zip(cover[hole * ch..].chunks_exact(ch)).enumerate() {
+        for (f, (new, old)) in new.chunks_exact_mut(ch).zip(cover[hole * ch..].chunks_exact(ch)).enumerate() {
             for (n, o) in new.iter_mut().zip(old) {
                 *n = (*o as i32 + (*n as i32 - *o as i32) * f as i32 / fade as i32) as i16;
             }
         }
-        self.next = None;
-        self.append(p);
+        self.buf.extend(&pcm[late * ch..]);
     }
 
     /// `n` frames that go on from the end of what is here: its last wave again and again, fading out
@@ -376,7 +468,7 @@ impl Inner {
     fn ready(&mut self, prebuffer_ms: f64) -> bool {
         if let Some(Dry::Late(ms)) = self.dry {
             // Next time a delay like this finds enough.
-            self.start_ms = (self.start_ms + 5.0).max(ms + SPARE_MS);
+            self.start_ms = (self.start_ms + 5.0).max(ms + self.spare());
             self.dry = Some(Dry::Paused);
         }
         self.start_ms = self.start_ms.clamp(prebuffer_ms, MAX_START_MS.max(prebuffer_ms));
@@ -390,7 +482,7 @@ impl Inner {
         self.speed = 1.0;
         self.gained = 0.0;
         self.period_frames = 0;
-        self.least = VecDeque::from([self.frames(SPARE_MS) as f64]);
+        self.least = VecDeque::from([self.frames(self.spare()) as f64]);
         true
     }
 
@@ -412,7 +504,7 @@ impl Inner {
         let left = level - want as f64 - self.gained;
         self.least[0] = self.least[0].min(left);
         let least = self.least.iter().copied().fold(f64::INFINITY, f64::min) + self.gained;
-        let bend = ((self.ms(least) - SPARE_MS) * BEND_PER_MS).clamp(-MAX_BEND, MAX_BEND);
+        let bend = ((self.ms(least) - self.spare()) * BEND_PER_MS).clamp(-MAX_BEND, MAX_BEND);
         // From nothing to the most in 200 ms.
         let step = MAX_BEND * t / 200.0;
         self.speed += (1.0 + bend - self.speed).clamp(-step, step);

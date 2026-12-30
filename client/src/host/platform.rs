@@ -400,6 +400,9 @@ impl Files for WinFiles {
     fn stage_dir(&self) -> PathBuf {
         super::user_stage()
     }
+    fn place(&self, staged: bool) -> crate::files::Place {
+        super::user_place(staged)
+    }
     fn browse(&self) -> Arc<Browse> {
         super::browse()
     }

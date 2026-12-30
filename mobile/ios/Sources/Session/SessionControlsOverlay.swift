@@ -58,6 +58,16 @@ struct SessionControlsOverlay: View {
         var panelWidth: CGFloat { min(340, max(300, size.width * 0.36)) }
         var panelHeight: CGFloat { min(size.height * 0.58, 560) }
 
+        /// 电脑键盘 in the shape that fits, and how high it is: its keys are then about as large as a
+        /// phone's own, and some of the picture is left.
+        func pcKeys(_ keyboard: PCKeyboard) -> PCKeyboard.Block { size.width >= 600 ? keyboard.wide : keyboard.tall }
+        func pcHeight(_ keyboard: PCKeyboard) -> CGFloat {
+            let rows = CGFloat(pcKeys(keyboard).rows.count)
+            return size.width >= 600
+                ? min(max(size.height * 0.5, 34 * rows), 52 * rows)
+                : min(max(size.height * 0.42, 28 * rows), 46 * rows)
+        }
+
         /// What lies over the picture. The panel does not count sideways: it opens over the picture,
         /// which stays where it is.
         var coveredRight: CGFloat { wide && railShown && !dockOpen ? railWidth : 0 }
@@ -225,9 +235,13 @@ struct SessionControlsOverlay: View {
     }
 
     private func dock(_ l: Layout) -> some View {
-        KeyboardDock(
+        let keyboard = MobileBridge.pcKeyboard(hostOS: viewModel.info.hostOS)
+        return KeyboardDock(
             viewModel: viewModel,
             upright: !l.wide,
+            pcStrip: keyboard.strip,
+            pcKeys: l.pcKeys(keyboard),
+            pcHeight: l.pcHeight(keyboard),
             shortcutsHeight: l.wide ? l.size.height * 0.46 : min(320, l.size.height * 0.38),
             leading: l.insets.leading,
             trailing: l.insets.trailing

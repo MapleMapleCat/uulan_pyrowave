@@ -6,10 +6,11 @@
 #   tools/release-notes.sh ios-v0.1.0 > notes.md      the iOS app
 # Each app is released on its own and lists only the commits that touch it: the desktop apps
 # leave out commits that only change the phone apps (mobile/ and their build files), a phone app
-# takes the commits to its own folder and the shared Rust code (crates/core, crates/mobile-ffi;
-# iOS also host/Sources/UulanAppleCore). A scope naming another app drops a commit as well:
+# takes the commits to its own folder and the shared Rust code (crates/core, crates/mobile-ffi,
+# crates/p2p; iOS also host/Sources/UulanAppleCore). A scope naming another app drops a commit as well:
 # "fix(android): …" is left out of the desktop and iOS notes ("mobile" is both phones; "mac",
-# "macos", "windows", "desktop" the desktop apps).
+# "macos", "windows", "desktop" the desktop apps; "web" the browser viewer, which comes with the
+# desktop apps).
 #
 # Commit subjects read "type: 说明" or "type(scope): 说明" (Conventional Commits), written for
 # users, and are sorted by type:
@@ -28,15 +29,15 @@ phone_build=(tools/build-android.sh tools/build-android-ffi.sh tools/package-and
 case $tag in
   android-v[0-9]*)
     app=android prefix=android-v own=mobile/android
-    paths=(mobile/android crates/core crates/mobile-ffi tools/build-android.sh tools/build-android-ffi.sh
+    paths=(mobile/android crates/core crates/mobile-ffi crates/p2p tools/build-android.sh tools/build-android-ffi.sh
       tools/package-android.sh .github/workflows/android.yml)
-    other_scopes='ios|mac|macos|windows|desktop'
+    other_scopes='ios|mac|macos|windows|desktop|web'
     ;;
   ios-v[0-9]*)
     app=ios prefix=ios-v own=mobile/ios
-    paths=(mobile/ios crates/core crates/mobile-ffi host/Sources/UulanAppleCore host/Package.swift tools/build-ios.sh
+    paths=(mobile/ios crates/core crates/mobile-ffi crates/p2p host/Sources/UulanAppleCore host/Package.swift tools/build-ios.sh
       tools/build-ios-ffi.sh tools/package-ios-ipa.sh .github/workflows/ios.yml)
-    other_scopes='android|mac|macos|windows|desktop'
+    other_scopes='android|mac|macos|windows|desktop|web'
     ;;
   v[0-9]*)
     app=desktop prefix=v own=

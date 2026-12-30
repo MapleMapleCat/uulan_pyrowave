@@ -28,6 +28,7 @@ import com.uulan.app.BuildConfig
 import com.uulan.app.core.MainUiState
 import com.uulan.app.core.SessionEngine
 import com.uulan.app.core.UpdateUiState
+import com.uulan.app.model.TouchMode
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
@@ -68,15 +69,11 @@ fun AboutTab(
     ) {
         item(key = "app_info") {
             AboutCenteredGroup {
-                SmallTitle(text = "uulan 远程桌面")
+                SmallTitle(text = "uulan")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     BasicComponent(
-                        title = "应用版本",
-                        summary = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 协议 v2",
-                    )
-                    BasicComponent(
-                        title = "定位与特性",
-                        summary = "纯局域网直连、无中转服务器、硬件低延迟编解码与本地零延迟光标叠加",
+                        title = "版本",
+                        summary = "${BuildConfig.VERSION_NAME} · 协议 v2",
                     )
                     BasicComponent(
                         title = "文件保存位置",
@@ -101,14 +98,14 @@ fun AboutTab(
                         BasicComponent(
                             title = "前往下载 ${found.label}",
                             summary = (found.notes.map { "· $it" } +
-                                "在 GitHub 发布页下载 ${found.asset}，直接安装覆盖现在这个，设置和连过的电脑都会保留。")
+                                "下载 ${found.asset} 直接安装，设置和连过的电脑都会保留")
                                 .joinToString("\n"),
                             onClick = { runCatching { uriHandler.openUri(found.url) } },
                         )
                     }
                 }
                 Text(
-                    text = "打开 app 时在后台查一次 GitHub 上的发布（最多 12 小时一次），只读版本号，不发送本机的任何信息。",
+                    text = "最多 12 小时到 GitHub 查一次，不发送本机的任何信息",
                     fontSize = 12.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -116,21 +113,17 @@ fun AboutTab(
             }
         }
 
-        item(key = "ports_info") {
+        item(key = "gestures_guide") {
             AboutCenteredGroup {
-                SmallTitle(text = "网络与端口")
+                SmallTitle(text = "手势")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     BasicComponent(
-                        title = "控制与文件传输（TCP）",
-                        summary = "默认端口 47800（握手、键鼠可靠指令、剪贴板与文件传输）",
+                        title = TouchMode.Trackpad.label,
+                        summary = "单指拖动：移动指针\n轻点：左键\n双指轻点：右键\n三指轻点：中键\n长按后拖动：按住左键拖\n双指滑动：滚动，放大后是平移画面\n双指捏合：缩放画面",
                     )
                     BasicComponent(
-                        title = "音视频流与光标移动（UDP）",
-                        summary = "默认端口 47801（PORT+1，DSCP EF + NACK 重传，无抖动缓冲）",
-                    )
-                    BasicComponent(
-                        title = "局域网设备发现（UDP）",
-                        summary = "默认端口 47802（PORT+2，局域网广播自动发现主机）",
+                        title = TouchMode.Direct.label,
+                        summary = "轻点：左键\n长按：右键\n单指拖动：按住左键拖，放大后是平移画面\n双指滑动：滚动\n双指捏合：缩放画面",
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -139,49 +132,21 @@ fun AboutTab(
 
         item(key = "codec_caps") {
             AboutCenteredGroup {
-                SmallTitle(text = "本机 MediaCodec 硬件解码能力")
+                SmallTitle(text = "这台设备的解码")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     BasicComponent(
-                        title = "设备型号与系统",
-                        summary = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                        title = "型号",
+                        summary = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}",
                     )
                     BasicComponent(
-                        title = "H.264 (AVC) 解码器",
-                        summary = buildString {
-                            append(codecs?.h264Decoder ?: "未检测到")
-                            if (codecs?.h264LowLatency == true) append(" · 支持 FEATURE_LowLatency")
-                            append("\n实时上限：${codecs?.h264MaxRealTime ?: "未知"}")
-                        },
+                        title = "H.264",
+                        summary = codecs?.h264Decoder?.let { "$it\n${codecs.h264MaxRealTime}" } ?: "不支持",
                     )
                     BasicComponent(
-                        title = "HEVC (H.265) 解码器",
-                        summary = buildString {
-                            append(codecs?.hevcDecoder ?: "未检测到硬件 HEVC")
-                            if (codecs?.hevcLowLatency == true) append(" · 支持 FEATURE_LowLatency")
-                            append("\n实时上限：${codecs?.hevcMaxRealTime ?: "不可用"}")
-                            append(" · 4:4:4 硬解：${if (codecs?.hevc444Available == true) "支持" else "不支持"}")
-                        },
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-            }
-        }
-
-        item(key = "gestures_guide") {
-            AboutCenteredGroup {
-                SmallTitle(text = "触控与外接键鼠手势")
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    BasicComponent(
-                        title = "触控板模式（默认）",
-                        summary = "• 单指拖动：移动远程鼠标指针\n• 单指轻点：左键点击\n• 长按半秒后拖动（或双击并按住拖动）：左键拖拽\n• 双指轻点：右键点击\n• 双指滑动：滚轮（放大时双指平移）\n• 三指轻点：中键点击\n• 双指捏合：1x–4x 缩放画面",
-                    )
-                    BasicComponent(
-                        title = "直触模式与虚拟鼠标",
-                        summary = "• 单指轻点：直接点击点击位置；单指拖动：拖拽\n• 长按：右键点击（放大时单指平移，长按后拖动左键）\n• 可在控制面板开启「虚拟鼠标浮窗」辅助精准点击与滚轮",
-                    )
-                    BasicComponent(
-                        title = "外接键盘与鼠标",
-                        summary = "• 支持蓝牙/USB 鼠标悬停、左右中键及侧键、滚轮与游戏模式指针捕获\n• 支持外接键盘完整扫描码，控制 macOS 时可互换 Ctrl 与 Command",
+                        title = "HEVC",
+                        summary = codecs?.hevcDecoder?.let {
+                            "$it\n${codecs.hevcMaxRealTime} · 4:4:4 ${if (codecs.hevc444Available) "支持" else "不支持"}"
+                        } ?: "不支持",
                     )
                 }
             }

@@ -15,6 +15,7 @@ on:
       - "tools/package-ios-ipa.sh"
       - ".github/workflows/android.yml"
       - ".github/workflows/ios.yml"
+      - ".github/workflows/web.yml"
   pull_request:
     paths-ignore:
       - "mobile/**"
@@ -24,6 +25,7 @@ on:
       - "tools/package-ios-ipa.sh"
       - ".github/workflows/android.yml"
       - ".github/workflows/ios.yml"
+      - ".github/workflows/web.yml"
   workflow_dispatch:
 
 concurrency:
@@ -64,7 +66,10 @@ jobs:
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         run: echo "UULAN_NIGHTLY_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
+      # Without link-time optimization: minutes for each test program, and only the size is at stake.
       - name: Test
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
         run: cargo test --workspace --release
 
       # Signed with uulan's own certificate (self-signed; the repository secrets hold it). macOS
@@ -158,6 +163,8 @@ jobs:
         run: Add-Content -Path $env:GITHUB_ENV -Value "UULAN_NIGHTLY_SHA=$($env:GITHUB_SHA.Substring(0, 7))"
 
       - name: Test
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
         run: cargo test --workspace --release
 
       - name: NSIS

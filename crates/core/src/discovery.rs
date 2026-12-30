@@ -1,5 +1,6 @@
 //! Finds uulan hosts on the LAN by UDP broadcast (port = control port + 2).
 
+use crate::code::Code;
 use crate::proto::*;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
@@ -276,6 +277,9 @@ fn request() -> Vec<u8> {
 /// Asks one host directly (unicast) for its name and displays.
 pub fn probe(host: &str, port: u16, wait: Duration) -> Option<Found> {
     use std::net::ToSocketAddrs;
+    if Code::parse(host).is_some() {
+        return None;
+    }
     let ip = match (host, port + 2).to_socket_addrs().ok()?.find(|a| a.is_ipv4())? {
         SocketAddr::V4(a) => *a.ip(),
         _ => return None,
@@ -318,7 +322,12 @@ fn is_broadcast_ipv4(ip: Ipv4Addr) -> bool {
 /// Large unicast sweeps (e.g. Android/iOS `/24` probes) are split across multiple sockets and paced
 /// so ARP-pending packets never exhaust a single socket's `SO_SNDBUF` or flood the Wi-Fi TX ring.
 pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duration) -> Vec<Found> {
-    let mut found = search(port, saved_hosts, wait, resolve);
+    // Known devices may be away from this LAN, or this one is.
+    let far: Vec<(String, u16)> = crate::known::far_away().into_iter().map(|(a, p)| (a.to_string(), p)).collect();
+    let far = far.iter().map(|(a, p)| (a.as_str(), *p));
+    // (First, and not among a phone's whole subnet, which is asked slowly.)
+    let hosts: Vec<(&str, u16)> = far.chain(saved_hosts.iter().copied()).collect();
+    let mut found = search(port, &hosts, wait, resolve);
     finish(&mut found);
     found
 }
@@ -326,6 +335,9 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
 /// The IPv4 addresses behind a saved host name.
 fn resolve(host: &str, port: u16) -> Vec<SocketAddrV4> {
     use std::net::ToSocketAddrs;
+    if Code::parse(host).is_some() {
+        return Vec::new();
+    }
     let Ok(addrs) = (host, port).to_socket_addrs() else { return Vec::new() };
     addrs
         .filter_map(|a| match a {
@@ -512,24 +524,63 @@ fn search(
     found
 }
 
-/// Labels each host with the local link that reaches it and sorts wired first.
+/// 100.64.0.0/10: what Tailscale (and Headscale) give their devices. Traffic there is encrypted and
+/// its devices signed in already.
+pub fn is_overlay(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && o[1] & 0xC0 == 64
+}
+
+/// An address of the open internet: neither a private network nor one this computer is on.
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || is_overlay(ip))
+        && !local_nets().iter().any(|n| n.ip & n.mask == u32::from(ip) & n.mask)
+}
+
+/// This computer's own address on such a network, if it is on one.
+pub fn overlay_address() -> Option<Ipv4Addr> {
+    // Which address packets to there leave from (their DNS server's; nothing is sent).
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("100.100.100.100:53").ok()?;
+    match s.local_addr().ok()? {
+        SocketAddr::V4(a) if is_overlay(*a.ip()) => Some(*a.ip()),
+        _ => None,
+    }
+}
+
 /// `ip` is this computer: loopback or one of its addresses (connecting to it shows its own
 /// screen inside itself, endlessly).
 pub fn is_this_computer(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_unspecified() || local_nets().iter().any(|n| n.ip == u32::from(ip))
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || local_nets().iter().any(|n| n.ip == u32::from(ip))
+        || is_overlay(ip) && overlay_address() == Some(ip)
 }
 
+/// `Found::via` of a device on a private network that reaches beyond the LAN (`is_overlay`).
+pub const FAR: &str = "远程";
+
+/// Labels each host with the local link that reaches it and sorts wired first.
 pub fn finish(found: &mut Vec<Found>) {
     let nets = local_nets();
     // This computer answers too when it is a host itself: not a device to connect to.
-    found.retain(|f| !f.addr.is_loopback() && !nets.iter().any(|n| n.ip == u32::from(f.addr)));
+    let own = overlay_address();
+    found.retain(|f| !f.addr.is_loopback() && Some(f.addr) != own && !nets.iter().any(|n| n.ip == u32::from(f.addr)));
+    // On this LAN as well: that way is the shorter one.
+    let here: Vec<(String, u16)> =
+        found.iter().filter(|f| !f.id.is_empty() && !is_overlay(f.addr)).map(|f| (f.id.clone(), f.port)).collect();
+    found.retain(|f| !is_overlay(f.addr) || !here.iter().any(|(id, port)| *id == f.id && *port == f.port));
     for f in found.iter_mut() {
-        f.via = link_kind(f.addr, &nets);
+        f.via = if is_overlay(f.addr) { FAR } else { link_kind(f.addr, &nets) };
+        if f.via == FAR {
+            f.mac_via = "";
+        }
     }
     // Wired on both ends first: it is the low-latency path when a Mac is reachable several ways.
     let rank = |v: &str| match v {
         "有线" => 0,
         "" => 1,
+        FAR => 3,
         _ => 2,
     };
     let score = |f: &Found| rank(f.via) + rank(f.mac_via);
@@ -594,6 +645,29 @@ mod tests {
         assert_eq!((f.id.as_str(), f.mac_via, f.os), ("0123456789abcdef0123456789abcdef", "Wi-Fi", OS_MAC));
         // A host older than it.
         assert_eq!(parse_reply(&reply(None), from).unwrap().id, "");
+    }
+
+    #[test]
+    fn a_device_here_is_not_listed_as_far_away_too() {
+        let at = |addr, id: &str| Found {
+            caps: 0,
+            addr,
+            port: DEFAULT_PORT,
+            version: VERSION,
+            name: "Mac mini".into(),
+            displays: Vec::new(),
+            via: "",
+            mac_via: "Wi-Fi",
+            os: OS_MAC,
+            id: id.into(),
+        };
+        let (lan, far) = (Ipv4Addr::new(203, 0, 113, 3), Ipv4Addr::new(100, 64, 3, 3));
+        let mut f = vec![at(far, "a"), at(lan, "a"), at(Ipv4Addr::new(100, 127, 0, 1), "b")];
+        finish(&mut f);
+        // (Windows also says which card leads to the first one.)
+        assert_eq!(f.iter().map(|f| (f.addr, f.via == FAR)).collect::<Vec<_>>(), [(lan, false), (Ipv4Addr::new(100, 127, 0, 1), true)]);
+        assert!(is_overlay(far) && !is_overlay(Ipv4Addr::new(100, 128, 0, 1)) && !is_overlay(Ipv4Addr::new(100, 63, 0, 1)));
+        assert!(is_public(Ipv4Addr::new(198, 51, 100, 7)) && !is_public(far) && !is_public(Ipv4Addr::new(10, 0, 0, 3)));
     }
 
     #[test]

@@ -70,9 +70,11 @@ usage: uulan                      open the main window
   --seconds N         with --headless: exit after N seconds
   --discover          list uulan hosts on the LAN and exit
 
-       uulan --host --password PW [--port N] [--web]
+       uulan --host --password PW [--port N] [--web] [--p2p] [--p2p-server HOST]
                       share this computer's screen without the main window
-                      (--web: also to browsers, at https://ADDRESS:PORT+3/)
+                      (--web: also to browsers, at https://ADDRESS:PORT+3/;
+                      --p2p: also from other networks, by the code it prints;
+                      --p2p-server: met at your own iroh-relay, too)
        uulan --install-service | --uninstall-service [--quiet]
                       (Windows, as administrator) the system service that lets the viewer
                       see and use the lock screen, the sign-in screen and UAC prompts
@@ -505,10 +507,25 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
     })
 }
 
+/// The person has to know it: it is what others type.
+fn own_code(server: String) -> uulan_core::code::Code {
+    let code = uulan_core::config::own_code(server);
+    eprintln!("设备码：{code}");
+    code
+}
+
+/// 外网直连 needs a better password than the LAN does.
+fn good_enough(password: &str, p2p: bool) -> Result<()> {
+    match uulan_core::password::check(password, true) {
+        Err(why) if p2p => bail!("--p2p: {why}"),
+        _ => Ok(()),
+    }
+}
+
 /// Command-line host on macOS: the same Swift host as the app's (with file transfer), no window.
 #[cfg(target_os = "macos")]
 fn run_host(args: &[String]) -> Result<()> {
-    let (mut port, mut password, mut web) = (proto::DEFAULT_PORT, String::new(), false);
+    let (mut port, mut password, mut web, mut p2p) = (proto::DEFAULT_PORT, String::new(), false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
@@ -516,18 +533,21 @@ fn run_host(args: &[String]) -> Result<()> {
             "--port" => port = val("--port")?.parse()?,
             "--password" => password = val("--password")?,
             "--web" => web = true,
+            "--p2p" => p2p = p2p.or(Some(String::new())),
+            "--p2p-server" => p2p = Some(uulan_core::config::check_server(&val("--p2p-server")?).map_err(anyhow::Error::msg)?),
             x => bail!("unknown host option {x}\n\n{USAGE}"),
         }
     }
     if password.is_empty() {
         bail!("--host needs --password");
     }
-    mac::run_host_cli(port, &password, web)
+    good_enough(&password, p2p.is_some())?;
+    mac::run_host_cli(port, &password, web, p2p.map(own_code))
 }
 
 #[cfg(windows)]
 fn run_host(args: &[String]) -> Result<()> {
-    let mut o = host::HostOptions::default();
+    let (mut o, mut p2p) = (host::HostOptions::default(), None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
@@ -535,6 +555,8 @@ fn run_host(args: &[String]) -> Result<()> {
             "--port" => o.port = val("--port")?.parse()?,
             "--password" => o.password = val("--password")?,
             "--web" => o.web = true,
+            "--p2p" => p2p = p2p.or(Some(String::new())),
+            "--p2p-server" => p2p = Some(uulan_core::config::check_server(&val("--p2p-server")?).map_err(anyhow::Error::msg)?),
             "--max-fps" => o.max_fps = val("--max-fps")?.parse()?,
             "--debug" => std::env::set_var("UULAN_ENC_DEBUG", "1"),
             x => bail!("unknown host option {x}\n\n{USAGE}"),
@@ -543,6 +565,8 @@ fn run_host(args: &[String]) -> Result<()> {
     if o.password.is_empty() {
         bail!("--host needs --password");
     }
+    good_enough(&o.password, p2p.is_some())?;
+    o.p2p = p2p.map(own_code);
     host::run(o)
 }
 

@@ -26,8 +26,8 @@ private func onMain(_ f: @escaping () -> Void) {
 @_cdecl("ls_free")
 public func ls_free(_ p: UnsafeMutablePointer<CChar>?) { free(p) }
 
-/// `selftest`: `uulan --selftest`, a second process next to the running app: it must not take
-/// over host.log or touch the app's AWDL state (SelfTest.swift has its own log).
+/// `selftest`: `uulan --selftest`, a second process next to the running app: it must not touch the
+/// app's AWDL state (SelfTest.swift has its own log).
 @_cdecl("ls_init")
 public func ls_init(_ selftest: Bool) {
     setvbuf(stdout, nil, _IOLBF, 0)
@@ -36,24 +36,7 @@ public func ls_init(_ selftest: Bool) {
         return { hold.release() }
     }
     guard !selftest else { return }
-    redirectOutputIfDetached()
     AwdlGuard.shared.restoreLeftover()
-}
-
-/// Started as uulan.app (Finder, a login item, `open`), stdout / stderr lead nowhere: they
-/// go to ~/Library/Logs/uulan/host.log instead (the previous run's kept as host.old.log).
-/// Started from a terminal they stay where they are.
-private func redirectOutputIfDetached() {
-    guard isatty(STDERR_FILENO) == 0, Bundle.main.bundleURL.pathExtension == "app" else { return }
-    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/uulan")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let path = dir.appendingPathComponent("host.log").path
-    _ = rename(path, dir.appendingPathComponent("host.old.log").path)
-    let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o644)
-    guard fd >= 0 else { return }
-    dup2(fd, STDOUT_FILENO)
-    dup2(fd, STDERR_FILENO)
-    if fd > STDERR_FILENO { close(fd) }
 }
 
 @_cdecl("ls_computer_name")

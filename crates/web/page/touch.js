@@ -1,10 +1,12 @@
 // Fingers. The rules are those of the Android app (TouchGestureStateMachine.kt):
 // Trackpad: a finger moves the pointer; tap: click; hold, or tap and hold: drag.
 // Direct: tap: click there; finger: drag (moves the picture if it is zoomed in); hold: right click.
+// A second tap close by clicks where the first did: no finger hits the few pixels a double click may
+// be apart.
 // Both: two fingers tap: right click, scroll, or pinch to zoom; three fingers tap: middle click.
 // Only watching: a finger moves a picture larger than the window, two zoom it; the host gets nothing.
 
-const LONG_PRESS = 500, DOUBLE_TAP = 300, MANY_TAP = 260, SLOP = 8, COUNTS = 1.8;
+const LONG_PRESS = 500, DOUBLE_TAP = 300, MANY_TAP = 260, NEAR = 32, SLOP = 8, COUNTS = 1.8;
 const LEFT = 0, RIGHT = 1, MIDDLE = 2;
 
 const gain = (speed) => 0.55 + Math.min(1.05, speed * 0.65);
@@ -30,6 +32,7 @@ export class Touch {
     this.fingers = new Map();
     this.most = 0;
     this.lastTap = -1e9;
+    this.tapAt = { x: 0, y: 0 };
     this.rest = { x: 0, y: 0, wx: 0, wy: 0 };
   }
 
@@ -49,12 +52,13 @@ export class Touch {
   first(x, y, t) {
     Object.assign(this, { downAt: t, from: { x, y }, last: { x, y, t }, most: 1, moved: false, held: false, long: false, two: null });
     this.panning = this.direct && this.layout.movable();
+    this.again = this.direct && t - this.lastTap < DOUBLE_TAP && Math.hypot(x - this.tapAt.x, y - this.tapAt.y) < NEAR;
     clearTimeout(this.timer);
     if (this.watching) return;
     this.timer = setTimeout(() => this.longPress(), LONG_PRESS);
     if (this.mode === 'trackpad' && t - this.lastTap < DOUBLE_TAP) {
       this.left(true);
-    } else if (this.direct && !this.panning) {
+    } else if (this.direct && !this.panning && !this.again) {
       this.moveTo(x, y);
     }
   }
@@ -72,6 +76,7 @@ export class Touch {
   longPress() {
     if (this.moved || this.fingers.size !== 1 || this.long) return;
     this.long = true;
+    this.again = false;
     this.sink.buzz();
     if (this.panning) {
       this.held = true;
@@ -99,10 +104,8 @@ export class Touch {
       clearTimeout(this.timer);
       if (this.panning && !this.held) {
         Object.assign(this.last, this.from);
-      } else if (this.panning) {
-        this.moveTo(this.from.x, this.from.y);
-        this.left(true);
       } else if (this.direct && !this.leftDown) {
+        this.moveTo(this.from.x, this.from.y);
         this.left(true);
       }
     }
@@ -179,12 +182,13 @@ export class Touch {
       // (The second tap of a double click may have been it.)
       if (!this.moved) this.lastTap = -1e9;
     } else if (!this.moved && !cancelled) {
-      if (this.direct) this.moveTo(x, y);
+      if (this.direct && !this.again) this.moveTo(x, y);
       if (this.held) {
         this.click(RIGHT);
       } else if (!this.long) {
         this.click(LEFT);
         this.lastTap = t;
+        if (!this.again) this.tapAt = { x, y };
       }
     }
     if (this.leftDown) this.left(false);

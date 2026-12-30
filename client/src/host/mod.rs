@@ -31,9 +31,9 @@ mod worker;
 
 use crate::proto::*;
 use anyhow::Result;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use uulan_core::logfile::{self, LogFile};
 use uulan_core::second_screen::{Peer, Side};
 
 pub struct HostOptions {
@@ -43,15 +43,17 @@ pub struct HostOptions {
     pub max_kbps: u32,
     /// `run`: with the web viewer's page.
     pub web: bool,
+    /// `run`: also to viewers from other networks, who find this computer by it (`HostConfig::found_by`).
+    pub p2p: Option<uulan_core::code::Code>,
 }
 
 impl Default for HostOptions {
     fn default() -> Self {
-        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000, web: false }
+        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000, web: false, p2p: None }
     }
 }
 
-static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static LOG: Mutex<Option<LogFile>> = Mutex::new(None);
 
 /// This process is the system host (service.rs): SYSTEM in the user's session.
 static SYSTEM_MODE: AtomicBool = AtomicBool::new(false);
@@ -61,16 +63,9 @@ pub(crate) fn system_mode() -> bool {
 }
 
 pub fn log(msg: impl AsRef<str>) {
-    let line = format!(
-        "[{:10.3}] {}",
-        crate::net::now_us() as f64 / 1e6,
-        msg.as_ref()
-    );
-    eprintln!("{line}");
-    if let Ok(mut g) = LOG.lock() {
-        if let Some(f) = g.as_mut() {
-            let _ = writeln!(f, "{line}");
-        }
+    eprintln!("{}", msg.as_ref());
+    if let Some(f) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        f.line(msg.as_ref());
     }
 }
 
@@ -81,22 +76,14 @@ fn open_log() {
 /// The service and the system host log to %ProgramData%\uulan (SYSTEM's %APPDATA% is buried
 /// in System32).
 pub(crate) fn open_log_at(path: &std::path::Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::rename(path, path.with_extension("old.log"));
-    if let Ok(f) = std::fs::File::create(path) {
-        *LOG.lock().unwrap() = Some(f);
-    }
+    let mut f = LogFile::open(path, logfile::TEXT);
+    f.line(&format!("---- uulan {}", env!("CARGO_PKG_VERSION")));
+    *LOG.lock().unwrap() = Some(f);
 }
 
 fn open_log_named(name: &str) {
     if let Ok(dir) = std::env::var("APPDATA") {
-        let dir = std::path::Path::new(&dir).join("uulan");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(f) = std::fs::File::create(dir.join(name)) {
-            *LOG.lock().unwrap() = Some(f);
-        }
+        open_log_at(&std::path::Path::new(&dir).join("uulan").join(name));
     }
 }
 
@@ -131,6 +118,7 @@ impl Server {
     pub fn set_enabled(&self, on: bool) {
         if !on {
             self.web.off();
+            let _ = self.core.set_p2p(None);
         }
         self.core.set_enabled(on);
     }
@@ -138,6 +126,12 @@ impl Server {
     /// The web viewer's page: its port. `dir`: where its certificate is kept.
     pub fn set_web(&self, on: bool, dir: &std::path::Path) -> Result<Option<u16>> {
         self.web.set(&self.core, on, dir)
+    }
+
+    /// The door for viewers from other networks (`set_p2p` again once the host is on). `code`:
+    /// `HostConfig::found_by`.
+    pub fn set_p2p(&self, code: Option<&uulan_core::code::Code>) -> Result<()> {
+        self.core.set_p2p(code)
     }
 
     /// Takes new connections or not (refused ones are told `why_off`); the current session, if
@@ -160,40 +154,49 @@ pub(crate) fn user_save_dir() -> std::path::PathBuf {
         return crate::win::shell::save_dir();
     }
     match service::user_token() {
-        Some(t) => service::user_config()
-            // The system host may write anywhere, the user whose setting this is may not: only a
-            // folder they can write to themselves. Then once more as this process (their network
-            // drives aren't there for it).
-            .filter(|c| !c.save_dir.trim().is_empty())
-            .and_then(|c| {
-                let dir = {
-                    let user = t.impersonate().ok()?;
-                    let dir = crate::files::chosen_dir(&c);
-                    drop(user);
-                    dir
-                };
-                let dir = dir.filter(|d| crate::files::check_save_dir(d).is_ok());
-                if dir.is_none() {
-                    log(format!("received files go to Downloads: can't use {}", c.save_dir));
-                }
-                dir
-            })
-            .unwrap_or_else(|| crate::win::shell::downloads(Some(t.0))),
+        Some(t) => save_dir_of(&t),
         None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()).join("Downloads"),
     }
 }
 
+fn save_dir_of(t: &service::UserToken) -> std::path::PathBuf {
+    service::user_config()
+        .filter(|c| !c.save_dir.trim().is_empty())
+        .and_then(|c| {
+            // Only a folder they can write to themselves.
+            let dir = t.impersonate().ok().and_then(|_user| crate::files::chosen_dir(&c));
+            if dir.is_none() {
+                log(format!("received files go to Downloads: can't use {}", c.save_dir));
+            }
+            dir
+        })
+        .unwrap_or_else(|| crate::win::shell::downloads(Some(t.0)))
+}
+
+/// Where a batch from the viewer goes. The system host writes it as the signed-in user, also when
+/// they sign out meanwhile.
+pub(crate) fn user_place(staged: bool) -> crate::files::Place {
+    let token = if system_mode() { service::user_token() } else { None };
+    let Some(t) = token else {
+        return if staged { user_stage() } else { user_save_dir() }.into();
+    };
+    let dir = if staged { crate::files::stage_root(&crate::win::shell::user_temp(Some(t.0))) } else { save_dir_of(&t) };
+    let access = move || match t.impersonate() {
+        Ok(user) => Ok(Box::new(user) as Box<dyn std::any::Any>),
+        Err(e) => Err(format!("无法以登录用户的身份写入文件：{e}")),
+    };
+    crate::files::Place { dir, access: std::sync::Arc::new(access) }
+}
+
 /// Where files the viewer pastes are staged: the signed-in user's temp folder (Explorer, running
-/// as that user, copies them from there).
+/// as that user, copies them from there); at the sign-in screen, a folder only the system can use.
 pub(crate) fn user_stage() -> std::path::PathBuf {
     let temp = if !system_mode() {
         crate::win::shell::user_temp(None)
     } else {
         match service::user_token() {
             Some(t) => crate::win::shell::user_temp(Some(t.0)),
-            None => std::env::var_os("PUBLIC")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| "C:\\Users\\Public".into()),
+            None => service::data_dir(),
         }
     };
     crate::files::stage_root(&temp)
@@ -424,7 +427,10 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     // A host that died with the privacy screen up left the pointer hidden for the whole session.
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
-    crate::files::clean_stage(&user_stage());
+    let stage = user_place(true);
+    if let Ok(_access) = (stage.access)() {
+        crate::files::clean_stage(&stage.dir);
+    }
     crate::files::clean_clip_images();
     uulan_host_core::set_log(|line| log(line));
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
@@ -452,12 +458,13 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
 
 /// Command-line host: runs until the process is killed.
 pub fn run(opts: HostOptions) -> Result<()> {
-    let web = opts.web;
+    let (web, p2p) = (opts.web, opts.p2p.clone());
     let server = start(opts)?;
     let dir = crate::config::data_dir().unwrap_or_else(std::env::temp_dir);
     if let Some(p) = server.set_web(web, &dir)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
+    server.set_p2p(p2p.as_ref())?;
     loop {
         std::thread::park();
     }

@@ -1,6 +1,6 @@
 [package]
 name = "uulan-host-core"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -11,6 +11,7 @@ anyhow = "1"
 serde_json = "1"
 socket2 = "0.5"
 uulan-core = { path = "../core" }
+uulan-p2p = { path = "../p2p" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -20,4 +21,5 @@ version = "0.58"
 features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading"]
 
 [dev-dependencies]
+uulan-core = { path = "../core", features = ["p2p"] }
 uulan-pyrowave = { path = "../pyrowave-codec" }

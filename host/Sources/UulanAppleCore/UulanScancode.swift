@@ -108,14 +108,6 @@ public enum UulanScancode {
 
     static let modifiers: [(left: UInt16, right: UInt16)] = [(lCtrl, rCtrl), (lAlt, rAlt), (lWin, rWin)]
 
-    public static func isModifier(_ sc: UInt16) -> Bool {
-        switch sc {
-        case lCtrl, rCtrl, lShift, rShift, lAlt, rAlt, lWin, rWin:
-            return true
-        default:
-            return false
-        }
-    }
 }
 
 /// 按键映射 (uulan_core::keymap::KeyMap): which modifier of the host each modifier here is.

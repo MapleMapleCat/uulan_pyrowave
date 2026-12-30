@@ -47,6 +47,22 @@ struct FakeHost {
     desk: Option<Arc<Desk>>,
     /// How long the system takes over an injected move.
     move_takes: Duration,
+    /// Answers the file connection; files go here.
+    files: Option<Arc<FakeFiles>>,
+}
+
+struct FakeFiles(std::path::PathBuf);
+
+impl Files for FakeFiles {
+    fn save_dir(&self) -> std::path::PathBuf {
+        self.0.join("saved")
+    }
+    fn stage_dir(&self) -> std::path::PathBuf {
+        self.0.join("staged")
+    }
+    fn browse(&self) -> Arc<uulan_core::files::Browse> {
+        Arc::new(uulan_core::files::Browse::plain(Vec::new))
+    }
 }
 
 /// The fake host's only monitor, and where the picture comes from.
@@ -70,6 +86,9 @@ impl Host for FakeHost {
     }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![DisplayInfo { id: 1, width: NATIVE.0 as u16, height: NATIVE.1 as u16, main: true, name: "Fake".into() }]
+    }
+    fn files(&self) -> Option<Arc<dyn Files>> {
+        Some(self.files.clone()?)
     }
     fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
         let mut s = self.seen.lock().unwrap();
@@ -346,9 +365,10 @@ fn viewer_and_engine_over_loopback() {
 
     // Wrong password: refused with status 1.
     let err = net::connect("127.0.0.1", server.port(), &params("nope")).err().unwrap();
-    assert!(!format!("{err:#}").is_empty());
+    assert!(format!("{err:#}").starts_with("密码不对"), "{err:#}");
 
     let client = net::connect("127.0.0.1", server.port(), &params("pw")).unwrap();
+    assert!(client.info.encrypted);
     assert_eq!((client.info.width, client.info.height), NATIVE);
     assert_eq!(client.info.host_os, OS_MAC);
     // Known by its device id, not the address it has today.
@@ -630,7 +650,9 @@ fn a_second_screen_over_loopback() {
     // A new device's goes to the right, level with the main display's middle.
     assert_eq!(side_told(&client), Some(Side::Right));
     assert_eq!(seen.lock().unwrap().at, Some((1920, 180)));
-    let s = shown().expect("the computer's own UI knows it has a second screen");
+    // The computer's own UI hears of it right after the device does.
+    wait_for("status", || shown().is_some());
+    let s = shown().unwrap();
     assert_eq!((s.name.as_str(), s.side, s.width), ("iPad", Some(Side::Right), NATIVE.0));
 
     // Nothing done here reaches the computer until the person turns that on.
@@ -713,4 +735,130 @@ fn a_host_from_before_second_screens_is_not_controlled_instead() {
     let p = Params { second_screen: Some(ScreenDevice { name: "iPad".into(), id: "ipad".into() }), ..params("pw") };
     let err = format!("{:#}", net::connect("127.0.0.1", server.port(), &p).err().unwrap());
     assert!(err.contains("副屏"), "{err}");
+}
+
+/// Passes a connection to `to` on, keeping what went over it (both ways).
+fn tap(to: u16) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (port, seen) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(Vec::new())));
+    let all = seen.clone();
+    std::thread::spawn(move || {
+        for a in l.incoming().map_while(Result::ok) {
+            let b = std::net::TcpStream::connect(("127.0.0.1", to)).unwrap();
+            for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                let all = all.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut buf) {
+                        all.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (port, seen)
+}
+
+/// Somebody on the way sees neither the password nor what is typed, copied or sent as a file, and
+/// can't open a file connection of their own with what they saw.
+#[test]
+fn nothing_readable_goes_over_the_wire() {
+    use uulan_core::files::{DestFn, FileLink};
+    let dir = std::env::temp_dir().join(format!("uulan-loopback-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let host = FakeHost { seen: seen.clone(), files: Some(Arc::new(FakeFiles(dir.clone()))), ..Default::default() };
+    let opts = Options { port: 0, password: "a long password".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(host), opts).unwrap();
+
+    let (port, wire) = tap(server.port());
+    let client = net::connect("127.0.0.1", port, &params("a long password")).unwrap();
+    client.input.clipboard("a secret from the clipboard");
+    wait_for("the clipboard", || !seen.lock().unwrap().texts.is_empty());
+    assert_eq!(seen.lock().unwrap().texts[0], "a secret from the clipboard");
+
+    let (file_port, file_wire) = tap(server.port());
+    let to = std::net::SocketAddr::from(([127, 0, 0, 1], file_port));
+    let staged = dir.join("viewer");
+    let dest: DestFn = Arc::new(move |_| staged.clone());
+    let link = FileLink::connect(to, client.info.token, dest.clone(), Arc::new(|_| {})).unwrap();
+    let file = dir.join("letter.txt");
+    std::fs::write(&file, "a secret in a file").unwrap();
+    assert!(link.send(vec![file]));
+    wait_for("the file", || std::fs::read(dir.join("saved/letter.txt")).is_ok_and(|b| b == b"a secret in a file"));
+
+    let (wire, file_wire) = (wire.lock().unwrap().clone(), file_wire.lock().unwrap().clone());
+    assert!(wire.len() > 200 && file_wire.len() > 200, "{} {}", wire.len(), file_wire.len());
+    for text in ["a long password", "secret", "letter"] {
+        for w in [&wire, &file_wire] {
+            assert!(!w.windows(text.len()).any(|x| x == text.as_bytes()), "{text}");
+        }
+    }
+
+    // The same first message again, and one with just the token (it is in every packet).
+    let first = 4 + u32::from_le_bytes(file_wire[..4].try_into().unwrap()) as usize;
+    for hello in [file_wire[5..first].to_vec(), client.info.token.to_le_bytes().to_vec()] {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        net::write_msg(&mut s, FILE_HELLO, &hello).unwrap();
+        assert!(!matches!(net::read_msg(&mut s), Ok((FILE_HELLO, b)) if b.first() == Some(&0)));
+    }
+    drop(link);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A viewer from before encryption, on the LAN: as it always was.
+#[test]
+fn an_older_viewer_still_gets_in_on_the_lan() {
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost::default()), opts).unwrap();
+    let ask = |password: &str| {
+        let hello = hello::Hello {
+            second_screen: None,
+            version: VERSION,
+            req: (0, 0),
+            fps: 60,
+            kbps: 20_000,
+            hevc: false,
+            hevc_optional: false,
+            pyrowave: false,
+            pyrowave_gpu: false,
+            flags: 0,
+            display_id: 0,
+            password: password.into(),
+            viewport: None,
+            screen: None,
+            stream: None,
+        };
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        net::write_msg(&mut s, T_HELLO, &hello.encode()).unwrap();
+        let (ty, body) = net::read_msg(&mut s).unwrap();
+        assert_eq!(ty, T_HELLO_ACK);
+        body[0]
+    };
+    assert_eq!((ask("nope"), ask("pw")), (1, 0));
+}
+
+/// Trying passwords one after the other: soon not even the right one gets in for a while.
+#[test]
+fn guessing_the_password_is_stopped() {
+    let opts = Options { port: 0, password: "482913".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost::default()), opts).unwrap();
+    let ask = |p: &str| net::connect("127.0.0.1", server.port(), &params(p)).err().map(|e| format!("{e:#}"));
+    for i in 0..5 {
+        assert!(ask(&format!("48291{i}")).unwrap_or_default().starts_with("密码不对") == (i != 3), "guess {i}");
+    }
+    // (The right one in between started the count again.)
+    for _ in 0..4 {
+        assert!(ask("000000").unwrap().starts_with("密码不对"));
+    }
+    for p in ["000000", "482913"] {
+        let why = ask(p).unwrap();
+        assert!(why.contains("密码错了太多次") && why.contains("秒"), "{why}");
+    }
 }

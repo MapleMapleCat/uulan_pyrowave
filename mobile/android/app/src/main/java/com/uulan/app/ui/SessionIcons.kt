@@ -13,7 +13,7 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-/** Line icons of the session's controls on a 24 grid (the icon set has none for most of these). */
+/** Line icons on a 24 grid, most for the session's controls (the icon set has none for these). */
 object SessionIcons {
     private fun lines(name: String, vararg paths: String, filled: String? = null): ImageVector =
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
@@ -104,6 +104,15 @@ object SessionIcons {
     /** This screen beside the computer's. */
     val Beside by lazy { lines("Beside", box(2.5f, 5.5f, 10.5f, 13f, 2f), box(15.5f, 7.5f, 6f, 9f, 1.6f)) }
     val Up by lazy { lines("Up", "M6 14.500l6-6 6 6") }
+
+    /** 局域网, 外网 and a computer in them. */
+    val Wifi by lazy {
+        lines("Wifi", "M3 9.500a13 13 0 0 1 18 0", "M6.200 13a8.500 8.500 0 0 1 11.600 0", "M9.400 16.400a3.900 3.900 0 0 1 5.200 0", filled = circle(12f, 19.4f, 1.3f))
+    }
+    val Globe by lazy {
+        lines("Globe", circle(12f, 12f, 9f), "M3 12h18", "M12 3c2.600 2.500 3.900 5.500 3.900 9s-1.300 6.500-3.900 9c-2.600-2.500-3.900-5.500-3.900-9s1.300-6.500 3.900-9z")
+    }
+    val Computer by lazy { lines("Computer", box(3f, 4.5f, 18f, 12f, 2f), "M9 20h6", "M12 16.500V20") }
 }
 
 @Composable

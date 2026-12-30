@@ -14,7 +14,8 @@ import kotlin.math.min
  *   double-tap-and-hold = left-button drag;
  *   two-finger tap = right click; three-finger tap = middle click;
  *   two-finger swipe = vertical/horizontal scroll; two-finger pinch = zoom & pan.
- * - **Direct touch mode**: single-finger tap = left click at finger location;
+ * - **Direct touch mode**: single-finger tap = left click at finger location; a second tap close by
+ *   clicks where the first did (no finger hits the few pixels a double click may be apart);
  *   single-finger drag = left-button drag (or pans picture when zoomed > 1x);
  *   long-press = right click (or drag after hold when zoomed);
  *   two-finger pinch/drag = zoom & pan; two-finger swipe = scroll.
@@ -75,6 +76,10 @@ class TouchGestureStateMachine(
     private var wheelRestY = 0f
     private var wheelRestX = 0f
     private var lastTapTime = 0L
+    private var tapX = 0f
+    private var tapY = 0f
+    /** The second tap of a double click, in direct mode. */
+    private var tapAgain = false
     private var deltaRestX = 0f
     private var deltaRestY = 0f
 
@@ -93,12 +98,14 @@ class TouchGestureStateMachine(
         longPressFired = false
         twoFingerIntent = TwoFingerIntent.Undecided
         panTouch = pansWithOneFinger()
+        tapAgain = mode == TouchMode.Direct && !relativeMode && uptimeMs - lastTapTime < DOUBLE_TAP_MS &&
+            hypot(x - tapX, y - tapY) < DOUBLE_TAP_DP * max(1f, density)
 
         if (viewOnly) return
         if (mode == TouchMode.Trackpad && uptimeMs - lastTapTime < DOUBLE_TAP_MS) {
             dragging = true
             setLeftDown(true, pointerX, pointerY)
-        } else if (mode == TouchMode.Direct && !relativeMode && !panTouch) {
+        } else if (mode == TouchMode.Direct && !relativeMode && !panTouch && !tapAgain) {
             val (rx, ry) = layout.toRemote(x, y)
             pointerX = rx
             pointerY = ry
@@ -144,6 +151,7 @@ class TouchGestureStateMachine(
     fun onLongPress() {
         if (viewOnly || moved || fingers != 1 || longPressFired) return
         longPressFired = true
+        tapAgain = false
         sink.onHaptic()
         if (panTouch) {
             held = true
@@ -173,15 +181,12 @@ class TouchGestureStateMachine(
                     lastY = downY
                 }
                 viewOnly -> Unit
-                panTouch && held -> {
+                mode == TouchMode.Direct && !leftDown && !relativeMode -> {
                     val (rx, ry) = layout.toRemote(downX, downY)
                     pointerX = rx
                     pointerY = ry
                     sink.movePointer(rx, ry)
                     setLeftDown(true, rx, ry)
-                }
-                mode == TouchMode.Direct && !leftDown && !relativeMode -> {
-                    setLeftDown(true, pointerX, pointerY)
                 }
             }
         }
@@ -325,7 +330,7 @@ class TouchGestureStateMachine(
             if (leftDown) {
                 setLeftDown(false, pointerX, pointerY)
             } else if (!moved && !isCancel) {
-                if (mode == TouchMode.Direct && !relativeMode) {
+                if (mode == TouchMode.Direct && !relativeMode && !tapAgain) {
                     val (rx, ry) = layout.toRemote(x, y)
                     pointerX = rx
                     pointerY = ry
@@ -336,6 +341,10 @@ class TouchGestureStateMachine(
                 } else if (!longPressFired) {
                     clickButton(UulanNative.BUTTON_LEFT, pointerX, pointerY)
                     lastTapTime = uptimeMs
+                    if (!tapAgain) {
+                        tapX = x
+                        tapY = y
+                    }
                 }
             }
         }
@@ -386,6 +395,7 @@ class TouchGestureStateMachine(
     companion object {
         const val LONG_PRESS_MS = 500L
         const val DOUBLE_TAP_MS = 300L
+        const val DOUBLE_TAP_DP = 32f
         const val MULTI_FINGER_TAP_MS = 260L
         const val COUNTS_PER_DP = 1.8f
 

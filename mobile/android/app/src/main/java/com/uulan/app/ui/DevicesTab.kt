@@ -1,11 +1,10 @@
 package com.uulan.app.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +20,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -35,30 +35,27 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uulan.app.BuildConfig
 import com.uulan.app.core.AppUpdate
 import com.uulan.app.core.MainUiState
 import com.uulan.app.core.SessionEngine
-import com.uulan.app.model.AddressParser
+import com.uulan.app.core.UulanNative
 import com.uulan.app.model.ConnectionPreset
-import com.uulan.app.model.DiscoveredHost
 import com.uulan.app.model.DisplayInfo
-import com.uulan.app.model.SavedHost
+import com.uulan.app.model.EndpointParseResult
+import com.uulan.app.model.KnownDevice
 import com.uulan.app.model.SecondScreenLabels
 import com.uulan.app.model.SecondScreenState
 import com.uulan.app.model.StreamSettings
-import top.yukonga.miuix.kmp.basic.BasicComponent
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
@@ -68,50 +65,26 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.symbol.Computer
-import top.yukonga.miuix.kmp.icon.symbol.Delete
-import top.yukonga.miuix.kmp.icon.symbol.Desktop
-import top.yukonga.miuix.kmp.icon.symbol.EyeProtection
-import top.yukonga.miuix.kmp.icon.symbol.SearchDevice
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
 import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
-import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.window.WindowDialog
 
-data class ConnectTarget(
-    val endpoint: String,
-    val title: String,
-    val osLabel: String,
-    val savedPassword: String,
-    val displays: List<DisplayInfo> = emptyList(),
-    val initialDisplayId: Int = 0,
-    val nativeWidth: Int = 0,
-    val nativeHeight: Int = 0,
-    /** Why it can't take a second screen now, or null. */
-    val noSecondScreen: String? = null,
-)
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DevicesTab(
     uiState: MainUiState,
     engine: SessionEngine,
     paddingValues: PaddingValues,
     scrollBehavior: ScrollBehavior,
-    showManualDialog: Boolean,
-    onDismissManualDialog: () -> Unit,
-    onOpenManualDialog: () -> Unit,
 ) {
     val layoutDirection = LocalLayoutDirection.current
     val uriHandler = LocalUriHandler.current
     val pullState = rememberPullToRefreshState()
-    var pendingTarget by remember { mutableStateOf<ConnectTarget?>(null) }
-    val labels = engine.secondScreenLabels
+    var target by remember { mutableStateOf<KnownDevice?>(null) }
+    var typingIp by remember { mutableStateOf(false) }
+    var showWhere by remember { mutableStateOf(false) }
     val prefs = uiState.mobilePrefs
-    fun screenIf(asScreen: Boolean) = if (asScreen) SecondScreenState(portrait = prefs.screenPortrait) else null
 
     val hevc444Available = uiState.codecSummary?.hevc444Available == true
     val activePreset = ConnectionPreset.matching(uiState.config.settings, hevc444Available)
@@ -185,25 +158,54 @@ fun DevicesTab(
                 }
             }
 
-            item(key = "presets_section") {
+            item(key = "lan") {
+                CenteredColumn {
+                    AreaHeader(SessionIcons.Wifi, "局域网", "输入 IP") { typingIp = true }
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        val here = uiState.devices.filter { !it.far && (uiState.onLan || it.found != null) }
+                        here.forEach { DeviceItem(it, it === here.first(), uiState.looked, prefs.screenOf) { target = it } }
+                        if (here.isEmpty()) {
+                            val text = when {
+                                !uiState.looked -> "正在找…"
+                                !uiState.onLan -> "没连 Wi-Fi"
+                                else -> "没有搜到电脑，对方要开着 uulan"
+                            }
+                            Text(
+                                text,
+                                fontSize = 15.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.padding(18.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+
+            item(key = "internet") {
+                CenteredColumn {
+                    val away = uiState.devices.filter { it.far }
+                    AreaHeader(SessionIcons.Globe, "外网", if (away.isEmpty()) null else "设备码在哪") { showWhere = !showWhere }
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        CodeField(UulanNative::deviceCode) { target = engine.deviceAt(it) }
+                        if (away.isEmpty() || showWhere) WhereTheCodeIs()
+                        away.forEach { DeviceItem(it, false, uiState.looked, prefs.screenOf) { target = it } }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            }
+
+            item(key = "presets") {
                 CenteredColumn {
                     SmallTitle(text = "连接预设")
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        insideMargin = PaddingValues(14.dp),
-                    ) {
-                        FlowRow(
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             ConnectionPreset.ALL.forEach { preset ->
-                                val title = if (preset.chroma444 && !hevc444Available) {
-                                    "原画 90fps"
-                                } else {
-                                    preset.name
-                                }
                                 PresetChip(
-                                    title = title,
+                                    title = if (preset.chroma444 && !hevc444Available) "原画 90fps" else preset.name,
                                     selected = activePreset?.id == preset.id,
                                     onClick = {
                                         engine.updateSettings { cur ->
@@ -218,220 +220,73 @@ fun DevicesTab(
                                 )
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
-                        val s = uiState.config.settings
-                        Text(
-                            text = activePreset?.let {
-                                if (it.chroma444 && !hevc444Available) "90 fps · 原画 · 本机不支持 4:4:4" else it.summary
-                            } ?: "当前：${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
-                                if (s.chroma444) " · 4:4:4" else "",
-                            fontSize = 12.sp,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-            }
-
-            item(key = "discovered_section") {
-                CenteredColumn {
-                    SmallTitle(
-                        text = if (uiState.discovering) "局域网设备（正在扫描…）" else "局域网设备",
-                    )
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        if (uiState.discovered.isEmpty()) {
-                            BasicComponent(
-                                title = if (uiState.discovering) "正在搜索局域网内的 uulan 设备…" else "未发现局域网设备",
-                                summary = "请确认被控端已打开「允许被控」并处于同一局域网，下拉刷新或点击右上角手动连接",
-                                startAction = {
-                                    Icon(
-                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.SearchDevice),
-                                        contentDescription = null,
-                                        tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                        modifier = Modifier.padding(end = 14.dp).size(24.dp),
-                                    )
-                                },
-                                onClick = { engine.refreshDiscovery() },
-                            )
-                        } else {
-                            uiState.discovered.forEach { host ->
-                                DiscoveredHostRow(
-                                    host = host,
-                                    hasSavedPassword = engine.savedPasswordFor(host.addr, host.port).isNotEmpty(),
-                                    asScreen = "${host.addr}:${host.port}" in prefs.screenOf,
-                                    onClick = {
-                                        val native = host.primaryDisplaySize
-                                        val savedDisp = uiState.config.hosts
-                                            .firstOrNull { it.addr == host.addr && it.port == host.port }?.displayId ?: 0
-                                        pendingTarget = ConnectTarget(
-                                            endpoint = if (host.port == SavedHost.DEFAULT_PORT) host.addr else "${host.addr}:${host.port}",
-                                            title = host.name.ifBlank { host.addr },
-                                            osLabel = host.osLabel,
-                                            savedPassword = engine.savedPasswordFor(host.addr, host.port),
-                                            displays = host.displays,
-                                            initialDisplayId = savedDisp,
-                                            nativeWidth = native?.first ?: 0,
-                                            nativeHeight = native?.second ?: 0,
-                                            noSecondScreen = noSecondScreen(host.secondScreen),
-                                        )
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-            }
-
-            item(key = "manual_quick") {
-                CenteredColumn {
-                    SmallTitle(text = "快速直连")
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        insideMargin = PaddingValues(14.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "输入 IP 或 IP:端口直连",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MiuixTheme.colorScheme.onSurface,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = "默认端口 ${SavedHost.DEFAULT_PORT}，支持局域网与子网直连",
-                                    fontSize = 12.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Button(
-                                onClick = onOpenManualDialog,
-                                colors = ButtonDefaults.buttonColorsPrimary(),
-                            ) {
-                                Text(
-                                    text = "输入地址",
-                                    style = MiuixTheme.textStyles.button,
-                                    color = MiuixTheme.colorScheme.onPrimary,
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-            }
-
-            if (uiState.config.hosts.isNotEmpty()) {
-                item(key = "saved_section") {
-                    CenteredColumn {
-                        SmallTitle(text = "最近连接")
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            uiState.config.hosts.forEach { saved ->
-                                val endpoint = if (saved.port == SavedHost.DEFAULT_PORT) saved.addr else "${saved.addr}:${saved.port}"
-                                val osText = when (saved.os) {
-                                    1 -> "Windows"
-                                    0 -> "macOS"
-                                    else -> "未知系统"
-                                }
-                                BasicComponent(
-                                    title = saved.name.ifBlank { saved.addr },
-                                    summary = "$endpoint · $osText" + (if (saved.password.isNotEmpty()) " · 已记住密码" else "") +
-                                        if ("${saved.addr}:${saved.port}" in prefs.screenOf) " · 上次当副屏" else "",
-                                    startAction = {
-                                        Icon(
-                                            painter = rememberSymbolPainter(
-                                                if (saved.os == 1) MiuixIcons.Symbol.Desktop else MiuixIcons.Symbol.Computer,
-                                            ),
-                                            contentDescription = null,
-                                            tint = MiuixTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(end = 14.dp).size(24.dp),
-                                        )
-                                    },
-                                    endActions = {
-                                        IconButton(onClick = { engine.removeSavedHost(saved) }) {
-                                            Icon(
-                                                painter = rememberSymbolPainter(MiuixIcons.Symbol.Delete),
-                                                contentDescription = "删除记录",
-                                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                            )
-                                        }
-                                    },
-                                    onClick = {
-                                        val discMatch = uiState.discovered.firstOrNull {
-                                            it.addr == saved.addr && it.port == saved.port
-                                        }
-                                        val native = discMatch?.primaryDisplaySize
-                                        pendingTarget = ConnectTarget(
-                                            endpoint = endpoint,
-                                            title = saved.name.ifBlank { saved.addr },
-                                            osLabel = osText,
-                                            savedPassword = saved.password,
-                                            displays = discMatch?.displays.orEmpty(),
-                                            initialDisplayId = saved.displayId,
-                                            nativeWidth = native?.first ?: 0,
-                                            nativeHeight = native?.second ?: 0,
-                                            noSecondScreen = noSecondScreen(discMatch?.secondScreen.orEmpty()),
-                                        )
-                                    },
-                                )
-                            }
-                        }
                     }
                 }
             }
         }
     }
 
-    // Manual IP / IP:Port Dialog
-    if (showManualDialog) {
-        ManualConnectDialog(
-            savedHosts = uiState.config.hosts,
-            connecting = uiState.connecting,
-            labels = labels,
-            wasScreen = { it in prefs.screenOf },
-            onDismiss = onDismissManualDialog,
-            onConnect = { addr, password, rememberPwd, asScreen ->
-                onDismissManualDialog()
-                engine.connectEndpoint(
-                    rawAddr = addr,
-                    password = password,
-                    rememberPassword = rememberPwd,
-                    presetSettings = applyPresetToSettings(uiState.config.settings, activePreset, hevc444Available),
-                    secondScreen = screenIf(asScreen),
-                )
+    if (typingIp) {
+        IpDialog(
+            parse = engine::parseTarget,
+            onDismiss = { typingIp = false },
+            onAddress = {
+                typingIp = false
+                target = engine.deviceAt(it)
             },
         )
     }
 
-    // Password + Remember Password Dialog for Discovered/Saved Host
-    pendingTarget?.let { target ->
-        ConnectPasswordDialog(
-            target = target,
-            connecting = uiState.connecting,
-            labels = labels,
-            wasScreen = AddressParser.parseHostPort(target.endpoint)?.let { "${it.host}:${it.port}" in prefs.screenOf } == true,
-            onDismiss = { pendingTarget = null },
-            onConnect = { password, rememberPwd, displayId, nativeW, nativeH, asScreen ->
-                pendingTarget = null
+    target?.let { device ->
+        ConnectDialog(
+            device = device,
+            labels = engine.secondScreenLabels,
+            wasScreen = device.wasScreen(prefs.screenOf),
+            onDismiss = { target = null },
+            onForget = {
+                target = null
+                engine.forget(device)
+            },
+            onConnect = { password, rememberPwd, display, asScreen ->
+                target = null
+                val native = display?.let { it.width to it.height } ?: device.found?.primaryDisplaySize
                 engine.connectEndpoint(
-                    rawAddr = target.endpoint,
+                    rawAddr = device.endpoint,
                     password = password,
                     rememberPassword = rememberPwd,
-                    hostNameHint = target.title,
-                    displayId = displayId,
-                    nativeWidth = nativeW,
-                    nativeHeight = nativeH,
+                    hostNameHint = device.name,
+                    displayId = display?.id ?: device.saved.firstOrNull()?.displayId,
+                    nativeWidth = native?.first ?: 0,
+                    nativeHeight = native?.second ?: 0,
                     presetSettings = applyPresetToSettings(uiState.config.settings, activePreset, hevc444Available),
-                    secondScreen = screenIf(asScreen),
+                    secondScreen = if (asScreen) SecondScreenState(portrait = prefs.screenPortrait) else null,
                 )
             },
         )
     }
+}
+
+private fun KnownDevice.wasScreen(screenOf: Set<String>): Boolean =
+    "$addr:$port" in screenOf || saved.any { "${it.addr}:${it.port}" in screenOf }
+
+@Composable
+private fun DeviceItem(device: KnownDevice, first: Boolean, looked: Boolean, screenOf: Set<String>, onClick: () -> Unit) {
+    val missing = !device.far && device.found == null && looked
+    val where = when {
+        missing -> "没有搜到"
+        !device.far -> device.found?.primaryDisplaySize?.let { "${it.first}×${it.second}" }
+        device.code.isNotEmpty() -> device.code
+        else -> device.found?.let { device.endpoint }
+    }
+    DeviceRow(
+        title = device.title,
+        sub = listOfNotNull(device.osLabel.ifEmpty { null }, where).joinToString(" · "),
+        tag = "外网也能连".takeIf { device.door && !device.far },
+        go = if (device.wasScreen(screenOf)) "当副屏" else "连接",
+        faint = missing,
+        first = first,
+        onClick = onClick,
+    )
 }
 
 /** 有新版本时设备页顶上的提示：去 GitHub 发布页下 APK，直接安装覆盖。 */
@@ -460,7 +315,7 @@ private fun UpdateBanner(
             text = buildString {
                 append("当前是 ${BuildConfig.VERSION_NAME}")
                 if (update.date.isNotEmpty()) append("，新版 ${update.date} 发布")
-                append("。到 GitHub 下载 ${update.asset} 直接安装（覆盖现在这个），设置和连过的电脑都会保留。")
+                append("。下载 ${update.asset} 直接安装，设置和连过的电脑都会保留。")
             },
             color = dim,
             fontSize = 13.sp,
@@ -533,236 +388,129 @@ private fun PresetChip(
     }
 }
 
+/** The computer that was picked: what to do with it, and its password. */
 @Composable
-private fun DiscoveredHostRow(
-    host: DiscoveredHost,
-    hasSavedPassword: Boolean,
-    asScreen: Boolean,
-    onClick: () -> Unit,
-) {
-    val endpoint = if (host.port == SavedHost.DEFAULT_PORT) host.addr else "${host.addr}:${host.port}"
-    val resText = host.primaryDisplaySize?.let { "${it.first}×${it.second}" }
-    val summary = buildString {
-        append(endpoint)
-        append(" · ")
-        append(host.osLabel)
-        if (resText != null) append(" · $resText")
-        if (hasSavedPassword) append(" · 已记住密码")
-    }
-    BasicComponent(
-        title = host.name.ifBlank { host.addr },
-        summary = summary,
-        startAction = {
-            Icon(
-                painter = rememberSymbolPainter(
-                    if (host.os == 1) MiuixIcons.Symbol.Desktop else MiuixIcons.Symbol.Computer,
-                ),
-                contentDescription = null,
-                tint = MiuixTheme.colorScheme.primary,
-                modifier = Modifier.padding(end = 14.dp).size(24.dp),
-            )
-        },
-        endActions = {
-            Text(
-                text = if (asScreen) "当副屏" else "连接",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = MiuixTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
-        onClick = onClick,
-    )
-}
-
-@Composable
-private fun ConnectPasswordDialog(
-    target: ConnectTarget,
-    connecting: Boolean,
+private fun ConnectDialog(
+    device: KnownDevice,
     labels: SecondScreenLabels,
     wasScreen: Boolean,
     onDismiss: () -> Unit,
-    onConnect: (password: String, remember: Boolean, displayId: Int?, nativeWidth: Int, nativeHeight: Int, asScreen: Boolean) -> Unit,
+    onForget: () -> Unit,
+    onConnect: (password: String, remember: Boolean, display: DisplayInfo?, asScreen: Boolean) -> Unit,
 ) {
-    var asScreen by remember(target) { mutableStateOf(wasScreen && target.noSecondScreen == null) }
-    var password by remember(target) { mutableStateOf(target.savedPassword) }
-    var rememberPwd by remember(target) { mutableStateOf(true) }
+    val unavailable = noSecondScreen(device.found?.secondScreen.orEmpty())
+    val saved = device.saved.firstOrNull()
+    var asScreen by remember(device) { mutableStateOf(wasScreen && unavailable == null) }
+    var password by remember(device) { mutableStateOf(saved?.password.orEmpty()) }
+    var rememberPwd by remember(device) { mutableStateOf(true) }
     var showPwd by remember { mutableStateOf(false) }
-    val displays = target.displays
-    val defaultIdx = remember(target) {
-        val byId = displays.indexOfFirst { it.id == target.initialDisplayId }
-        if (byId >= 0) byId else displays.indexOfFirst { it.main }.coerceAtLeast(0)
+    val displays = device.found?.displays.orEmpty()
+    var picked by remember(device) {
+        val byId = displays.indexOfFirst { it.id == saved?.displayId }
+        mutableStateOf(if (byId >= 0) byId else displays.indexOfFirst { it.main }.coerceAtLeast(0))
     }
-    var selectedDisplayIdx by remember(target) { mutableStateOf(defaultIdx) }
 
-    WindowDialog(
-        title = "连接到 ${target.title}",
-        summary = "${target.endpoint} · ${target.osLabel}",
-        show = true,
-        onDismissRequest = onDismiss,
-    ) {
+    WindowDialog(title = device.title, show = true, onDismissRequest = onDismiss) {
         Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            UseChoice(asScreen, labels, target.noSecondScreen) { asScreen = it }
+            val at = when {
+                !device.far -> device.endpoint
+                else -> device.code.ifEmpty { if (device.found == null) "" else device.endpoint }
+            }
+            Row(
+                Modifier.align(Alignment.CenterHorizontally),
+                Arrangement.spacedBy(6.dp),
+                Alignment.CenterVertically,
+            ) {
+                SessionIcon(if (device.far) SessionIcons.Globe else SessionIcons.Wifi, MiuixTheme.colorScheme.primary, 17.dp)
+                Text(
+                    listOf(if (device.far) "外网" else "局域网", if (at == device.title) "" else at).filter { it.isNotEmpty() }.joinToString(" · "),
+                    fontSize = 14.5.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            UseChoice(asScreen, labels, unavailable) { asScreen = it }
             if (displays.size > 1 && !asScreen) {
                 WindowDropdownPreference(
-                    title = "目标显示器",
-                    items = displays.mapIndexed { i, d ->
-                        val mainSuffix = if (d.main) "（主）" else ""
-                        "${d.displayLabel(i)} · ${d.width}×${d.height}$mainSuffix"
-                    },
-                    selectedIndex = selectedDisplayIdx.coerceIn(0, displays.lastIndex),
-                    onSelectedIndexChange = { selectedDisplayIdx = it },
+                    title = "显示器",
+                    items = displays.mapIndexed { i, d -> "${d.displayLabel(i)} · ${d.width}×${d.height}" + if (d.main) "（主）" else "" },
+                    selectedIndex = picked.coerceIn(0, displays.lastIndex),
+                    onSelectedIndexChange = { picked = it },
                 )
             }
             TextField(
                 value = password,
                 onValueChange = { password = it },
-                label = "连接密码",
+                label = "密码",
                 useLabelAsPlaceholder = true,
+                singleLine = true,
                 visualTransformation = if (showPwd) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 trailingIcon = {
                     IconButton(onClick = { showPwd = !showPwd }) {
-                        Icon(
-                            painter = rememberSymbolPainter(MiuixIcons.Symbol.EyeProtection),
-                            contentDescription = "显示密码",
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
+                        SessionIcon(SessionIcons.Eye, MiuixTheme.colorScheme.onSurfaceVariantSummary, 23.dp, label = if (showPwd) "隐藏密码" else "显示密码")
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
-            CheckboxPreference(
-                title = "记住密码",
-                summary = "下次连接自动填入",
-                checked = rememberPwd,
-                onCheckedChange = { rememberPwd = it },
-            )
+            CheckboxPreference(title = "记住密码", checked = rememberPwd, onCheckedChange = { rememberPwd = it })
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                TextButton(text = "取消", onClick = onDismiss, modifier = Modifier.weight(1f))
                 TextButton(
-                    text = "取消",
-                    onClick = onDismiss,
+                    text = if (asScreen) "开始当副屏" else "连接",
+                    enabled = password.isNotEmpty(),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    onClick = { onConnect(password, rememberPwd, displays.getOrNull(picked), asScreen) },
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(
-                    text = startLabel(asScreen, connecting),
-                    enabled = !connecting && password.isNotEmpty(),
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    onClick = {
-                        val picked = displays.getOrNull(selectedDisplayIdx)
-                        onConnect(
-                            password,
-                            rememberPwd,
-                            picked?.id,
-                            picked?.width ?: target.nativeWidth,
-                            picked?.height ?: target.nativeHeight,
-                            asScreen,
-                        )
-                    },
-                    modifier = Modifier.weight(1f),
+            }
+            if (device.saved.isNotEmpty()) {
+                Text(
+                    "忘掉这台电脑",
+                    fontSize = 14.5.sp,
+                    color = MiuixTheme.colorScheme.error,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onForget)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                 )
             }
         }
     }
 }
 
+/** For a computer that the search doesn't come to. (A 设备码 with its own server can be typed here, too.) */
 @Composable
-private fun ManualConnectDialog(
-    savedHosts: List<SavedHost>,
-    connecting: Boolean,
-    labels: SecondScreenLabels,
-    wasScreen: (endpoint: String) -> Boolean,
-    onDismiss: () -> Unit,
-    onConnect: (addr: String, password: String, remember: Boolean, asScreen: Boolean) -> Unit,
-) {
-    var asScreen by remember { mutableStateOf(savedHosts.firstOrNull()?.let { wasScreen("${it.addr}:${it.port}") } == true) }
-    var address by remember {
-        val first = savedHosts.firstOrNull()
-        mutableStateOf(
-            if (first == null) "" else if (first.port == SavedHost.DEFAULT_PORT) first.addr else "${first.addr}:${first.port}",
-        )
-    }
-    var password by remember { mutableStateOf(savedHosts.firstOrNull()?.password.orEmpty()) }
-    var rememberPwd by remember { mutableStateOf(true) }
-    var showPwd by remember { mutableStateOf(false) }
-
-    WindowDialog(
-        title = "手动连接设备",
-        summary = "输入局域网 IP 或 IP:端口（默认 ${SavedHost.DEFAULT_PORT}）",
-        show = true,
-        onDismissRequest = onDismiss,
-    ) {
-        Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            UseChoice(asScreen, labels, null) { asScreen = it }
+private fun IpDialog(parse: (String) -> EndpointParseResult?, onDismiss: () -> Unit, onAddress: (String) -> Unit) {
+    var address by remember { mutableStateOf("") }
+    val ready = parse(address) != null
+    WindowDialog(title = "输入 IP", show = true, onDismissRequest = onDismiss) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
             TextField(
                 value = address,
-                onValueChange = { next ->
-                    address = next
-                    val parsed = AddressParser.parseHostPort(next)
-                    if (parsed != null) {
-                        val matched = savedHosts.firstOrNull { it.addr == parsed.host && it.port == parsed.port }
-                        if (matched != null && matched.password.isNotEmpty()) {
-                            password = matched.password
-                        }
-                    }
-                },
-                label = "例如 192.168.1.20 或 192.168.1.20:47800",
+                onValueChange = { address = it },
+                label = "例如 192.168.1.20",
                 useLabelAsPlaceholder = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { if (ready) onAddress(address) }),
                 modifier = Modifier.fillMaxWidth(),
             )
-            TextField(
-                value = password,
-                onValueChange = { password = it },
-                label = "连接密码",
-                useLabelAsPlaceholder = true,
-                visualTransformation = if (showPwd) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                trailingIcon = {
-                    IconButton(onClick = { showPwd = !showPwd }) {
-                        Icon(
-                            painter = rememberSymbolPainter(MiuixIcons.Symbol.EyeProtection),
-                            contentDescription = "显示密码",
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            CheckboxPreference(
-                title = "记住密码",
-                checked = rememberPwd,
-                onCheckedChange = { rememberPwd = it },
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton(text = "取消", onClick = onDismiss, modifier = Modifier.weight(1f))
                 TextButton(
-                    text = "取消",
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = startLabel(asScreen, connecting),
-                    enabled = !connecting && address.isNotBlank() && password.isNotEmpty(),
+                    text = "下一步",
+                    enabled = ready,
                     colors = ButtonDefaults.textButtonColorsPrimary(),
-                    onClick = { onConnect(address, password, rememberPwd, asScreen) },
+                    onClick = { onAddress(address) },
                     modifier = Modifier.weight(1f),
                 )
             }
         }
     }
-}
-
-private fun startLabel(asScreen: Boolean, connecting: Boolean): String = when {
-    connecting -> "连接中…"
-    asScreen -> "开始当副屏"
-    else -> "连接"
 }
 
 private fun applyPresetToSettings(

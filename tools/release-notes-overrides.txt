@@ -71,3 +71,35 @@ d146ed3 chore(release): PR #26 的整理提交
 70b7fe3 chore(release): PR #26 的整理提交
 a316b81 chore(release): PR #26 的整理提交
 ec63b7f perf(mac): HEVC 局部更新按实测码率在区域包和整幅画面之间切换，比整幅编码贵太多时就改用整幅
+4fccc9d chore(release): 在 1.1.1 里已经以 db3cb60 发布
+
+# 1.2.0: 外网直连 (p2p) was built in many steps that were never released on their own.
+f7dac3e feat(p2p): 外网直连：不在同一个局域网时，用设备码就能连上电脑，画面不经过服务器，不用装 Tailscale，也不受代理软件影响
+cea9048 feat(p2p): 手机流量、共用公网 IP 的宽带也能外网直连，网络不通 UDP 时改走 TCP
+dd5da79 feat(web): 不用安装，用浏览器打开 uu.grok.eat、输入设备码就能从外网控制电脑
+f42ca72 feat(p2p): 外网直连默认用国内的服务器找电脑；也可以用自己的服务器，换服务器只改一条 TXT 记录
+aab1a5f feat(desktop): 打开外网直连时检查密码，太简单就先请你换一个更强的
+7c42958 test(windows): Windows 上设备发现的测试不再误报失败
+3073648 chore(release): 并入上面几条
+17c46cd chore(release): 并入上面几条
+2f5da4f chore(release): 并入上面几条
+da1d874 chore(release): 并入上面几条
+b9191f2 chore(release): 并入上面几条
+d280996 chore(release): 并入上面几条
+9d5f0c0 chore(release): 并入上面几条
+df7beba chore(release): 并入上面几条
+d2c9c12 chore(release): 并入上面几条
+4376275 chore(release): 并入上面几条
+c1df590 chore(release): 并入上面几条
+51b52bc chore(release): 并入上面几条
+7e250c8 chore(release): 并入上面几条
+ee1fe10 chore(release): 并入上面几条
+02f44db chore(release): 并入上面几条
+72d5d63 chore(release): 并入上面几条
+6c8a6aa chore(release): 并入上面几条
+f1c22ec chore(release): 并入上面几条
+4d737db chore(release): 并入上面几条
+689cba8 chore(release): 和 1.1.1 比并没有变小，中间加外网直连时变大过
+920e6f1 chore(release): 同上
+32f9296 chore(release): iOS 也并入上面几条
+4ebca88 chore(release): 并入后面更新 README 的那条

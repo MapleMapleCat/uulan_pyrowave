@@ -99,6 +99,10 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     private var directMoved = false
     private var directHeld = false
     private var directPanMode = false
+    /// The last tap, and whether this one follows it close by: it then clicks at the same place, as no
+    /// finger hits the few pixels a double click may be apart.
+    private var directTap: (at: CGPoint, time: TimeInterval) = (.zero, 0)
+    private var directAgain = false
     private var directLeftDown = false
     private var directRightClicked = false
     private var directLongPressWork: DispatchWorkItem?
@@ -721,6 +725,12 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         return false
     }
 
+    /// With Ctrl or the like down, a tap doesn't wait to see whether another follows: let go together,
+    /// Ctrl would go up before the click it was for. (Two clicks make a double click over there too.)
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        (gestureRecognizer !== doubleTapGR && gestureRecognizer !== doubleTapDragGR) || viewModel.stickyModifiers.isEmpty
+    }
+
     // MARK: - Trackpad & Touch Gesture Handlers
 
     @objc private func handleTrackpadPan(_ gr: UIPanGestureRecognizer) {
@@ -1011,8 +1021,9 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         directDownPoint = pt
         directLastPoint = pt
         directPanMode = (zoomScale > 1.02 && !viewModel.gameMode) || viewModel.viewOnly
+        directAgain = touch.timestamp - directTap.time < 0.3 && hypot(pt.x - directTap.at.x, pt.y - directTap.at.y) < 32
 
-        if !directPanMode && !viewModel.gameMode {
+        if !directPanMode && !viewModel.gameMode && !directAgain {
             let (x, y) = normalizedPoint(forViewPoint: pt)
             viewModel.input?.mouseMove(x, y)
         }
@@ -1105,7 +1116,9 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
                 viewModel.input?.mouseButton(1, down: true, x, y, atCurrent: viewModel.gameMode)
                 viewModel.input?.mouseButton(1, down: false, x, y, atCurrent: viewModel.gameMode)
             } else {
-                let (x, y) = viewModel.gameMode ? currentCursorPair() : normalizedPoint(forViewPoint: pt)
+                let tap = directAgain ? directTap.at : pt
+                directTap = (tap, active.timestamp)
+                let (x, y) = viewModel.gameMode ? currentCursorPair() : normalizedPoint(forViewPoint: tap)
                 if !viewModel.gameMode {
                     viewModel.input?.mouseMove(x, y)
                 }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use uulan_core::files::{self, ClipFiles, Dir};
+use uulan_core::files::{self, ClipFiles};
 use uulan_core::placement::Rect;
 use uulan_core::proto::{self, DisplayInfo, ScrollKind};
 use uulan_core::second_screen::{Desk, Peer, Side};
@@ -1334,11 +1334,6 @@ pub unsafe extern "C" fn uulan_host_files_fetch(token: u32, clip: u32) -> *mut c
     cstr(&uulan_mobile::fetch_clip_json(file_link(token, Duration::from_secs(5)), clip, "the viewer")).into_raw()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_files_cancel_recv(token: u32) -> bool {
-    file_link(token, Duration::ZERO).is_some_and(|l| l.cancel(Dir::Recv))
-}
-
 /// A toast at the viewer.
 #[no_mangle]
 pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
@@ -1408,6 +1403,7 @@ fn start_with(
 /// back on can't fail on a busy port).
 pub fn stop() {
     WEB.off();
+    let _ = set_p2p(None);
     if let Some(s) = SERVER.lock().unwrap().as_ref() {
         s.set_enabled(false);
     }
@@ -1418,6 +1414,12 @@ pub fn set_web(on: bool) -> anyhow::Result<Option<u16>> {
     let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(None) };
     let dir = uulan_core::config::data_dir().unwrap_or_else(std::env::temp_dir);
     WEB.set(&server, on, &dir)
+}
+
+/// The door for viewers from other networks, while the host is on.
+pub fn set_p2p(code: Option<&uulan_core::code::Code>) -> anyhow::Result<()> {
+    let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(()) };
+    server.set_p2p(code)
 }
 
 pub fn disconnect() {

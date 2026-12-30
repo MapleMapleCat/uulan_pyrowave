@@ -341,6 +341,10 @@ pub trait Files: Send + Sync {
     fn save_dir(&self) -> PathBuf;
     /// Where files fetched for pasting are staged.
     fn stage_dir(&self) -> PathBuf;
+    /// One of those for a batch, and as whom it is written there.
+    fn place(&self, staged: bool) -> uulan_core::files::Place {
+        if staged { self.stage_dir() } else { self.save_dir() }.into()
+    }
     fn browse(&self) -> Arc<Browse>;
     /// Shows a saved file (Explorer / Finder).
     fn reveal(&self, _p: &Path) {}

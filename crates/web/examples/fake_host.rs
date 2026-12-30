@@ -9,12 +9,16 @@
 //! The video is an Annex B file with one keyframe, at its start, and an access unit delimiter
 //! before every picture; without one, a small still. It has one size: a session whose rate falls so
 //! far that a real host would send smaller pictures ends, and the page connects again.
+//!
+//! UULAN_CODE, UULAN_SERVER: with 外网直连, by that 设备码 and over that iroh server (and with a password
+//! that is good enough for it).
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use uulan_core::code::Code;
 use uulan_core::files::{place, Browse, ClipFiles, EntryKind};
 use uulan_core::net::now_us;
 use uulan_core::proto::*;
@@ -337,9 +341,14 @@ fn main() -> anyhow::Result<()> {
     }
     let here = Arc::new(Mutex::new(Here::default()));
     let host = Arc::new(Fake { dir: dir.clone(), video: Arc::new(pictures(&video)), size, here: here.clone() });
-    let server = Server::start(host, Options { port, password: "fake".into(), ..Default::default() })?;
+    let code = std::env::var("UULAN_CODE").ok().and_then(|c| Code::parse(&c));
+    let password = if code.is_some() { "fake-host-52716" } else { "fake" };
+    let server = Server::start(host, Options { port, password: password.into(), ..Default::default() })?;
+    if let Some(code) = code {
+        server.set_p2p(Some(&code.met_at(std::env::var("UULAN_SERVER").unwrap_or_default())))?;
+    }
     let web = uulan_web::Gateway::start(server.clone(), &dir)?;
-    say(json!({ "page": format!("https://127.0.0.1:{}/", web.port()), "password": "fake" }));
+    say(json!({ "page": format!("https://127.0.0.1:{}/", web.port()), "password": password }));
 
     for line in std::io::stdin().lines() {
         let Ok(v) = serde_json::from_str::<Value>(&line?) else { continue };

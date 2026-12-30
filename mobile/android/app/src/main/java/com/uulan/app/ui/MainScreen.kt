@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -41,7 +40,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.Device
 import top.yukonga.miuix.kmp.icon.symbol.Info
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
@@ -56,7 +54,6 @@ fun MainScreen(
     engine: SessionEngine,
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var showManualDialog by rememberSaveable { mutableStateOf(false) }
 
     val titles = listOf("设备", "设置", "关于")
     val scrollBehavior = MiuixScrollBehavior()
@@ -79,14 +76,7 @@ fun MainScreen(
                             IconButton(onClick = { engine.refreshDiscovery() }) {
                                 Icon(
                                     painter = rememberSymbolPainter(MiuixIcons.Symbol.Refresh),
-                                    contentDescription = "刷新局域网设备",
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                            IconButton(onClick = { showManualDialog = true }) {
-                                Icon(
-                                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Add),
-                                    contentDescription = "手动输入 IP",
+                                    contentDescription = "重新搜索",
                                     modifier = Modifier.size(22.dp),
                                 )
                             }
@@ -113,9 +103,6 @@ fun MainScreen(
                     engine = engine,
                     paddingValues = paddingValues,
                     scrollBehavior = scrollBehavior,
-                    showManualDialog = showManualDialog,
-                    onDismissManualDialog = { showManualDialog = false },
-                    onOpenManualDialog = { showManualDialog = true },
                 )
                 1 -> SettingsTab(
                     uiState = uiState,

@@ -224,16 +224,16 @@ mod imp {
         /// per individual UDP payload. Returns the number of datagrams delivered.
         pub fn recv_batch<F>(&mut self, sock: &UdpSocket, mut on_pkt: F) -> io::Result<usize>
         where
-            F: FnMut(SocketAddr, &[u8]),
+            F: FnMut(SocketAddr, &mut [u8]),
         {
             if !self.enabled {
                 let (n, from) = sock.recv_from(&mut self.buf)?;
-                on_pkt(from, &self.buf[..n]);
+                on_pkt(from, &mut self.buf[..n]);
                 return Ok(1);
             }
             let Some(wsarecvmsg) = self.recv_msg else {
                 let (n, from) = sock.recv_from(&mut self.buf)?;
-                on_pkt(from, &self.buf[..n]);
+                on_pkt(from, &mut self.buf[..n]);
                 return Ok(1);
             };
             let raw = SOCKET(sock.as_raw_socket() as usize);
@@ -293,13 +293,13 @@ mod imp {
 
             if let Some(seg) = seg_size.filter(|&s| s < total) {
                 let mut count = 0usize;
-                for chunk in self.buf[..total].chunks(seg) {
+                for chunk in self.buf[..total].chunks_mut(seg) {
                     on_pkt(from, chunk);
                     count += 1;
                 }
                 Ok(count)
             } else {
-                on_pkt(from, &self.buf[..total]);
+                on_pkt(from, &mut self.buf[..total]);
                 Ok(1)
             }
         }
@@ -346,10 +346,10 @@ mod imp {
         }
         pub fn recv_batch<F>(&mut self, sock: &UdpSocket, mut on_pkt: F) -> io::Result<usize>
         where
-            F: FnMut(SocketAddr, &[u8]),
+            F: FnMut(SocketAddr, &mut [u8]),
         {
             let (n, from) = sock.recv_from(&mut self.buf)?;
-            on_pkt(from, &self.buf[..n]);
+            on_pkt(from, &mut self.buf[..n]);
             Ok(1)
         }
     }

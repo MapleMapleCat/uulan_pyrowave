@@ -22,9 +22,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,48 +32,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.uulan.app.core.SessionEngine
 import com.uulan.app.core.UulanNative
+import com.uulan.app.input.HeldModifiers
 import com.uulan.app.input.Keys
+import com.uulan.app.input.PcKey
+import com.uulan.app.model.KeyboardTab
 import com.uulan.app.model.RemoteCombo
 import top.yukonga.miuix.kmp.basic.Text
-
-enum class KeyboardTab(val title: String) {
-    /** The phone's own keyboard. */
-    Ime("输入法"),
-
-    /** Shortcuts and the keys a phone keyboard doesn't have. */
-    Shortcuts("快捷键"),
-}
-
-/** Modifier keys that stay down until the next key. */
-class HeldModifiers(private val engine: SessionEngine) {
-    var held by mutableStateOf(emptySet<Int>())
-        private set
-
-    fun toggle(code: Int) {
-        val down = code !in held
-        held = if (down) held + code else held - code
-        engine.sendKey(code, down)
-    }
-
-    fun release() {
-        if (held.isEmpty()) return
-        held.forEach { engine.sendKey(it, false) }
-        held = emptySet()
-    }
-
-    fun press(code: Int) {
-        engine.sendKey(code, true)
-        engine.sendKey(code, false)
-        release()
-    }
-
-    fun combo(codes: List<Int>) {
-        release()
-        engine.sendCombo(codes)
-    }
-}
 
 private data class DockKey(val label: String, val code: Int)
 
@@ -96,13 +58,15 @@ private val MoreKeys = listOf(
 ) + Keys.F.mapIndexed { i, code -> DockKey("F${i + 1}", code) }
 
 /**
- * The keyboard: a bar over the full width with two tabs, 输入法 and 快捷键, on top of whichever one is
- * open.
+ * The keyboard: a bar over the full width with three tabs, 输入法, 快捷键 and 电脑键盘, on top of
+ * whichever one is open. (电脑键盘's keys are [PcKeyboardView]'s; what they leave out is in this bar.)
  */
 @Composable
 fun KeyboardDock(
     hostOs: Int,
     combos: List<RemoteCombo>,
+    onCombo: (RemoteCombo) -> Unit,
+    pcStrip: List<PcKey>,
     tab: KeyboardTab,
     modifiers: HeldModifiers,
     /** A phone held upright: the keys get a row of their own under the tabs. */
@@ -113,6 +77,10 @@ fun KeyboardDock(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    @Composable
+    fun Strip(place: Modifier) {
+        if (tab == KeyboardTab.Pc) PcStrip(pcStrip, modifiers, onKeyTouched, place) else KeyStrip(hostOs, modifiers, onKeyTouched, place)
+    }
     Column(modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 4.dp),
@@ -144,7 +112,7 @@ fun KeyboardDock(
             if (upright) {
                 Spacer(Modifier.weight(1f))
             } else {
-                KeyStrip(hostOs, modifiers, onKeyTouched, Modifier.weight(1f))
+                Strip(Modifier.weight(1f))
             }
             Box(
                 Modifier.size(44.dp).clip(CircleShape)
@@ -154,10 +122,11 @@ fun KeyboardDock(
                 SessionIcon(SessionIcons.KeyboardDown, Color.White, 22.dp, label = "收起键盘")
             }
         }
-        if (upright) KeyStrip(hostOs, modifiers, onKeyTouched, Modifier.height(42.dp).padding(horizontal = 12.dp))
+        if (upright) Strip(Modifier.height(42.dp).padding(horizontal = 12.dp))
         if (tab == KeyboardTab.Shortcuts) {
             Shortcuts(
                 combos.ifEmpty { RemoteCombo.fallbackForHostOs(hostOs) },
+                onCombo,
                 modifiers,
                 onKeyTouched,
                 Modifier.height(shortcutsHeight).padding(horizontal = 12.dp),
@@ -190,6 +159,23 @@ private fun KeyStrip(hostOs: Int, modifiers: HeldModifiers, onKeyTouched: () -> 
     }
 }
 
+/** What 电脑键盘 has no room for: Esc, F1–F12 and the like. */
+@Composable
+private fun PcStrip(keys: List<PcKey>, modifiers: HeldModifiers, onKeyTouched: () -> Unit, modifier: Modifier) {
+    Row(
+        modifier.horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        keys.forEach { k ->
+            KeyCap(k.label, Modifier.widthIn(min = 36.dp)) {
+                onKeyTouched()
+                modifiers.press(k.code)
+            }
+        }
+    }
+}
+
 @Composable
 private fun KeyCap(label: String, modifier: Modifier, down: Boolean = false, onClick: () -> Unit) {
     Box(
@@ -206,7 +192,13 @@ private fun KeyCap(label: String, modifier: Modifier, down: Boolean = false, onC
 }
 
 @Composable
-private fun Shortcuts(combos: List<RemoteCombo>, modifiers: HeldModifiers, onKeyTouched: () -> Unit, modifier: Modifier) {
+private fun Shortcuts(
+    combos: List<RemoteCombo>,
+    onCombo: (RemoteCombo) -> Unit,
+    modifiers: HeldModifiers,
+    onKeyTouched: () -> Unit,
+    modifier: Modifier,
+) {
     Column(
         modifier.verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -216,7 +208,7 @@ private fun Shortcuts(combos: List<RemoteCombo>, modifiers: HeldModifiers, onKey
                 m.height(46.dp).clip(RoundedCornerShape(10.dp)).background(PanelStyle.Card)
                     .clickable(role = Role.Button) {
                         onKeyTouched()
-                        modifiers.combo(c.scancodes)
+                        onCombo(c)
                     }
                     .padding(horizontal = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,

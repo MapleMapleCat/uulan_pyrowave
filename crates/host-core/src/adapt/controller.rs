@@ -3,6 +3,7 @@
 //! at a time (3 s, rolled back with exponential backoff if it goes bad). A link that is clearly
 //! full doesn't wait for that: `on_report` cuts the bitrate on the viewer's 500 ms reports.
 
+use super::plan::FramePlan;
 use uulan_core::proto::{REASON_DECODE, REASON_ENCODE, REASON_NETWORK, REASON_PROBE, REASON_ROLLBACK};
 
 /// Aggregated 1-second metrics.
@@ -105,6 +106,13 @@ pub struct AdaptiveController {
     initial_kbps: u32,
     start_net_cap_kbps: u32,
     net_clean_secs: u32,
+    /// The viewer is far away: `super::far` judges the network, this the encoder and the decoder.
+    /// Some(true): it has less than was asked for.
+    far: Option<bool>,
+    /// The frame rate for it, at most.
+    plan: Option<FramePlan>,
+    size: (u32, u32),
+    hevc: bool,
 }
 
 fn coupled(target_fps: u32, ceiling_fps: u32, net_cap: u32, ceiling_kbps: u32, floor_kbps: u32) -> u32 {
@@ -197,17 +205,91 @@ impl AdaptiveController {
             initial_kbps: kbps,
             start_net_cap_kbps: net_cap_kbps,
             net_clean_secs: 0,
+            far: None,
+            plan: None,
+            size: (width, height),
+            hevc: true,
         }
     }
 
+    /// The stream's codec, once that is known.
+    pub fn codec(&mut self, hevc: bool) {
+        if self.hevc != hevc {
+            self.hevc = hevc;
+            self.plan = self.plan.as_ref().map(|_| FramePlan::new(self.size, hevc, &self.ladder));
+        }
+    }
+
+    /// `super::far` sets the bitrate from now on, to `kbps` first.
+    pub fn go_far(&mut self, kbps: u32) {
+        self.far = Some(false);
+        self.plan = Some(FramePlan::new(self.size, self.hevc, &self.ladder));
+        self.floor_kbps = self.floor_kbps.min(super::far::LEAST_VIDEO_KBPS);
+        self.probe = None;
+        self.reset_streaks();
+        self.net_cap_kbps = kbps.clamp(self.floor_kbps, self.ceiling_kbps);
+        self.kbps = coupled(self.fps, self.ceiling_fps, self.net_cap_kbps, self.ceiling_kbps, self.floor_kbps);
+    }
+
+    /// What the far link carries now; `held_down`: less than was asked for.
+    pub fn far_kbps(&mut self, kbps: u32, held_down: bool, now_us: u64) -> Option<RateChange> {
+        self.far = Some(held_down);
+        let kbps = kbps.clamp(self.floor_kbps, self.ceiling_kbps);
+        let (now, most) = (self.net_cap_kbps, self.ceiling_kbps);
+        // (Not for every bit: each change goes to the encoder and the viewer.)
+        if kbps > now && kbps < now + now / 20 && kbps < most || kbps <= now && kbps > now - now / 20 {
+            return None;
+        }
+        let reason = if kbps > now { REASON_PROBE } else { REASON_NETWORK };
+        self.apply(self.rung, kbps, reason, now_us, true)
+    }
+
+    /// Every 500 ms far away: the frame rate the bitrate is worth.
+    pub fn far_fps(&mut self) -> Option<RateChange> {
+        let old_fps = self.fps();
+        if !self.plan.as_mut()?.tick(self.net_cap_kbps) {
+            return None;
+        }
+        let (new_fps, kbps) = (self.fps(), self.kbps);
+        let reason = if new_fps > old_fps { REASON_PROBE } else { REASON_NETWORK };
+        self.revision = self.revision.wrapping_add((new_fps != old_fps) as u32);
+        (new_fps != old_fps).then_some(RateChange {
+            old_fps,
+            old_kbps: kbps,
+            new_fps,
+            new_kbps: kbps,
+            net_cap_kbps: self.net_cap_kbps,
+            reason,
+            revision: self.revision,
+        })
+    }
+
+    /// The most region updates go at on a far link: they take little, but not nothing.
+    pub fn most_fps(&self) -> u32 {
+        self.plan.as_ref().map_or(u32::MAX, |p| p.fps().max(60))
+    }
+
+    /// It isn't far after all.
+    pub fn come_near(&mut self, kbps: u32, now_us: u64) -> Option<RateChange> {
+        let old = self.fps();
+        (self.far, self.plan) = (None, None);
+        self.reset_streaks();
+        let c = self.apply(self.rung, kbps, REASON_PROBE, now_us, false);
+        c.map(|c| RateChange { old_fps: old, ..c })
+    }
+
+    /// As many as the encoder, the decoder and a far link take.
     pub fn fps(&self) -> u32 {
-        self.fps
+        self.plan.as_ref().map_or(self.fps, |p| p.fps().min(self.fps))
     }
     pub fn kbps(&self) -> u32 {
         self.kbps
     }
     pub fn revision(&self) -> u32 {
         self.revision
+    }
+    pub fn ceiling_kbps(&self) -> u32 {
+        self.ceiling_kbps
     }
     pub fn net_cap_kbps(&self) -> u32 {
         self.net_cap_kbps
@@ -220,6 +302,12 @@ impl AdaptiveController {
     /// 12 Mbit/s at 4K, 5.5 at 1440p, 3 at 1080p.
     pub fn starved_kbps(&self) -> u32 {
         self.starved_kbps
+    }
+    /// Far away there are fewer pictures first, and a smaller one only if that isn't enough: whether
+    /// `kbps` is too little for one of this `scale`, and that isn't about to change. None: not far.
+    pub fn far_short(&self, kbps: u32, scale: f64) -> Option<bool> {
+        let least = self.plan.as_ref()?.least_kbps(scale);
+        Some(self.far == Some(true) && kbps <= least * 11 / 10)
     }
     /// The last evaluated window looked network-congested (loss or queueing delay).
     pub fn last_net_bad(&self) -> bool {
@@ -235,7 +323,7 @@ impl AdaptiveController {
             self.baseline_rtt_us = rtt_min_us;
         }
         let base = self.baseline_rtt_us;
-        if base == 0 {
+        if base == 0 || self.far.is_some() {
             return None;
         }
         let loss = if expected >= 200 { missing.min(expected) as f64 / expected as f64 } else { 0.0 };
@@ -275,11 +363,13 @@ impl AdaptiveController {
         }
         let base = self.baseline_rtt_us;
         let active = m.enc_frames >= 10;
-        let frame_us = 1_000_000 / self.fps.max(1) as u64;
+        let now_fps = self.fps();
+        let frame_us = 1_000_000 / now_fps.max(1) as u64;
         let loss_rate = if m.pkts_expected > 0 { m.pkts_missing_orig as f64 / m.pkts_expected as f64 } else { 0.0 };
 
         // 1. Network-bound: the local send queue and send errors always; viewer loss when fresh.
-        let local_net_bad = m.send_queue_p95_us > 5_000 || m.send_errors >= 3;
+        let near = self.far.is_none();
+        let local_net_bad = near && (m.send_queue_p95_us > 5_000 || m.send_errors >= 3);
         let rtt_threshold = base + (base / 2).max(2_000);
         // Viewer loss cuts the bitrate only once pacing is at its floor: until then the pace
         // controller handles it (bursts, not the average rate, are what a slow hop drops).
@@ -293,7 +383,7 @@ impl AdaptiveController {
         let queue_us = m.rtt_min_us.saturating_sub(base);
         let delay_bad =
             m.client_fresh && m.rtt_min_us > 0 && base > 0 && (queue_us > base.max(10_000) || m.rtt_min_us > 25_000);
-        let client_net_bad = loss_bad || delay_bad;
+        let client_net_bad = near && (loss_bad || delay_bad);
         self.last_net_bad = client_net_bad || local_net_bad;
         let net_bad = local_net_bad || client_net_bad;
         if net_bad || (m.client_fresh && loss_rate >= 0.01) {
@@ -356,7 +446,8 @@ impl AdaptiveController {
         // watched as a probe, though: where the link can't carry it (the session asked for more
         // than it has), it goes back at the first bad window and is tried again only after a
         // backoff, instead of a congested second or two every 13 s.
-        if self.net_cap_kbps < self.start_net_cap_kbps
+        if near
+            && self.net_cap_kbps < self.start_net_cap_kbps
             && self.net_clean_secs >= 10
             && now_us >= self.increase_hold_until_us
             && now_us >= self.bitrate_suppress_until_us
@@ -395,10 +486,12 @@ impl AdaptiveController {
             if self.rung == 0 {
                 return None;
             }
-            let mut target = self.rung - 1;
-            if drop_bad && m.cap_frames >= self.fps / 3 {
-                let offered = m.cap_frames.min(self.fps).max(1);
-                let managed = (m.enc_frames as u64 * self.fps as u64 / offered as u64) as u32;
+            // (A far link may have fewer already.)
+            let at = self.ladder.iter().rposition(|f| *f <= now_fps).unwrap_or(0).min(self.rung);
+            let mut target = at.saturating_sub(1);
+            if drop_bad && m.cap_frames >= now_fps / 3 {
+                let offered = m.cap_frames.min(now_fps).max(1);
+                let managed = (m.enc_frames as u64 * now_fps as u64 / offered as u64) as u32;
                 if let Some(fit) = self.ladder.iter().rposition(|&f| f <= managed) {
                     target = target.min(fit);
                 }
@@ -421,7 +514,7 @@ impl AdaptiveController {
             return None;
         }
 
-        let full_busy = m.enc_frames as f64 >= self.fps as f64 * 0.75;
+        let full_busy = m.enc_frames as f64 >= now_fps as f64 * 0.75;
         let burst_kept_up = m.cap_frames >= 15
             && m.enc_frames * 20 >= m.cap_frames * 19
             && (m.encode_p95_us == 0 || m.encode_p95_us < frame_us * 120 / 100);
@@ -432,9 +525,8 @@ impl AdaptiveController {
             && superseded < 0.01
             && m.decode_p95_us < frame_us * 70 / 100
             && m.queue_p95_us < frame_us * 25 / 100
-            && m.drops_net == 0
             && m.drops_decode == 0
-            && loss_rate < 0.002;
+            && (!near || m.drops_net == 0 && loss_rate < 0.002);
         if !healthy {
             self.clean = 0;
             return None;
@@ -455,7 +547,7 @@ impl AdaptiveController {
                 return Some(r);
             }
         }
-        if full_busy && self.net_cap_kbps < self.ceiling_kbps && now_us >= self.bitrate_suppress_until_us {
+        if near && full_busy && self.net_cap_kbps < self.ceiling_kbps && now_us >= self.bitrate_suppress_until_us {
             let step = (self.net_cap_kbps * 5 / 100).clamp(500, 5_000);
             let cand_cap = self.ceiling_kbps.min(self.net_cap_kbps + step);
             let cand = coupled(self.fps, self.ceiling_fps, cand_cap, self.ceiling_kbps, self.floor_kbps);
@@ -517,7 +609,7 @@ impl AdaptiveController {
     }
 
     fn apply(&mut self, rung: usize, net_cap: u32, reason: u8, now_us: u64, probe: bool) -> Option<RateChange> {
-        let (old_fps, old_kbps) = (self.fps, self.kbps);
+        let (old_fps, old_kbps) = (self.fps(), self.kbps);
         let rung = rung.min(self.ladder.len() - 1);
         let fps = self.ladder[rung];
         let cap = net_cap.clamp(self.floor_kbps, self.ceiling_kbps);
@@ -526,6 +618,7 @@ impl AdaptiveController {
         self.fps = fps;
         self.net_cap_kbps = cap;
         self.kbps = kbps;
+        let fps = self.fps();
         if !probe {
             self.settle_until_us = now_us + 2_000_000;
             self.increase_hold_until_us = now_us + 8_000_000;

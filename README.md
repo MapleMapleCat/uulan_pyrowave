@@ -3,7 +3,7 @@
 [![release](https://img.shields.io/github/v/release/jizizr/uulan)](https://github.com/jizizr/uulan/releases/latest)
 [![license](https://img.shields.io/github/license/jizizr/uulan)](LICENSE)
 
-uulan 是局域网内使用的低延迟远程桌面，支持 Windows 和 macOS 互相控制，另有 Android、iOS 和浏览器控制端。设备之间直接连接，不需要服务器和账号。核心用 Rust 编写，画面的采集、编解码和显示由 GPU 完成。
+uulan 是低延迟远程桌面，支持 Windows 和 macOS 互相控制，另有 Android、iOS 和浏览器控制端。局域网内自动发现设备，不在同一个局域网时用设备码连接。画面和操作在两台设备之间直接传输，不经过服务器，也不需要账号。核心用 Rust 编写，画面的采集、编解码和显示由 GPU 完成。
 
 [安装](#安装) · [使用说明](docs/guide.md) · [性能和原理](docs/performance.md) · [编译](#编译)
 
@@ -56,16 +56,17 @@ PyroWave（v1）与 PyroPaCo（HT-v2）是面向**局域网高带宽（千兆 / 
 
 | | |
 |---|---|
+| 外网直连 | 用 12 位设备码或二维码连接，服务器只用来找到对方；UDP 打洞，不通时改走 TCP；没有中继，双方网络都不允许直连时连不上，见[不在同一个局域网](docs/guide.md#不在同一个局域网) |
 | 画面 | 原生分辨率，最高 144 fps；H.264 / HEVC（可选 4:4:4），Windows 两端另支持面向内网高带宽的 PyroWave / PyroPaCo CPU & GPU (Vulkan) 编码；常规码率 2–400 Mbit/s，PyroWave / PyroPaCo 推荐 100–800 Mbit/s（支持自定义更高码率），根据网络状况自动调整 |
 | 多显示器 | 会话中切换显示器；超级屏：把对方所有窗口集中到一块自选分辨率的虚拟显示器 |
 | 副屏 | 把手机、平板或另一台电脑用作扩展显示器 |
 | 隐私 | 隐私屏：被控端显示器显示黑屏或指定图片，本地按 Ctrl+Alt+P（Mac 为 ⌃⌥P）关闭；熄屏：被控端显示器不输出画面 |
-| 键盘和鼠标 | 光标在控制端本地绘制；游戏模式发送鼠标相对位移；Windows 和 Mac 互控时 Ctrl 与 ⌘ 默认互换 |
+| 键盘和鼠标 | 光标在控制端本地绘制；游戏模式发送鼠标相对位移；Windows 和 Mac 互控时 Ctrl 与 ⌘ 默认互换；手机上可以显示完整的电脑键盘 |
 | 剪贴板和文件 | 双向同步文本、图片和文件；拖放发送文件和文件夹，浏览并下载对方的文件 |
-| 声音 | 传输被控端系统声音，48 kHz 立体声 |
+| 声音 | 被控端的系统声音，48 kHz 立体声 |
 | 锁屏和 UAC | Windows 安装系统服务后，可以操作锁屏、登录界面和 UAC 弹窗 |
 | 无显示器 | 被控端没有可用显示器时，自动创建虚拟显示器 |
-| 浏览器控制 | 在浏览器中打开被控端提供的网页进行控制，使用 WebCodecs 解码 |
+| 浏览器控制 | 不安装程序，扫描被控端的二维码或打开 [uu.grok.eat](https://uu.grok.eat/) 输入设备码；使用 WebCodecs 解码 |
 
 各项功能的条件和限制见[使用说明](docs/guide.md#功能一览)。
 
@@ -76,15 +77,15 @@ PyroWave（v1）与 PyroPaCo（HT-v2）是面向**局域网高带宽（千兆 / 
 | Windows x64 | Windows 10 / 11 | [uulan-windows-x64-setup.exe](https://github.com/jizizr/uulan/releases/latest/download/uulan-windows-x64-setup.exe) |
 | macOS（Apple 芯片） | macOS 14 | [uulan-macos-arm64.pkg](https://github.com/jizizr/uulan/releases/latest/download/uulan-macos-arm64.pkg) |
 | macOS（Intel） | macOS 14 | [uulan-macos-x64.pkg](https://github.com/jizizr/uulan/releases/latest/download/uulan-macos-x64.pkg) |
-| Android（仅控制端） | Android 8.0 | [APK](https://github.com/jizizr/uulan/releases/tag/android-v0.2.0) |
-| iOS / iPadOS（仅控制端） | iOS 16 | [未签名 IPA](https://github.com/jizizr/uulan/releases/tag/ios-v0.2.0)，[安装方法](docs/guide.md#下载和更新) |
+| Android（仅控制端） | Android 8.0 | [APK](https://github.com/jizizr/uulan/releases/tag/android-v0.3.0) |
+| iOS / iPadOS（仅控制端） | iOS 16 | [未签名 IPA](https://github.com/jizizr/uulan/releases/tag/ios-v0.3.0)，[安装方法](docs/guide.md#下载和更新) |
 
 安装包没有商业代码签名，首次运行会被系统拦截。Windows 在 SmartScreen 提示中选择「更多信息 → 仍要运行」；macOS 在「系统设置 → 隐私与安全性」中点「仍要打开」。
 
 ## 使用
 
 1. 在被控端打开「本机」页，启用「允许其他设备控制这台电脑」。macOS 还需要授予「屏幕录制」和「辅助功能」权限。
-2. 在控制端打开「设备」页，选择自动发现的设备，或直接输入 IP。
+2. 在控制端打开「设备」页，在「局域网」中选择自动发现的设备，或输入 IP。不在同一个局域网时，先在被控端的「本机」页启用「外网」，再在控制端的「外网」中输入设备码。
 3. 输入被控端「本机」页显示的密码，点「连接」。
 
 也可以从命令行直接连接：
@@ -96,7 +97,9 @@ uulan 192.168.1.20 --password 123456 --fps 120
 默认使用 TCP 47800、UDP 47801（媒体）和 UDP 47802（设备发现）；浏览器控制另用 TCP 和 UDP 47803。支持 `--codec auto|h264|hevc|pyrowave|pyrowave-gpu` 等参数，快捷键、命令行参数和文件位置见[使用说明](docs/guide.md)。
 
 > [!WARNING]
-> 连接未加密，密码、画面、输入和文件均为明文传输；知道密码的人可以操作被控端，并读取其登录用户的文件。请只在可信的局域网中使用，不要将端口映射到公网。
+> 知道密码的人可以操作被控端，并读取其登录用户的文件，不要将端口映射到公网。
+>
+> 连接使用 SPAKE2 和 AES-256-GCM 加密，外网直连必须加密。以下两种情况没有这层加密，只应在可信的局域网中使用：对方是 1.1.1 及更早的版本；用浏览器打开被控端自己提供的网页（`https://<IP>:47803`，自签名证书）。
 
 ## 架构
 
@@ -111,7 +114,9 @@ uulan 192.168.1.20 --password 123456 --fps 120
 | 解码 | VideoToolbox | Media Foundation / D3D11VA |
 | 显示 | AVSampleBufferDisplayLayer | D3D11 flip 交换链 |
 
-视频、音频和鼠标移动走 UDP，键盘、鼠标按键、滚轮和剪贴板走 TCP。协议、会话和设备发现在 `crates/core` 中实现，各平台共用。代码结构见[编译和发版](docs/development.md#代码结构)，线路格式见 [PROTOCOL.md](PROTOCOL.md)。
+视频、音频和鼠标移动走 UDP，键盘、鼠标按键、滚轮和剪贴板走 TCP。外网直连把这两路搬到 [iroh](https://github.com/n0-computer/iroh) 的 QUIC 连接里，协议不变。
+
+协议、会话、设备发现和码率控制各平台共用一份 Rust 代码：控制端在 `crates/core`，被控端在 `crates/host-core`，外网直连在 `crates/p2p`。各平台自己的代码只负责采集、编解码、显示和输入。代码结构见[编译和发版](docs/development.md#代码结构)，线路格式见 [PROTOCOL.md](PROTOCOL.md)。
 
 ## 编译
 

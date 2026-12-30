@@ -56,10 +56,14 @@ final class SessionViewModel: ObservableObject {
     @Published var zoomScale: CGFloat = 1.0
 
     @Published var showControlPanel = false
-    /// The keyboard dock at the bottom, on one of its two tabs.
+    /// The keyboard dock at the bottom, on one of its three tabs.
     @Published var showKeyboard = false
-    @Published var keyboardTab: KeyboardTab = .ime
-    @Published var stickyModifiers: Set<UInt16> = []
+    @Published var keyboardTab: KeyboardTab {
+        didSet { if mobilePrefs.keyboardTab != keyboardTab { mobilePrefs.keyboardTab = keyboardTab } }
+    }
+    /// The modifiers of the keyboard dock that are down.
+    @Published private(set) var stickyModifiers: Set<UInt16> = []
+    private var heldModifiers = HeldModifiers()
     @Published var showRemoteFilesSheet = false
     @Published var showDocumentPicker = false
     @Published var browsePath: String = ""
@@ -153,6 +157,7 @@ final class SessionViewModel: ObservableObject {
         self.mobilePrefs = mobilePrefs
         self.secondScreen = secondScreen
         self.onSecondScreenChanged = onSecondScreenChanged
+        self.keyboardTab = mobilePrefs.keyboardTab
         // A second screen is touched where it is meant.
         self.inputMode = secondScreen == nil ? mobilePrefs.defaultInputMode : .directTouch
         self.showStats = showStats
@@ -834,24 +839,48 @@ final class SessionViewModel: ObservableObject {
         triggerLightHaptic()
     }
 
+    /// What the dock's keys do is sent, and shown on them.
+    private func send(_ keys: HeldModifiers.Sent) {
+        for k in keys { session.key(k.code, down: k.down) }
+        if stickyModifiers != heldModifiers.held { stickyModifiers = heldModifiers.held }
+    }
+
+    func modifierDown(_ scancode: UInt16) {
+        guard !viewOnly else { return }
+        send(heldModifiers.modifierDown(scancode, at: CACurrentMediaTime()))
+    }
+
+    func modifierUp(_ scancode: UInt16, cancelled: Bool = false) {
+        send(heldModifiers.modifierUp(scancode, at: CACurrentMediaTime(), cancelled: cancelled))
+    }
+
+    func keyDown(_ scancode: UInt16) {
+        guard !viewOnly else { return }
+        send(heldModifiers.keyDown(scancode))
+    }
+
+    func keyUp(_ scancode: UInt16) {
+        send(heldModifiers.keyUp(scancode))
+    }
+
+    /// Held down, a key comes again and again.
+    func keyAgain(_ scancode: UInt16) {
+        guard !viewOnly else { return }
+        session.key(scancode, down: true)
+    }
+
     func toggleStickyModifier(_ scancode: UInt16) {
         guard !viewOnly else { return }
-        if stickyModifiers.contains(scancode) {
-            stickyModifiers.remove(scancode)
-            session.key(scancode, down: false)
-        } else {
-            stickyModifiers.insert(scancode)
-            session.key(scancode, down: true)
-        }
+        modifierDown(scancode)
+        modifierUp(scancode)
         triggerLightHaptic()
     }
 
     func sendSpecialKey(_ scancode: UInt16) {
         guard !viewOnly else { return }
         let mapped = swapCmdCtrl ? UulanScancode.swapCmdCtrl(scancode) : scancode
-        session.key(mapped, down: true)
-        session.key(mapped, down: false)
-        releaseStickyModifiers()
+        keyDown(mapped)
+        keyUp(mapped)
         triggerLightHaptic()
     }
 
@@ -895,11 +924,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func releaseStickyModifiers() {
-        guard !stickyModifiers.isEmpty else { return }
-        for sc in stickyModifiers {
-            session.key(sc, down: false)
-        }
-        stickyModifiers.removeAll()
+        send(heldModifiers.release())
     }
 
     func releaseStickyModifiersAndAllKeys() {
@@ -1013,7 +1038,7 @@ final class SessionViewModel: ObservableObject {
 
     private func ensureFileLinkAsync(completion: ((Bool) -> Void)? = nil) {
         let host = info.peerIP.isEmpty ? session.params.host : info.peerIP
-        let port = session.params.port
+        let port = info.peerPort == 0 ? session.params.port : info.peerPort
         let token = info.token
         let vid = viewerId
         if fileLinkToken == token && token != 0 {

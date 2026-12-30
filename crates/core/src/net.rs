@@ -39,6 +39,17 @@ fn packets_to(sock: UdpSocket, to: SocketAddr) -> PacketOut {
     })
 }
 
+/// The same, sealed for the host.
+#[cfg(not(target_arch = "wasm32"))]
+fn sealed_packets_to(sock: UdpSocket, to: SocketAddr, seal: Option<Arc<crate::secure::Sealer>>) -> PacketOut {
+    let Some(seal) = seal else { return packets_to(sock, to) };
+    Arc::new(move |p| {
+        let mut out = Vec::with_capacity(p.len() + crate::secure::PACKET_OVERHEAD);
+        seal.packet(p, &mut out);
+        let _ = sock.send_to(&out, to);
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Params {
     /// 0x0 = the display's native resolution.
@@ -127,6 +138,14 @@ pub struct SessionInfo {
     /// The host sends region updates (asked for with `Params::regions`, granted).
     pub regions: bool,
     pub dual_atlas: bool,
+    /// Everything between the two is encrypted (`secure`).
+    pub encrypted: bool,
+    /// The host's addresses on private networks that reach beyond the LAN (HelloAck trailer).
+    pub far: Vec<std::net::Ipv4Addr>,
+    /// Its door for viewers from other networks, if it has one.
+    pub door: crate::known::DoorAt,
+    /// This session goes through that door.
+    pub p2p: bool,
 }
 
 impl SessionInfo {
@@ -230,6 +249,9 @@ pub struct Closer {
     tcp: TcpStream,
     tcp_tx: Sender<Vec<u8>>,
     coming_back: bool,
+    /// Lives as long as the connection.
+    #[cfg(not(target_arch = "wasm32"))]
+    _by: By,
 }
 
 impl Closer {
@@ -263,6 +285,8 @@ impl Drop for Closer {
 
 const MAX_TELEM_SAMPLES: usize = 512;
 const KEYFRAME_COOLDOWN_US: u64 = 200_000;
+/// How long the sound waits for a U_AUDIO_FEC: a group of packets, and some for the network.
+const REPAIR_SPARE_MS: u64 = 28;
 const NACK_TRIES: u8 = u8::MAX;
 
 /// Full-size video packets missing this long, while this many heartbeats arrived: the network
@@ -323,6 +347,8 @@ pub struct Stats {
     // 1 s HUD / console counters (reset by take())
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
+    /// Lost fragments put together again from repair packets (U_FEC), since the start.
+    pub repaired: AtomicU64,
     pub nacks: AtomicU64,
     pub dropped: AtomicU64,
     pub keyframe_requests: AtomicU64,
@@ -748,6 +774,7 @@ pub struct InputSender {
     pressed: Mutex<HashMap<u16, u64>>,
     stats: Arc<Stats>,
     last_kf_req_us: AtomicU64,
+    kf_cooldown_us: AtomicU64,
     /// The modifier keys as this host gets them (KeyMap::pack); switchable during the session.
     keys: AtomicU32,
     /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
@@ -777,6 +804,7 @@ impl InputSender {
             pressed: Mutex::new(HashMap::new()),
             stats,
             last_kf_req_us: AtomicU64::new(0),
+            kf_cooldown_us: AtomicU64::new(KEYFRAME_COOLDOWN_US),
             keys: AtomicU32::new(keys.pack()),
             sent_privacy_image: Mutex::new(None),
             input_on: AtomicBool::new(input_on),
@@ -1085,7 +1113,7 @@ impl InputSender {
         let now = now_us().max(1);
         loop {
             let prev = self.last_kf_req_us.load(Relaxed);
-            if prev != 0 && now.saturating_sub(prev) < KEYFRAME_COOLDOWN_US {
+            if prev != 0 && now.saturating_sub(prev) < self.kf_cooldown_us.load(Relaxed) {
                 return false;
             }
             if self
@@ -1178,6 +1206,46 @@ const HELLO_ACK_TIMEOUT: &str =
 const HELLO_ACK_CLOSED: &str =
     "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
 
+/// The host has no encryption and the way to it is no private network.
+const NOT_ENCRYPTED: &str = "对方的 uulan 版本较旧，不支持加密。通过公网连接必须加密，请先把对方更新到最新版";
+/// It had when we last spoke to it.
+const ENCRYPTION_GONE: &str = "这台电脑以前是加密连接的，这次却不支持加密，可能有别的电脑占用了它的地址。\
+     为了不泄露密码，这次没有连接。如果对方确实换回了旧版 uulan，把它从设备列表里删掉再连";
+
+/// The host is there and says no (for the user).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Refused(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for Refused {}
+
+/// Agrees with the host on keys, from the password. None: a host from before encryption, which closed
+/// the connection.
+#[cfg(not(target_arch = "wasm32"))]
+fn exchange_keys(tcp: &mut TcpStream, password: &str) -> Result<Option<crate::secure::Keys>> {
+    let half = crate::secure::Half::new(password.as_bytes(), false);
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let answer = write_msg(tcp, T_SECURE, half.message()).and_then(|_| read_msg(tcp));
+    let _ = tcp.set_read_timeout(None);
+    use io::ErrorKind::*;
+    match answer {
+        Ok((T_SECURE, theirs)) => half.finish(&theirs).map(Some).ok_or_else(|| anyhow!(SHORT_HELLO_ACK)),
+        Ok((T_HELLO_ACK, b)) if b.first().is_some_and(|s| *s != 0) => bail!(Refused(crate::session::hello_refused(b[0], &b[1..]).to_string())),
+        Ok(_) => bail!(SHORT_HELLO_ACK),
+        Err(e) if matches!(e.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) => Ok(None),
+        Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => bail!(HELLO_ACK_TIMEOUT),
+        Err(e) => bail!(crate::session::connection_broke(&e)),
+    }
+}
+
 /// The Hello message. After the password, optional and in this order (older hosts stop reading
 /// early): the window's video area (0×0 = none), the screen it is shown on, `stream_trailer` (the
 /// HelloAck then ends with what was granted), and what kind of session it is if not remote control.
@@ -1252,6 +1320,9 @@ fn stream_trailer(p: &Params) -> u32 {
     (if p.regions { regions } else { 0 })
         | if p.resume_privacy { HELLO_RESUME_PRIVACY } else { 0 }
         | if p.sharp_pointer { CAP_SHARP_POINTER } else { 0 }
+        | CAP_FEC
+        // (The browser page plays the samples as they come.)
+        | if cfg!(target_arch = "wasm32") { 0 } else { CAP_OPUS }
 }
 
 /// A stream by its parts, in logs and test reports: "HEVC 4:4:4 regions".
@@ -1305,6 +1376,10 @@ impl SessionInfo {
                 caps: 0,
                 regions: false,
                 dual_atlas: false,
+                encrypted: false,
+                far: Vec::new(),
+                door: Default::default(),
+                p2p: false,
             };
             let granted = r.u8()?;
             info.audio = granted & F_AUDIO != 0;
@@ -1322,6 +1397,11 @@ impl SessionInfo {
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
             let stream = if stream_trailer(p) != 0 || p.second_screen.is_some() { r.u32().unwrap_or(0) } else { 0 };
             info.host_id = r.str8().unwrap_or_default();
+            for _ in 0..r.u8().unwrap_or(0) {
+                let Some(&[a, b, c, d]) = r.bytes(4) else { break };
+                info.far.push(std::net::Ipv4Addr::new(a, b, c, d));
+            }
+            info.door = crate::known::DoorAt { id: r.str8().unwrap_or_default(), relay: r.str8().unwrap_or_default() };
             use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
             let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
             info.regions = stream & needed == needed;
@@ -1391,23 +1471,167 @@ pub fn connect(_host: &str, _port: u16, _p: &Params) -> Result<Client> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
-    let addr = (host, port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.find(|a| a.is_ipv4()))
-        .ok_or_else(|| anyhow!(crate::session::host_not_found(host)))?;
+    connect_over(host, port, p, crate::testlink::Spec::from_env())
+}
+
+/// How the host is reached, if not simply at its address. Lives as long as the connection.
+#[cfg(not(target_arch = "wasm32"))]
+enum By {
+    Address,
+    /// A stand-in for a far link.
+    Link(crate::testlink::Link),
+    #[cfg(feature = "p2p")]
+    Way(uulan_p2p::Way),
+}
+
+/// The control connection to a host, with the keys agreed on (None: an older host).
+#[cfg(not(target_arch = "wasm32"))]
+struct Reached {
+    tcp: TcpStream,
+    keys: Option<crate::secure::Keys>,
+    /// What `tcp` is connected to.
+    addr: SocketAddr,
+    /// The host's address, if that is how it was reached.
+    ip: Option<std::net::Ipv4Addr>,
+    by: By,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_control(addr: SocketAddr) -> Result<TcpStream> {
     // Shown to the user as is (every viewer).
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
     tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
 
-    write_msg(&mut tcp, T_HELLO, &hello(p))?;
+/// At its address.
+#[cfg(not(target_arch = "wasm32"))]
+fn reach(host: &str, port: u16, password: &str, link: Option<crate::testlink::Spec>) -> Result<Reached> {
+    let link = link.map(crate::testlink::Link::new);
+    let real = (host, port).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
+    let Some((real, IpAddr::V4(ip))) = real.map(|a| (a, a.ip())) else { bail!(crate::session::host_not_found(host)) };
+    let addr = link.as_ref().map_or(Ok(real), |l| l.tcp(real))?;
+    let mut tcp = open_control(addr)?;
+    let keys = exchange_keys(&mut tcp, password)?;
+    if keys.is_none() {
+        // An older host. The password goes to it in the clear, so not where others could be listening
+        // or posing as it.
+        if crate::known::encrypts(host, ip, port) {
+            bail!(ENCRYPTION_GONE);
+        }
+        if crate::discovery::is_public(ip) {
+            bail!(NOT_ENCRYPTED);
+        }
+        tcp = open_control(addr)?;
+    }
+    Ok(Reached { tcp, keys, addr, ip: Some(ip), by: link.map_or(By::Address, By::Link) })
+}
 
-    let (body, early_events) = read_hello_ack(&mut tcp)?;
-    let info = SessionInfo::from_ack(&body, addr, p)?;
+/// Through its door, from another network.
+#[cfg(feature = "p2p")]
+fn reach_door(door: &crate::known::DoorAt, password: &str) -> Result<Reached> {
+    let way = uulan_p2p::Way::find(&door.id, &door.relay).inspect_err(|e| crumb(&format!("p2p: {e:#}")))?;
+    crumb(&format!("p2p: a straight way to {} after {} ms:{}", way.there, way.took.as_millis(), way.how));
+    let mut tcp = open_control(way.tcp)?;
+    let Some(keys) = exchange_keys(&mut tcp, password)? else { bail!(HELLO_ACK_CLOSED) };
+    Ok(Reached { tcp, keys: Some(keys), addr: way.tcp, ip: None, by: By::Way(way) })
+}
+
+/// How much longer than on a LAN the host may take before its door is tried too.
+#[cfg(feature = "p2p")]
+const HERE_FIRST: Duration = Duration::from_millis(400);
+
+/// Neither here nor from afar.
+#[cfg(feature = "p2p")]
+const NO_WAY: &str = "没有连上：对方不在这个局域网里，从外网也找不到它。请确认对方电脑开着，并且在「本机」页打开了「外网」";
+#[cfg(feature = "p2p")]
+const NOBODY: &str = "找不到这台电脑。请检查设备码，并确认对方电脑开着、在「本机」页打开了「外网」";
+#[cfg(feature = "p2p")]
+const NOT_STRAIGHT: &str = "找到了对方，但两边的网络不允许直连。换个网络（比如手机热点）再试";
+
+#[cfg(feature = "p2p")]
+fn not_straight(e: &anyhow::Error) -> bool {
+    e.downcast_ref() == Some(&uulan_p2p::NoWay::NotStraight)
+}
+
+/// By its code (设备码), from anywhere.
+#[cfg(feature = "p2p")]
+fn reach_code(code: &crate::code::Code, password: &str) -> Result<Reached> {
+    reach_door(&crate::known::door_of(code), password).map_err(|e| match e.downcast_ref::<uulan_p2p::NoWay>() {
+        Some(_) if not_straight(&e) => anyhow!(NOT_STRAIGHT),
+        Some(_) => anyhow!(NOBODY),
+        None => e,
+    })
+}
+
+/// At its address, or through its door if that doesn't lead there: whichever is first.
+#[cfg(feature = "p2p")]
+fn reach_either(host: &str, port: u16, password: &str, door: crate::known::DoorAt) -> Result<Reached> {
+    let (tx, rx) = channel();
+    let (host, pw, tx2) = (host.to_string(), password.to_string(), tx.clone());
+    std::thread::Builder::new().name("reach-here".into()).spawn(move || {
+        let _ = tx2.send(reach(&host, port, &pw, None));
+    })?;
+    let mut left = 2;
+    match rx.recv_timeout(HERE_FIRST) {
+        Ok(Ok(r)) => return Ok(r),
+        Ok(Err(e)) if e.is::<Refused>() => return Err(e),
+        Ok(Err(_)) => left = 1,
+        Err(_) => {}
+    }
+    let pw = password.to_string();
+    std::thread::Builder::new().name("reach-door".into()).spawn(move || {
+        let _ = tx.send(reach_door(&door, &pw));
+    })?;
+    let mut why = NO_WAY;
+    for _ in 0..left {
+        match rx.recv()? {
+            Ok(r) => return Ok(r),
+            Err(e) if e.is::<Refused>() => return Err(e),
+            Err(e) if not_straight(&e) => why = NOT_STRAIGHT,
+            Err(_) => {}
+        }
+    }
+    bail!(why)
+}
+
+/// `connect`; `link`: through a stand-in for a far link (tests, UULAN_LINK).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testlink::Spec>) -> Result<Client> {
+    #[cfg(feature = "p2p")]
+    if let Some(code) = crate::code::Code::parse(host) {
+        return start(host, port, p, reach_code(&code, &p.password)?);
+    }
+    #[cfg(feature = "p2p")]
+    if let Some(door) = crate::known::door(host, port).filter(|_| link.is_none()) {
+        return start(host, port, p, reach_either(host, port, &p.password, door)?);
+    }
+    start(host, port, p, reach(host, port, &p.password, link)?)
+}
+
+/// The session with a host that was reached.
+#[cfg(not(target_arch = "wasm32"))]
+fn start(host: &str, port: u16, p: &Params, r: Reached) -> Result<Client> {
+    let Reached { tcp, keys, addr, ip: real_ip, by } = r;
+    let (seal, unseal) = keys.as_ref().map(|k| k.control(crate::secure::Side::Viewer)).unzip();
+    let mut tcp_out = crate::wire::MsgOut::new(tcp.try_clone()?, seal);
+    let mut tcp_in = crate::wire::MsgIn::new(tcp.try_clone()?, unseal);
+    // The host knows from being able to open it that the password is right.
+    let without = keys.is_some().then(|| Params { password: String::new(), ..p.clone() });
+    tcp_out.send(T_HELLO, &hello(without.as_ref().unwrap_or(p)))?;
+
+    let (body, early_events) = read_hello_ack(&mut tcp_in)?;
+    let mut info = SessionInfo::from_ack(&body, addr, p)?;
     // It took this for remote control: not what the person picked.
     if p.second_screen.is_some() && info.caps & CAP_SECOND_SCREEN == 0 {
         bail!("{}", crate::second_screen::host_too_old(&info.host_name));
+    }
+    let (seal, unseal) = keys.as_ref().map(|k| k.packets(crate::secure::Side::Viewer)).unzip();
+    let seal = seal.map(Arc::new);
+    if let Some(k) = &keys {
+        info.encrypted = true;
+        crate::secure::session_started(info.token, k);
+        crate::known::met(host, real_ip, port, &info.host_id, &info.far, &info.door);
     }
 
     let sock = socket2::Socket::new(
@@ -1426,38 +1650,44 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
     let udp: UdpSocket = sock.into();
     udp.set_read_timeout(Some(Duration::from_millis(2)))?;
-    let host_udp = SocketAddr::new(addr.ip(), info.udp_port);
+    let host_udp = SocketAddr::new(real_ip.map_or(addr.ip(), IpAddr::V4), info.udp_port);
+    let host_udp = match &by {
+        By::Address => host_udp,
+        By::Link(l) => l.udp(host_udp)?,
+        #[cfg(feature = "p2p")]
+        By::Way(w) => {
+            info.p2p = true;
+            w.udp
+        }
+    };
 
     let stats = info.new_stats();
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
-    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()?, tcp_tx: tcp_tx.clone(), coming_back: false };
+    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()?, tcp_tx: tcp_tx.clone(), coming_back: false, _by: by };
     let unsent = Arc::new(AtomicU32::new(0));
-    {
-        let mut w = tcp.try_clone()?;
-        let unsent = unsent.clone();
-        std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
-            while let Ok(msg) = tcp_rx.recv() {
-                if msg.is_empty() {
-                    let _ = w.shutdown(std::net::Shutdown::Write);
-                    break;
-                }
-                let t0 = Instant::now();
-                if w.write_all(&msg).is_err() {
-                    // Wake tcp-rx immediately instead of leaving it blocked on silent link loss.
-                    let _ = w.shutdown(std::net::Shutdown::Both);
-                    break;
-                }
-                // (The closer's own messages aren't counted.)
-                let _ = unsent.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
-                let ms = t0.elapsed().as_millis();
-                if ms >= 50 {
-                    crumb(&format!("tcp write of {} bytes took {ms} ms", msg.len()));
-                }
+    let to_send = unsent.clone();
+    std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
+        while let Ok(msg) = tcp_rx.recv() {
+            if msg.is_empty() {
+                tcp_out.shutdown(std::net::Shutdown::Write);
+                break;
             }
-        })?;
-    }
+            let (t0, len) = (Instant::now(), msg.len());
+            if tcp_out.send_frame(msg).is_err() {
+                // Wake tcp-rx immediately instead of leaving it blocked on silent link loss.
+                tcp_out.shutdown(std::net::Shutdown::Both);
+                break;
+            }
+            // (The closer's own messages aren't counted.)
+            let _ = to_send.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+            let ms = t0.elapsed().as_millis();
+            if ms >= 50 {
+                crumb(&format!("tcp write of {len} bytes took {ms} ms"));
+            }
+        }
+    })?;
     let input_bind: SocketAddr = match host_udp {
         SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
         SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
@@ -1465,7 +1695,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let input_udp = UdpSocket::bind(input_bind).context("bind input UDP socket")?;
     input_udp.set_nonblocking(true)?;
     let (keys, on) = (info.keys(p), p.second_screen.is_none());
-    let input = InputSender::new(tcp_tx, unsent, packets_to(input_udp, host_udp), info.token, stats.clone(), keys, on);
+    let input = InputSender::new(tcp_tx, unsent, sealed_packets_to(input_udp, host_udp, seal.clone()), info.token, stats.clone(), keys, on);
 
     let (ev_tx, ev_rx) = channel();
     for ev in early_events {
@@ -1474,7 +1704,6 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
 
     let notices = ev_tx.clone();
     {
-        let mut tcp = tcp;
         let stop = stop.clone();
         let stats = stats.clone();
         std::thread::Builder::new().name("tcp-rx".into()).spawn(move || {
@@ -1485,7 +1714,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                 if stop.load(Relaxed) {
                     return; // closed on purpose: no Disconnected event
                 }
-                match read_msg(&mut tcp) {
+                match tcp_in.recv() {
                     Ok((ty, body)) => {
                         if let Some(ev) = control.message(ty, &body) {
                             if ev_tx.send(ev).is_err() {
@@ -1503,7 +1732,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
-    let out = packets_to(udp.try_clone()?, host_udp);
+    let out = sealed_packets_to(udp.try_clone()?, host_udp, seal);
     let (mut rx, frame_rx) = UdpRx::new(
         out,
         host_udp.ip(),
@@ -1516,7 +1745,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     );
     rx.regions = info.regions;
     rx.pyrowave = info.pyrowave;
-    if std::env::var_os("UULAN_SMALL_PACKETS").is_some()
+    // (A tunnel between private networks has room for 1280 bytes, and tells nobody.)
+    let tunnel =
+        real_ip.is_none_or(|ip| crate::discovery::is_overlay(ip) || crate::discovery::is_public(ip));
+    if tunnel
+        || std::env::var_os("UULAN_SMALL_PACKETS").is_some()
         || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip())
     {
         rx.ask_small_packets(now_us());
@@ -1525,7 +1758,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let pyro_stream = rx.pyro_stream_slot.clone();
     std::thread::Builder::new()
         .name("udp-rx".into())
-        .spawn(move || rx.run(udp))?;
+        .spawn(move || rx.run(udp, unseal))?;
 
     Ok(Client {
         info,
@@ -1554,7 +1787,7 @@ fn before_hello_ack(ty: u8, body: &[u8], skipped: &mut usize, early: &mut Vec<Ev
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
+fn read_hello_ack(tcp: &mut crate::wire::MsgIn) -> Result<(Vec<u8>, Vec<Event>)> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut early = Vec::new();
     let mut skipped = 0usize;
@@ -1565,8 +1798,10 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
         else {
             break Err(anyhow!(HELLO_ACK_TIMEOUT));
         };
-        tcp.set_read_timeout(Some(rem))?;
-        let (ty, body) = match read_msg(tcp) {
+        tcp.sock().set_read_timeout(Some(rem))?;
+        // (A host that couldn't open the Hello, the password being wrong, says so in the clear.)
+        let refused = |m: &[u8]| m.len() >= 2 && m[0] == T_HELLO_ACK && m[1] != 0;
+        let (ty, body) = match tcp.recv_or(refused) {
             Ok(m) => m,
             Err(e) => {
                 break Err(match e.kind() {
@@ -1586,7 +1821,7 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
             break Err(e);
         }
     };
-    let _ = tcp.set_read_timeout(None);
+    let _ = tcp.sock().set_read_timeout(None);
     res
 }
 
@@ -1985,6 +2220,20 @@ struct Asm {
     nack_tries: Vec<u8>,
     /// Approximate bytes accounted against `UdpRx::reasm_bytes` for this in-flight frame.
     accounted_bytes: usize,
+    /// Repair packets (U_FEC) here, by their number, and how many blocks they are for.
+    repair: Vec<(usize, Vec<u8>)>,
+    blocks: usize,
+}
+
+/// The packets of a U_PROBE train so far.
+struct Train {
+    id: u32,
+    count: u16,
+    got: u16,
+    /// Without the first.
+    bytes: u32,
+    first_us: u64,
+    last_us: u64,
 }
 
 impl Asm {
@@ -2022,6 +2271,8 @@ impl Asm {
             nacked_at: Vec::new(),
             nack_tries: Vec::new(),
             accounted_bytes: 0,
+            repair: Vec::new(),
+            blocks: 1,
         }
     }
     fn init(&mut self, count: u16, chunk_hint: usize, est_chunk: usize, stats: &Stats) -> Option<usize> {
@@ -2650,6 +2901,37 @@ impl Asm {
     fn big(&self) -> bool {
         self.big_frame
     }
+    /// Gets lost fragments back with the repair packets, in each block that has enough of them.
+    fn repair(&mut self, stats: &Stats) {
+        if self.repair.is_empty() || self.complete() || self.chunk_size == 0 {
+            return;
+        }
+        let unit = self.chunk_size;
+        for b in 0..self.blocks {
+            let lost: Vec<usize> = (b..self.count as usize)
+                .step_by(self.blocks)
+                .filter(|&i| !self.have[i])
+                .collect();
+            let packets: Vec<(usize, &[u8])> = self
+                .repair
+                .iter()
+                .filter(|(j, _)| j % self.blocks == b)
+                .map(|(j, p)| (j / self.blocks, &p[..]))
+                .collect();
+            if lost.is_empty()
+                || !crate::fec::recover(&mut self.data, unit, &self.have, self.blocks, b, &packets)
+            {
+                continue;
+            }
+            for &i in &lost {
+                self.mark_have(i);
+                if !std::mem::replace(&mut self.counted_missing[i], true) {
+                    stats.add_pkts_missing_orig(1, self.big());
+                }
+            }
+            stats.repaired.fetch_add(lost.len() as u64, Relaxed);
+        }
+    }
     fn count_remaining_missing(&mut self, stats: &Stats) {
         if self.count == 0 {
             return;
@@ -2707,6 +2989,17 @@ struct UdpRx {
     pending_xfer: VecDeque<(u32, u64, u64, u64)>,
     /// Smallest-recent RTT for the NACK timers (one late pong must not stretch them).
     rtt_us: u64,
+    /// The smallest RTT of the last period of 5 s and of the current one, which began then (0: none).
+    rtt_least: [u64; 2],
+    rtt_period: u64,
+    /// When the last repair packet came. While the host sends them after its frames, a hole may fill
+    /// without asking.
+    fec_seen_us: u64,
+    /// And the frames since then.
+    fec_frames: u32,
+    train: Option<Train>,
+    /// The last sound packets (what follows their UDP header), for U_AUDIO_FEC.
+    sound: VecDeque<(u32, Vec<u8>)>,
     /// Link-alive clock: follows the wall clock while packets keep arriving, but a silence adds
     /// at most ALIVE_GAP_US. A Mac's Wi-Fi radio leaves the AP's channel for ~90 ms every ~0.5 s
     /// (AWDL); nothing arrives then and our NACKs wait in its queue. NACK retries and give-up
@@ -2800,6 +3093,12 @@ impl UdpRx {
             last_telemetry: 0,
             last_tick: 0,
             rtt_us: 0,
+            rtt_least: [0; 2],
+            rtt_period: 0,
+            fec_seen_us: 0,
+            fec_frames: 0,
+            sound: VecDeque::new(),
+            train: None,
             last_rx_us: 0,
             alive_at_rx: 0,
             repair_us: 0,
@@ -2962,8 +3261,37 @@ impl UdpRx {
         }
     }
 
+    /// A link where the round trip is long because of the distance, not because it is full; or one over
+    /// the internet, however short it is there: the host knows, and sends repair packets with every frame.
+    fn far(&self) -> bool {
+        if self.fec_seen_us != 0 && self.fec_frames < 30 {
+            return true;
+        }
+        let least = self.rtt_least.iter().filter(|r| **r != 0).min();
+        least.is_some_and(|r| *r > FAR_RTT_US)
+    }
+
+    fn note_rtt(&mut self, rtt: u64, now: u64) {
+        if now.saturating_sub(self.rtt_period) > 5_000_000 {
+            self.rtt_least = [self.rtt_least[1], 0];
+            self.rtt_period = now;
+        }
+        let least = &mut self.rtt_least[1];
+        *least = if *least == 0 { rtt } else { rtt.min(*least) };
+        // A keyframe asked for can't be here sooner.
+        let cooldown = if self.far() { KEYFRAME_COOLDOWN_US.max(self.rtt_us * 3 / 2 + 150_000) } else { KEYFRAME_COOLDOWN_US };
+        self.input.kf_cooldown_us.store(cooldown, Relaxed);
+    }
+
+    /// A keyframe is on its way in: asking for another would only make it take longer. (Close by the
+    /// timing is as it always was.)
+    fn keyframe_coming(&self, now: u64) -> bool {
+        let patience = 2 * self.rtt_us + 100_000;
+        self.far() && self.frames.values().any(|a| a.key && a.count > 0 && self.alive_now(now).saturating_sub(a.last_rx_alive) < patience)
+    }
+
     fn note_repair(&mut self, d: u64) {
-        let d = d.min(100_000);
+        let d = d.min(if self.far() { (2 * self.rtt_us).max(100_000) } else { 100_000 });
         // Peak-hold with a slow decay: one quick repair must not undo a slow one.
         self.repair_us = d.max(self.repair_us - self.repair_us / 16);
     }
@@ -3208,7 +3536,7 @@ impl UdpRx {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn run(mut self, sock: UdpSocket) {
+    fn run(mut self, sock: UdpSocket, mut unseal: Option<crate::secure::Opener>) {
         // Little CPU work but must never be starved by decoder/renderer threads.
         raise_thread_priority();
         self.begin();
@@ -3237,8 +3565,13 @@ impl UdpRx {
                     t_recv = now_us();
                     handled = true;
                 }
-                if from.ip() == host_ip {
-                    self.handle_at(pkt, t_recv);
+                // What opens came from the host, wherever that is by now.
+                let packet = match &mut unseal {
+                    Some(u) => u.packet(pkt),
+                    None => (from.ip() == host_ip).then_some(&*pkt),
+                };
+                if let Some(p) = packet {
+                    self.handle_at(p, t_recv);
                 }
             }) {
                 Ok(_) => {
@@ -3309,7 +3642,7 @@ impl UdpRx {
                 let payload = r.rest();
                 self.on_video(fid, idx, count, flags, cap, payload, rx_now);
             }
-            U_FEC => {
+            U_LAN_FEC => {
                 if self.simulated_loss() || p.len() + 28 > self.mtu {
                     return;
                 }
@@ -3418,15 +3751,59 @@ impl UdpRx {
                     rtt.min((self.rtt_us * 7 + rtt) / 8 + 200)
                 };
                 self.stats.record_rtt(rtt, self.rtt_us);
+                self.note_rtt(rtt, c4);
+            }
+            U_FEC => {
+                if self.simulated_loss() || p.len() + 28 > self.mtu {
+                    return;
+                }
+                let (Some(fid), Some(number), Some(count), Some(cap)) = (r.u32(), r.u16(), r.u16(), r.u64()) else { return };
+                let (Some(blocks), Some(rows), Some(len)) = (r.u8(), r.u8(), r.u32()) else { return };
+                self.on_repair(fid, number as usize, count, flags, cap, (blocks as usize, rows as usize), len as usize, r.rest(), rx_now);
             }
             U_AUDIO => {
                 if self.simulated_loss() {
                     return;
                 }
-                if let Some(out) = &mut self.audio_out {
-                    out(r.rest());
-                } else if self.audio.packet(r.rest(), rx_now) {
-                    self.ask_for_audio(rx_now);
+                self.on_sound(r.rest(), rx_now);
+            }
+            U_AUDIO_FEC => {
+                let (Some(first), Some(n)) = (r.u32(), r.u8()) else { return };
+                if self.simulated_loss() || n == 0 || n > 16 {
+                    return;
+                }
+                let mut sum = r.rest().to_vec();
+                let mut lost = (0..n as u32).map(|i| first.wrapping_add(i)).filter(|s| !self.sound.iter().any(|(x, _)| x == s));
+                let (Some(seq), None) = (lost.next(), lost.next()) else { return };
+                for (_, b) in self.sound.iter().filter(|(x, _)| x.wrapping_sub(first) < n as u32) {
+                    sum.iter_mut().zip(b).for_each(|(s, b)| *s ^= b);
+                }
+                // As long as its header says: seq, capture time, rate, channels, frames, samples.
+                let mut h = Reader::new(&sum);
+                let (Some(s), Some(_), Some(_), Some(ch), Some(frames)) = (h.u32(), h.u64(), h.u32(), h.u8(), h.u16()) else { return };
+                let len = AUDIO_HEADER
+                    + if ch & AUDIO_OPUS != 0 {
+                        2 + h.u16().unwrap_or(0) as usize
+                    } else {
+                        frames as usize * ch as usize * 2
+                    };
+                if s == seq && len <= sum.len() {
+                    self.audio.repair_ms.store(REPAIR_SPARE_MS, Relaxed);
+                    self.on_sound(&sum[..len], rx_now);
+                }
+            }
+            // (A browser gets packets in heaps: when each came says nothing there.)
+            U_PROBE if cfg!(not(target_arch = "wasm32")) => {
+                let (Some(id), Some(i), Some(count)) = (r.u32(), r.u16(), r.u16()) else { return };
+                let t = match &mut self.train {
+                    Some(t) if t.id == id => t,
+                    t => t.insert(Train { id, count, got: 0, bytes: 0, first_us: rx_now, last_us: rx_now }),
+                };
+                t.got += 1;
+                t.bytes += if t.got > 1 { p.len() as u32 } else { 0 };
+                t.last_us = rx_now;
+                if i + 1 >= count {
+                    self.answer_train();
                 }
             }
             U_HEARTBEAT => {
@@ -3482,6 +3859,7 @@ impl UdpRx {
         buf: &mut Vec<u8>,
         fid: u32,
         missing: &[u16],
+        twice: bool,
     ) {
         buf.clear();
         let need = 16 + missing.len() * 2;
@@ -3498,10 +3876,15 @@ impl UdpRx {
             buf.extend_from_slice(&i.to_le_bytes());
         }
         (out)(buf);
+        if twice {
+            // Lost on a far link, it would cost another round trip.
+            (out)(buf);
+        }
         stats.record_nack_sent();
     }
 
     fn send_nack_scratch(&mut self, fid: u32) {
+        let twice = self.far();
         Self::send_nack_with_buf(
             &self.out,
             self.token,
@@ -3509,7 +3892,92 @@ impl UdpRx {
             &mut self.nack_pkt_buf,
             fid,
             &self.nack_scratch,
+            twice,
         );
+    }
+
+    fn answer_train(&mut self) {
+        let Some(t) = self.train.take() else { return };
+        let mut w = Writer::with_capacity(24);
+        w.udp_header(U_PROBE_ANSWER, 0, self.token)
+            .u32(t.id)
+            .u16(t.got)
+            .u16(t.count)
+            .u32(t.bytes)
+            .u32((t.last_us - t.first_us) as u32);
+        self.send(&w.0);
+    }
+
+    /// A sound packet, after its UDP header.
+    fn on_sound(&mut self, body: &[u8], now: u64) {
+        if let Some(seq) = body.first_chunk::<4>().map(|b| u32::from_le_bytes(*b)) {
+            if self.sound.len() == 4 * AUDIO_GROUP {
+                self.sound.pop_front();
+            }
+            self.sound.push_back((seq, body.to_vec()));
+        }
+        if let Some(out) = &mut self.audio_out {
+            out(body);
+        } else if self.audio.packet(body, now) {
+            self.ask_for_audio(now);
+        }
+    }
+
+    /// A repair packet: `number` of `rows` for each of the `blocks` of a frame `len` bytes long.
+    #[allow(clippy::too_many_arguments)]
+    fn on_repair(
+        &mut self,
+        fid: u32,
+        number: usize,
+        count: u16,
+        flags: u8,
+        cap: u64,
+        (blocks, rows): (usize, usize),
+        len: usize,
+        packet: &[u8],
+        now: u64,
+    ) {
+        let (key, region) = (flags & VIDEO_F_KEY != 0, flags & VIDEO_F_REGION != 0);
+        let unit = if flags & VIDEO_F_SMALL != 0 { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        let fits = count > 0
+            && count <= MAX_REASSEMBLY_FRAGS
+            && blocks == crate::fec::blocks(count as usize)
+            && rows <= crate::fec::MAX_ROWS
+            && number < blocks * rows
+            && len.div_ceil(unit) == count as usize
+            && packet.len() == len.min(unit);
+        if !fits || (region && (key || !self.regions)) {
+            return;
+        }
+        (self.fec_seen_us, self.fec_frames) = (now, 0);
+        if self.next.is_some_and(|n| fid < n) {
+            return;
+        }
+        self.max_seen = self.max_seen.max(fid);
+        let alive = self.alive_now(now);
+        let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
+        if a.count == 0 {
+            let Some(added) = a.init(count, unit, unit, &self.stats) else { return };
+            self.reasm_bytes = self.reasm_bytes.saturating_add(added);
+            (a.key, a.region, a.cap) = (key, region, cap);
+        }
+        if a.count != count
+            || a.chunk_size != unit
+            || a.complete()
+            || a.key != key
+            || a.region != region
+            || a.repair.iter().any(|(j, _)| *j == number)
+        {
+            return;
+        }
+        a.blocks = blocks;
+        a.last_len = len - (count as usize - 1) * unit;
+        a.last_rx_alive = alive;
+        a.repair.push((number, packet.to_vec()));
+        a.repair(&self.stats);
+        if a.complete() {
+            self.try_deliver(now);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3598,6 +4066,7 @@ impl UdpRx {
         }
         let alive = self.alive_now(now);
         let est_chunk = self.last_chunk_size;
+        let is_far = self.far();
         let a = self
             .frames
             .entry(fid)
@@ -3714,10 +4183,12 @@ impl UdpRx {
                     .saturating_sub(before.saturating_sub(a.accounted_bytes));
             }
         }
+        // (With one that came late there may be enough far-link repair packets.)
+        a.repair(&self.stats);
         let complete = a.complete();
         // P0: Event-driven instant NACK (QUIC RFC 9002 kPacketThreshold = 3), O(n) amortized per frame.
         self.nack_scratch.clear();
-        if !complete && !a.whole_frame_missed && a.hi > K_PACKET_THRESHOLD {
+        if !complete && !a.whole_frame_missed && !is_far && a.hi > K_PACKET_THRESHOLD {
             let mut newly = 0u32;
             if !a.has_fec {
                 let limit = (a.hi - K_PACKET_THRESHOLD) as usize;
@@ -4620,6 +5091,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
+        self.fec_frames = self.fec_frames.saturating_add(1);
         let f = Frame {
             id,
             key: a.key,
@@ -4649,6 +5121,9 @@ impl UdpRx {
     fn tick(&mut self, now: u64) {
         self.drain_fec_results(now);
         self.flush_pending_xfer(now);
+        if self.train.as_ref().is_some_and(|t| now.saturating_sub(t.last_us) > PROBE_WAIT_US) {
+            self.answer_train();
+        }
         self.ask_for_audio(now);
         self.log_audio(now);
         // With telemetry, ping often: the host judges queueing by the smallest RTT of each
@@ -4702,7 +5177,9 @@ impl UdpRx {
             None => {
                 // Recover both partial startup video and static-screen startup where heartbeat
                 // reports max_seen > 0 while first_video_us is still 0.
-                let stall = if self.first_video_us != 0 {
+                let stall = if self.keyframe_coming(now) {
+                    false
+                } else if self.first_video_us != 0 {
                     now.saturating_sub(self.first_video_us) > 200_000
                 } else {
                     self.max_seen > 0 && now.saturating_sub(self.first_activity_us) > 50_000
@@ -4722,8 +5199,14 @@ impl UdpRx {
         // and made the loss look like 50-80 %. Retries and stalls count link-alive time.
         let alive = self.alive_now(now);
         let rtt = self.rtt_us.max(1000);
-        let retry = (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(60_000);
-        let tail_stall = (2 * rtt).max(3000);
+        let far = self.far();
+        // Far away every try counts: again as soon as the answer to the last one is overdue.
+        let retry = if far {
+            (rtt * 5 / 4 + 5_000).max(self.repair_us * 5 / 4).min(2 * rtt + 50_000)
+        } else {
+            (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(60_000)
+        };
+        let tail_stall = if far { 30_000 } else { (2 * rtt).max(3000) };
         let max_seen = self.max_seen;
         self.tick_nack_ids.clear();
         self.tick_nack_indices.clear();
@@ -4783,6 +5266,9 @@ impl UdpRx {
                     && alive.saturating_sub(a.all_out_since_alive) >= FEC_ALL_OUT_GRACE_US);
             let limit = if all_out || stalled {
                 a.count
+            } else if self.fec_seen_us != 0 && now.saturating_sub(self.fec_seen_us) < 1_000_000 {
+                // Far-link repair packets are still to come.
+                0
             } else {
                 a.prev_hi
             };
@@ -4831,7 +5317,7 @@ impl UdpRx {
                 let tries = a.nack_tries[i];
                 // Fixed retry interval: backing off or capping tries was tested on a saturated
                 // link and only made keyframes take longer (or never) to complete.
-                if tries >= NACK_TRIES || (t != 0 && alive.saturating_sub(t) < retry) {
+                if tries == NACK_TRIES || (t != 0 && alive.saturating_sub(t) < retry) {
                     continue;
                 }
                 a.nacked_at[i] = alive;
@@ -4869,6 +5355,7 @@ impl UdpRx {
                 &mut self.nack_pkt_buf,
                 id,
                 &self.tick_nack_indices[start..start + len],
+                far,
             );
         }
 
@@ -4951,9 +5438,14 @@ impl UdpRx {
                     (base, base.max(2 * retry + rtt), 400_000u64)
                 };
                 let _ = base;
+                let too_long = if far {
+                    (3 * rtt + 200_000).max(max_age)
+                } else {
+                    max_age
+                };
                 let stalled =
                     alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) > stall_timeout;
-                let too_old = now.saturating_sub(a.first_seen) > max_age;
+                let too_old = now.saturating_sub(a.first_seen) > too_long;
                 if !a.complete() && (stalled || too_old) {
                     if let Some(mut dropped) = self.remove_frame(next) {
                         if !self.pyrowave || !has_newer_key {
@@ -4965,7 +5457,7 @@ impl UdpRx {
                     }
                     self.next = Some(next.wrapping_add(1));
                     self.stats.record_drop_net(1);
-                    if !self.pyrowave || !has_newer_key {
+                    if (!self.pyrowave || !has_newer_key) && !self.keyframe_coming(now) {
                         self.waiting_key = true;
                         self.input.request_keyframe_throttled();
                     }
@@ -4973,7 +5465,7 @@ impl UdpRx {
                 }
             }
         }
-        if self.waiting_key {
+        if self.waiting_key && !self.keyframe_coming(now) {
             self.input.request_keyframe_throttled();
         }
         while self.frames.len() > MAX_PENDING_FRAMES {
@@ -5156,6 +5648,112 @@ mod tests {
         assert_eq!(nacks(&host), vec![], "fragment 2 may still be on the wire");
         recv(&mut rx, &heartbeat(2));
         assert_eq!(nacks(&host), vec![(2, vec![2])]);
+    }
+
+    /// Frame `fid` of `data` as a host sends it to a viewer far away: fragments, repair packets.
+    fn with_repair(fid: u32, data: &[u8], rows: usize) -> Vec<Vec<u8>> {
+        let count = data.len().div_ceil(MAX_PAYLOAD);
+        let mut out: Vec<_> = (0..count).map(|i| fragment(fid, i, data, MAX_PAYLOAD)).collect();
+        for (i, p) in crate::fec::repair(data, MAX_PAYLOAD, rows).iter().enumerate() {
+            let mut w = Writer::with_capacity(32 + p.len());
+            w.udp_header(U_FEC, VIDEO_F_KEY, TOKEN).u32(fid).u16(i as u16).u16(count as u16).u64(0);
+            w.u8(crate::fec::blocks(count) as u8).u8(rows as u8).u32(data.len() as u32).bytes(p);
+            out.push(w.0);
+        }
+        out
+    }
+
+    #[test]
+    fn repair_packets_replace_lost_fragments_without_asking() {
+        let data: Vec<u8> = (0..10 * MAX_PAYLOAD - 321).map(|i| (i * 7 + i / 251) as u8).collect();
+        // The first, one in the middle, the short last one; and all of them at once.
+        for lost in [vec![0], vec![4], vec![9], vec![0, 4, 9]] {
+            let (mut rx, host, frames) = streaming();
+            rx.note_rtt(50_000, now_us());
+            for (i, p) in with_repair(2, &data, 3).iter().enumerate() {
+                if !lost.contains(&i) {
+                    recv(&mut rx, p);
+                }
+            }
+            assert_eq!(frames.try_recv().expect("complete").data, data, "{lost:?}");
+            assert_eq!(nacks(&host), vec![], "{lost:?}");
+            assert_eq!(rx.stats.repaired.load(Relaxed), lost.len() as u64);
+        }
+        // One more than can be repaired: only what is missing is asked for, after the last packet.
+        let (mut rx, host, frames) = streaming();
+        rx.note_rtt(50_000, now_us());
+        for p in &with_repair(2, &data, 1)[2..] {
+            recv(&mut rx, p);
+        }
+        recv(&mut rx, &heartbeat(2));
+        assert!(frames.try_recv().is_err());
+        // (Twice, as always where the host sends repair packets.)
+        assert_eq!(nacks(&host), vec![(2, vec![0, 1]); 2]);
+        recv(&mut rx, &fragment(2, 1, &data, MAX_PAYLOAD));
+        assert_eq!(frames.try_recv().expect("one more is enough").data, data);
+    }
+
+    #[test]
+    fn far_as_long_as_the_host_sends_repair_packets() {
+        // (Over the internet, though the round trip is as short as on a LAN.)
+        let (mut rx, _host, frames) = streaming();
+        rx.note_rtt(4_000, now_us());
+        assert!(!rx.far());
+        with_repair(2, &[1; 3_000], 1).iter().for_each(|p| recv(&mut rx, p));
+        assert!(frames.try_recv().is_ok() && rx.far());
+        // The way leads through the LAN after all.
+        for fid in 3..40 {
+            recv(&mut rx, &video(fid, 0, 1, false));
+        }
+        assert!(!rx.far());
+    }
+
+    #[test]
+    fn a_lost_sound_packet_comes_out_of_the_others() {
+        let (mut rx, _host, _frames) = streaming();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = heard.clone();
+        rx.audio_out = Some(Box::new(move |b: &[u8]| out.lock().unwrap().push(b.to_vec())));
+        // (Of different lengths, as they can be, and once the third is Opus.)
+        for opus in [0, AUDIO_OPUS] {
+            heard.lock().unwrap().clear();
+            rx.sound.clear();
+            let packets = sound_group(opus);
+            let mut sum = vec![0u8; packets.iter().map(|p| p.len()).max().unwrap()];
+            for p in &packets {
+                sum.iter_mut().zip(p).for_each(|(s, b)| *s ^= b);
+            }
+            for p in packets.iter().enumerate().filter(|(i, _)| *i != 2).map(|(_, p)| p) {
+                let mut w = Writer::with_capacity(8 + p.len());
+                w.udp_header(U_AUDIO, 0, TOKEN).bytes(p);
+                recv(&mut rx, &w.0);
+            }
+            let mut w = Writer::with_capacity(16 + sum.len());
+            w.udp_header(U_AUDIO_FEC, 0, TOKEN).u32(1).u8(4).bytes(&sum);
+            recv(&mut rx, &w.0);
+            assert_eq!(heard.lock().unwrap().last(), Some(&packets[2]));
+            // Again, with nothing missing: nothing.
+            recv(&mut rx, &w.0);
+            assert_eq!(heard.lock().unwrap().len(), 4);
+        }
+    }
+
+    /// Four sound packets; `opus`: AUDIO_OPUS for the third.
+    fn sound_group(opus: u8) -> Vec<Vec<u8>> {
+        (1..=4u32)
+            .map(|seq| {
+                let frames = 200 + seq as u16 * 3;
+                let mut w = Writer::with_capacity(64);
+                w.u32(seq).u64(seq as u64 * 5_000).u32(48_000);
+                if seq == 3 && opus != 0 {
+                    w.u8(2 | opus).u16(240).u16(100).bytes(&[seq as u8; 100]);
+                    return w.0;
+                }
+                w.u8(2).u16(frames);
+                w.0.extend((0..frames as usize * 4).map(|i| (i as u32 * seq) as u8));
+                w.0
+            })
+            .collect()
     }
 
     #[test]
@@ -5350,7 +5948,10 @@ mod tests {
     #[test]
     fn hello_trailers() {
         let mut p = test_params();
-        let base = hello(&p).len();
+        // Always there: what the viewer takes of the stream (CAP_FEC and CAP_OPUS at least), and so all before it.
+        const FEC: u16 = 1 << 15;
+        const OPUS: u16 = 1;
+        let base = hello(&p).len() - 14;
         let tail = |p: &Params| {
             let h = hello(p);
             h[base..]
@@ -5358,41 +5959,39 @@ mod tests {
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect::<Vec<u16>>()
         };
-        assert!(
-            tail(&p).is_empty(),
-            "nothing after the password without a window or screen"
-        );
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, FEC, OPUS]);
         p.viewport = Some((1280, 720));
-        assert_eq!(tail(&p), [1280, 720]);
+        assert_eq!(tail(&p), [1280, 720, 0, 0, 0, FEC, OPUS]);
         // The screen comes after the viewport; without a window, a 0×0 viewport keeps its place.
         p.screen = Some((3840, 2160, 150));
-        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150]);
+        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150, FEC, OPUS]);
         p.viewport = None;
-        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150]);
+        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150, FEC, OPUS]);
         p.screen = Some((0, 0, 100));
-        assert!(tail(&p).is_empty());
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, FEC, OPUS]);
         p.screen = None;
         p.sharp_pointer = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 1 << 14, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 1 << 14 | FEC, OPUS]);
         p.sharp_pointer = false;
         p.regions = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | FEC, OPUS]);
         p.chroma_444 = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | FEC, OPUS]);
         // HEVC because the viewer is set to it, or automatically.
         p.hevc = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | FEC, OPUS]);
         p.prefer_hevc = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | FEC, OPUS]);
         // Back for its privacy screen, whatever it takes of the stream.
         p.resume_privacy = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | 2048, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | 2048 | FEC, OPUS]);
         p.regions = false;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048 | FEC, OPUS]);
         // A second screen says so after all of them, whichever there are.
         p.resume_privacy = false;
         p.second_screen = Some(ScreenDevice { name: "iPad".into(), id: "ab".into() });
-        assert_eq!(hello(&p)[base..], [&[0u8; 14][..], &[1, 4], b"iPad", &[2], b"ab"].concat());
+        assert_eq!(hello(&p)[base..base + 14], [&[0u8; 10][..], &FEC.to_le_bytes(), &OPUS.to_le_bytes()].concat());
+        assert_eq!(hello(&p)[base + 14..], [&[1, 4], &b"iPad"[..], &[2], b"ab"].concat());
         p.screen = Some((2360, 1640, 200));
         let h = hello(&p);
         assert_eq!(h[base + 4..base + 10], [2360u16.to_le_bytes(), 1640u16.to_le_bytes(), 200u16.to_le_bytes()].concat());
@@ -5434,14 +6033,26 @@ mod tests {
         w.0
     }
 
+    /// The connection an old host answers: the first one began with a message it doesn't know, so it
+    /// closed that.
+    fn old_host_accept(l: &std::net::TcpListener) -> (TcpStream, Vec<u8>) {
+        let (mut s, _) = l.accept().unwrap();
+        assert_eq!(read_msg(&mut s).unwrap().0, T_SECURE);
+        drop(s);
+        let (mut s, _) = l.accept().unwrap();
+        let (ty, hello) = read_msg(&mut s).unwrap();
+        assert_eq!(ty, T_HELLO);
+        (s, hello)
+    }
+
     #[test]
     fn connect_tolerates_early_cursor_shape_before_hello_ack() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let (ty, _) = read_msg(&mut s).unwrap();
-            assert_eq!(ty, T_HELLO);
+            let (mut s, hello) = old_host_accept(&listener);
+            // It needs the password in the Hello.
+            assert!(hello.windows(6).any(|w| w == test_params().password.as_bytes()));
             // Simulate an older Mac host sending CursorShape (0x07) ahead of HelloAck (0x02).
             let mut cur = Writer::default();
             cur.u32(0x12345678)
@@ -5458,6 +6069,7 @@ mod tests {
 
         let client = connect("127.0.0.1", port, &test_params()).expect("connect should succeed");
         assert_eq!(client.info.host_name, "MacBook Pro");
+        assert!(!client.info.encrypted);
         assert_eq!(client.info.width, 2228);
         assert_eq!(client.info.height, 1440);
         // Asked for nothing it didn't grant: the viewer keeps drawing the pointer itself.
@@ -5477,8 +6089,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = read_msg(&mut s).unwrap();
+            let (mut s, _) = old_host_accept(&listener);
             write_msg(&mut s, 0x55, &[1, 2, 3]).unwrap();
         });
 
@@ -5497,8 +6108,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = read_msg(&mut s).unwrap();
+            old_host_accept(&listener);
         });
         let err = connect("127.0.0.1", port, &test_params())
             .err()
@@ -5723,7 +6333,7 @@ mod tests {
         };
         let fec_pkt = |pidx: u8, payload: &[u8]| {
             let mut w = Writer::with_capacity(FEC_HEADER + payload.len());
-            w.udp_header(U_FEC, 0, TOKEN)
+            w.udp_header(U_LAN_FEC, 0, TOKEN)
                 .u32(2)
                 .u16(0)
                 .u16(k as u16)
@@ -5883,7 +6493,7 @@ mod tests {
                 .collect();
             crate::fec::encode_parity(&shards, chunk, 1, &mut parity_buf);
             let mut w = Writer::with_capacity(FEC_HEADER + chunk);
-            w.udp_header(U_FEC, fec_flags_encode(true, false, 4), TOKEN)
+            w.udp_header(U_LAN_FEC, fec_flags_encode(true, false, 4), TOKEN)
                 .u32(1)
                 .u16(start as u16)
                 .u16(k as u16)
@@ -5992,7 +6602,7 @@ mod tests {
         let mut parity = vec![0u8; shard_len];
         crate::fec::encode_parity(&shard_refs, shard_len, 1, &mut parity);
         let mut fw = Writer::with_capacity(FEC_HEADER + shard_len);
-        fw.udp_header(U_FEC, fec_flags_encode(true, true, 1), TOKEN)
+        fw.udp_header(U_LAN_FEC, fec_flags_encode(true, true, 1), TOKEN)
             .u32(1)
             .u16(0)
             .u16(crit as u16)
@@ -6062,7 +6672,7 @@ mod tests {
         };
         let fec_pkt = |pidx: u8| {
             let mut w = Writer::with_capacity(FEC_HEADER + chunk);
-            w.udp_header(U_FEC, fec_flags_encode(false, false, 1), TOKEN)
+            w.udp_header(U_LAN_FEC, fec_flags_encode(false, false, 1), TOKEN)
                 .u32(2)
                 .u16(0)
                 .u16(k as u16)
@@ -6128,7 +6738,7 @@ mod tests {
         };
         let fec_pkt = |fid: u32| {
             let mut w = Writer::with_capacity(FEC_HEADER + chunk);
-            w.udp_header(U_FEC, fec_flags_encode(false, false, 1), TOKEN)
+            w.udp_header(U_LAN_FEC, fec_flags_encode(false, false, 1), TOKEN)
                 .u32(fid)
                 .u16(0)
                 .u16(k as u16)
@@ -6316,7 +6926,7 @@ mod tests {
         let count = 16u16;
         let fec_pkt = |start: u16, k: u16, stride: usize, pidx: u8| {
             let mut w = Writer::with_capacity(FEC_HEADER + chunk);
-            w.udp_header(U_FEC, fec_flags_encode(true, false, stride), TOKEN)
+            w.udp_header(U_LAN_FEC, fec_flags_encode(true, false, stride), TOKEN)
                 .u32(1)
                 .u16(start)
                 .u16(k)
@@ -6411,7 +7021,7 @@ mod tests {
                         last_len: usize,
                         payload: &[u8]| {
             let mut w = Writer::with_capacity(FEC_HEADER + payload.len());
-            w.udp_header(U_FEC, 0, TOKEN)
+            w.udp_header(U_LAN_FEC, 0, TOKEN)
                 .u32(fid)
                 .u16(0)
                 .u16(k as u16)
@@ -6568,7 +7178,7 @@ mod tests {
         crate::fec::encode_parity(&srefs, shard_len, 2, &mut apar);
         for pidx in 0..2u8 {
             let mut fw = Writer::with_capacity(FEC_HEADER + shard_len);
-            fw.udp_header(U_FEC, fec_flags_encode(true, true, 1), TOKEN)
+            fw.udp_header(U_LAN_FEC, fec_flags_encode(true, true, 1), TOKEN)
                 .u32(1)
                 .u16(0)
                 .u16(crit as u16)

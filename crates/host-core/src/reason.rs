@@ -12,6 +12,20 @@ pub fn version_mismatch(who: &str, viewer: u16) -> String {
     )
 }
 
+pub fn not_encrypted(who: &str) -> String {
+    format!("这边的 uulan 版本较旧，不支持加密，{who}不接受来自公网的不加密连接：请把这边的 uulan 更新到最新版")
+}
+
+pub fn easy_password(who: &str) -> String {
+    format!("{who}的密码太简单，不能从外网直连：请在那台电脑的「本机」页换一个密码")
+}
+
+pub fn too_many_guesses(who: &str, wait: std::time::Duration) -> String {
+    let s = wait.as_secs().max(1);
+    let wait = if s < 60 { format!("{s} 秒") } else { format!("{} 分钟", s.div_ceil(60)) };
+    format!("密码错了太多次，请过 {wait}再连{who}")
+}
+
 pub fn client_silent(who: &str, secs: u64) -> String {
     format!("{who} {secs} 秒没收到这边的数据，断开了连接：网络断了，或 UDP 被防火墙挡住了")
 }

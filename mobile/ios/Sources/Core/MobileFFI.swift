@@ -64,15 +64,17 @@ struct SavedHostEntry: Identifiable, Equatable, Codable {
     var displayId: UInt32
     var lastUsed: UInt64
     var os: UInt8?
+    /// The computer's own (uulan_core::device), whatever its address.
+    var deviceId: String?
 
     var id: String { "\(addr):\(port)" }
-    var isWindows: Bool { os == P.osWindows }
 
     enum CodingKeys: String, CodingKey {
         case addr, port, name, password
         case displayId = "display_id"
         case lastUsed = "last_used"
         case os
+        case deviceId = "id"
     }
 
     init(
@@ -82,7 +84,8 @@ struct SavedHostEntry: Identifiable, Equatable, Codable {
         password: String = "",
         displayId: UInt32 = 0,
         lastUsed: UInt64 = 0,
-        os: UInt8? = nil
+        os: UInt8? = nil,
+        deviceId: String? = nil
     ) {
         self.addr = addr
         self.port = port
@@ -91,7 +94,32 @@ struct SavedHostEntry: Identifiable, Equatable, Codable {
         self.displayId = displayId
         self.lastUsed = lastUsed
         self.os = os
+        self.deviceId = deviceId
     }
+}
+
+/// A computer on 设备页: once, in 局域网 or 外网 (uulan_core::devices).
+struct KnownDevice: Identifiable, Equatable {
+    /// In 外网.
+    var far = false
+    /// It can be reached from another network.
+    var door = false
+    /// Where to connect to.
+    var addr: String
+    var port: UInt16 = 47800
+    /// Its 设备码 as people read it, if it is known by that.
+    var code = ""
+    var name = ""
+    var os: UInt8?
+    /// What it answered to the search.
+    var found: DiscoveredHost?
+    /// What is kept of it, an entry with a password first.
+    var saved: [SavedHostEntry] = []
+
+    var id: String { "\(addr):\(port)" }
+    var endpoint: String { port == 47800 ? addr : id }
+    var title: String { name.isEmpty ? (code.isEmpty ? endpoint : code) : name }
+    var osLabel: String { os.map { $0 == P.osWindows ? "Windows" : "Mac" } ?? "" }
 }
 
 struct DesktopConfigSettings: Equatable, Codable {
@@ -369,7 +397,8 @@ enum MobileBridge {
         return uulan_mobile_config_save(json)
     }
 
-    static func discover(port: UInt16 = 47800, saved: [SavedHostEntry] = [], timeoutMs: UInt32 = 800) -> [DiscoveredHost] {
+    /// The computers that answer, and the same as `devices` takes them.
+    static func discover(port: UInt16 = 47800, saved: [SavedHostEntry] = [], timeoutMs: UInt32 = 800) -> (hosts: [DiscoveredHost], raw: String) {
         initialize()
         let savedPairs = saved.map { ["addr": $0.addr, "port": Int($0.port)] as [String: Any] }
         let savedJson: String? = (try? JSONSerialization.data(withJSONObject: savedPairs)).flatMap { String(data: $0, encoding: .utf8) }
@@ -381,8 +410,45 @@ enum MobileBridge {
         }
         guard let raw, let data = raw.data(using: .utf8),
               let hosts = try? JSONDecoder().decode([DiscoveredHost].self, from: data)
-        else { return [] }
-        return hosts
+        else { return ([], "[]") }
+        return (hosts, raw)
+    }
+
+    /// 设备页's computers, and the hosts to keep instead of these, if any. `found`: `discover`'s.
+    static func devices(
+        hosts: [SavedHostEntry], found: (hosts: [DiscoveredHost], raw: String), looked: Bool
+    ) -> (devices: [KnownDevice], moved: [SavedHostEntry]?) {
+        initialize()
+        struct Answer: Decodable {
+            struct Device: Decodable {
+                var far, door: Bool
+                var addr, code, name: String
+                var port: UInt16
+                var os: UInt8?
+                var found: Int?
+                var saved: [Int]
+            }
+            var hosts: [SavedHostEntry]?
+            var devices: [Device]
+        }
+        guard let data = try? JSONEncoder().encode(hosts),
+              let raw = takeString(uulan_mobile_devices(String(decoding: data, as: UTF8.self), found.raw, looked)),
+              let answer = try? JSONDecoder().decode(Answer.self, from: Data(raw.utf8))
+        else { return ([], nil) }
+        let now = answer.hosts ?? hosts
+        let devices = answer.devices.map { d in
+            KnownDevice(
+                far: d.far, door: d.door, addr: d.addr, port: d.port, code: d.code, name: d.name, os: d.os,
+                found: d.found.map { found.hosts[$0] }, saved: d.saved.map { now[$0] }
+            )
+        }
+        return (devices, answer.hosts)
+    }
+
+    /// What was typed, if it is a 设备码: the way to show it (without the spaces: the address to keep).
+    /// "": it was meant to be one, but isn't. nil: something else.
+    static func deviceCode(_ typed: String) -> String? {
+        takeString(uulan_mobile_device_code(typed))
     }
 
     /// 超级屏's sizes for a host with this OS, from the shared Rust list: index there and label; the
@@ -432,7 +498,7 @@ enum MobileBridge {
 
     /// The OS of a host that was typed in and never connected to: asks it.
     static func hostOS(addr: String, port: UInt16) -> UInt8? {
-        discover(saved: [SavedHostEntry(addr: addr, port: port)], timeoutMs: 700)
+        discover(saved: [SavedHostEntry(addr: addr, port: port)], timeoutMs: 700).hosts
             .first { $0.addr == addr && $0.port == port }?.os
     }
 
@@ -465,6 +531,16 @@ enum MobileBridge {
             if !parsed.isEmpty { return parsed }
         }
         return UulanRemoteCombos.combos(forHostOS: hostOS)
+    }
+
+    /// 电脑键盘's keys for a host with this OS.
+    static func pcKeyboard(hostOS: UInt8) -> PCKeyboard { hostOS == P.osWindows ? windowsKeyboard : macKeyboard }
+    private static let macKeyboard = loadKeyboard(P.osMac)
+    private static let windowsKeyboard = loadKeyboard(P.osWindows)
+    private static func loadKeyboard(_ hostOS: UInt8) -> PCKeyboard {
+        let raw = takeString(uulan_mobile_pc_keyboard(hostOS)) ?? ""
+        let none = PCKeyboard.Block(units: 1, rows: [])
+        return (try? JSONDecoder().decode(PCKeyboard.self, from: Data(raw.utf8))) ?? PCKeyboard(strip: [], wide: none, tall: none)
     }
 
     /// 检查更新（纯判断，不联网）：{"update": {...} | null} 或 {"error": "..."}。
@@ -527,10 +603,4 @@ enum MobileBridge {
         uulan_has_privacy_image()
     }
 
-    static func transferStatus(viewerId: UInt64) -> [TransferRowModel] {
-        guard let json = takeString(uulan_files_transfer_status(viewerId)),
-              let rows = TransferRowModel.parseArray(json: json)
-        else { return [] }
-        return rows
-    }
 }

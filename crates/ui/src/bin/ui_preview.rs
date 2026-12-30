@@ -52,6 +52,9 @@ fn main() {
         os: Some(OS_MAC),
         ..Default::default()
     });
+    cfg.host.p2p_code = "482915073613".into();
+    // Known by its code only.
+    cfg.hosts.push(SavedHost { addr: "100000000008".into(), port: 47800, name: "办公室".into(), password: "123456".into(), ..Default::default() });
     cfg.hosts.push(SavedHost {
         addr: "192.168.1.30".into(),
         port: 47800,
@@ -75,6 +78,7 @@ fn main() {
         id: String::new(),
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
+    cx.update(|cx| state.update(cx, |s, _| s.reachable = vec![uulan_core::known::Reachable { addr: "100000000008".into(), port: 47800, code: uulan_core::code::Code::parse("100000000008") }]));
     let (handle, _) = cx
         .update(|cx| {
             gpui_kit::open_window(
@@ -112,6 +116,59 @@ fn main() {
         println!("{path}");
     }
     }
+
+    // 设备: an address and a code being typed, a wrong code, and no computer known by a code yet.
+    let (hosts, found) = cx.update(|cx| state.update(cx, |s, _| (std::mem::take(&mut s.cfg.hosts), std::mem::take(&mut s.found))));
+    let (typing, view) = cx
+        .update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.), px(720.)) })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            state.update(cx, |s, _| s.page = Page::Devices);
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)))
+        })
+        .expect("open window");
+    cx.update(|cx| uulan_ui::theme_apply(Appearance::Dark, cx));
+    for (step, code) in [("first", ""), ("ip", ""), ("wrong", "100000000009"), ("code", "123456789015"), ("known", "100000000008")] {
+        cx.update_window(typing, |_, window, cx| {
+            view.update(cx, |v, cx| match step {
+                "ip" => v.type_ip(window, cx),
+                "first" => cx.notify(),
+                _ => v.type_code(code, window, cx),
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(typing, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.capture_screenshot(typing).expect("offscreen rendering").save(format!("{out}/ui-devices-{step}-dark.png")).expect("save png");
+        cx.update(|cx| state.update(cx, |s, cx| {
+            (s.cfg.hosts, s.found) = (hosts.clone(), found.clone());
+            cx.notify();
+        }));
+        cx.run_until_parked();
+    }
+    cx.update_window(typing, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+
+    // 外网 with all that is below it, in a window that shows it all.
+    cx.update(|cx| state.update(cx, |s, _| (s.page, s.cfg.host.p2p) = (Page::Host, true)));
+    let tall = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.), px(1500.)) })),
+        focus: false,
+        show: false,
+        ..Default::default()
+    };
+    let (far, _) = cx.update(|cx| gpui_kit::open_window(tall, cx, |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)))).expect("open window");
+    for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
+        cx.update(|cx| uulan_ui::theme_apply(appearance, cx));
+        cx.run_until_parked();
+        cx.update_window(far, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.capture_screenshot(far).expect("offscreen rendering").save(format!("{out}/ui-host-far-{mode}.png")).expect("save png");
+    }
+    cx.update(|cx| state.update(cx, |s, _| (s.page, s.cfg.host.p2p) = (Page::About, false)));
 
     // 副屏: the two ways to start (and one computer to update), 允许被控 off, a password asked for
     // again, and in use.
@@ -217,8 +274,69 @@ fn main() {
         println!("{path}");
     }
 
+    // 外网直连: with a password as easy as this it asks for a better one first, and changes nothing until
+    // that is agreed to. And a server of the person's own for it: typed, saved, found not to work.
+    cx.update_window(tall, |_, window, cx| window.click("pw-cancel", cx)).unwrap();
+    ALL_GRANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    for name in ["asks", "paused", "on", "server-edit", "server-bad"] {
+        let (click, password, on) = match name {
+            "asks" => (Some("host-p2p"), "735102", false),
+            // (Switched on by a version that didn't ask.)
+            "paused" => (None, "735102", true),
+            "on" => (Some("p2p-pw-take"), "", true),
+            _ => (None, "", true),
+        };
+        if let Some(id) = click {
+            cx.update_window(tall, |_, window, cx| window.click(id, cx)).unwrap();
+        }
+        if name == "paused" {
+            cx.update(|cx| state.update(cx, |s, _| s.cfg.host.p2p = true));
+        }
+        let now = cx.update(|cx| state.read(cx).cfg.host.clone());
+        assert_eq!(now.p2p, on, "{name}");
+        assert!(now.password == password || password.is_empty() && uulan_core::password::check(&now.password, true).is_ok(), "{name}");
+        cx.update_window(tall, |_, window, cx| {
+            tall_view.update(cx, |v, cx| match name {
+                "asks" | "paused" | "on" => cx.notify(),
+                "server-edit" => v.edit_p2p_server(window, cx),
+                _ => {
+                    v.save_p2p_server(cx);
+                    state.update(cx, |s, _| {
+                        s.cfg.host.p2p_server = "https://uulan.example.com".into();
+                        let tried = [("192.0.2.1:8443", Ok(())), ("relay.example.com", Err("连不上，请检查地址、端口和证书"))];
+                        s.p2p_server_works = Some(Some(tried.map(|(at, works)| (at.to_string(), works)).into()));
+                    });
+                }
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(tall, |_, window, cx| window.render_frame(cx)).unwrap();
+        let img = cx.capture_screenshot(tall).expect("offscreen rendering");
+        let path = format!("{out}/ui-host-p2p-{name}-dark.png");
+        img.save(&path).expect("save png");
+        println!("{path}");
+    }
+
     cx.update_window(tall, |_, window, _| window.remove_window()).unwrap();
+    // As it mostly is: allowed, both ways open.
+    cx.update(|cx| state.update(cx, |s, cx| {
+        (s.cfg.host.p2p_server, s.p2p_server_works) = (String::new(), None);
+        cx.notify();
+    }));
     cx.run_until_parked();
+    let usual = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.), px(720.)) })),
+        focus: false,
+        show: false,
+        ..Default::default()
+    };
+    let (ready, _) = cx.update(|cx| gpui_kit::open_window(usual, cx, |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)))).expect("open window");
+    cx.run_until_parked();
+    cx.update_window(ready, |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.capture_screenshot(ready).expect("offscreen rendering").save(format!("{out}/ui-host-ready-dark.png")).expect("save png");
+    cx.update_window(ready, |_, window, _| window.remove_window()).unwrap();
+    ALL_GRANTED.store(false, std::sync::atomic::Ordering::Relaxed);
 
     // 关于 after 导出日志: where the zip went, and a failure.
     for (export, name) in [
@@ -344,6 +462,7 @@ struct FakeHost;
 /// The fake host is a Windows one without the system service, not run as administrator.
 static WINDOWS_NO_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A Windows one with the system service, but without the virtual monitor's driver.
+static ALL_GRANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WINDOWS_NO_MONITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl uulan_ui::HostBackend for FakeHost {
     fn start(&self, _: u16, _: &str, _: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()> {
@@ -360,6 +479,9 @@ impl uulan_ui::HostBackend for FakeHost {
         Ok(on.then_some(47803))
     }
     fn permissions(&self) -> Vec<uulan_ui::Permission> {
+        if ALL_GRANTED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
         if WINDOWS_NO_MONITOR.load(std::sync::atomic::Ordering::Relaxed) {
             return vec![
                 uulan_ui::Permission {

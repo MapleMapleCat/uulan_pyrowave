@@ -29,7 +29,6 @@ struct QuickRail: View {
             button("keyboard", "键盘", enabled: !viewModel.viewOnly) {
                 viewModel.triggerLightHaptic()
                 viewModel.showControlPanel = false
-                viewModel.keyboardTab = .ime
                 viewModel.showKeyboard = true
             }
             button("menubar.dock.rectangle", "显示桌面", enabled: !viewModel.viewOnly) {

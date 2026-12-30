@@ -2,6 +2,7 @@
 // buttons and wheel (as the apps' KeyboardDock and MouseButtonsOverlay).
 
 import { $, el, icon } from './dom.js';
+import { HeldModifiers, PcKeyboard } from './pc_keyboard.js';
 
 const SPECIAL = { Backspace: 'Backspace', Enter: 'Enter', Tab: 'Tab', Delete: 'Delete', Escape: 'Escape' };
 for (const k of ['Left', 'Right', 'Up', 'Down']) SPECIAL[`Arrow${k}`] = `Arrow${k}`;
@@ -14,19 +15,20 @@ const MODIFIERS = {
 const STRIP = [['Esc', 'Escape'], ['Tab', 'Tab'], ['↑', 'ArrowUp'], ['↓', 'ArrowDown'], ['←', 'ArrowLeft'], ['→', 'ArrowRight'], ['Del', 'Delete']];
 const MORE = [['Enter', 'Enter'], ['⌫', 'Backspace'], ['Home', 'Home'], ['End', 'End'], ['PgUp', 'PageUp'], ['PgDn', 'PageDown'], ...Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `F${i + 1}`])];
 
-/** The keyboard: a bar with two tabs, 输入法 (the phone's own) and 快捷键, on top of whichever is
- * open. A modifier stays down until the next key. */
+/** The keyboard: a bar with three tabs, 输入法 (the phone's own), 快捷键 and 电脑键盘, on top of
+ * whichever is open. It opens with the one used last. */
 export class SoftKeyboard {
-  /** `s`: {core, codes, ask(v), os(), combos(): [{id, label, keys}], pick(id), arrange()}. */
+  /** `s`: {tab, used(tab), codes, layouts, ask(v), os(), combos(): [{id, label, keys}], pick(id), buzz(), arrange()}. */
   constructor(s) {
     this.s = s;
     this.box = $('dock');
     this.field = $('typing');
     this.on = false;
-    this.tab = 'ime';
+    this.tab = s.tab;
     /** What the phone's keyboard and this take of the window at the bottom. */
     this.height = 0;
-    this.mods = new Set(); // scancodes held for the next key
+    this.keys = new HeldModifiers((sc, on) => s.ask({ do: 'hold', key: sc, on }), () => this.mark());
+    this.pc = new PcKeyboard(this.keys, () => s.buzz());
     const f = this.field;
     // Some text in it, or its keyboard says nothing of the delete key.
     const refill = () => {
@@ -36,7 +38,7 @@ export class SoftKeyboard {
     const type = (text) => {
       if (!text) return;
       s.ask({ do: 'text', text });
-      this.lift();
+      this.keys.release();
     };
     let composing = false;
     f.addEventListener('compositionstart', () => (composing = true));
@@ -70,31 +72,27 @@ export class SoftKeyboard {
   }
 
   press(code) {
-    const sc = this.s.codes[code];
-    this.s.core('key', sc, 1);
-    this.s.core('key', sc, 0);
-    this.lift();
+    this.keys.press(this.s.codes[code]);
   }
 
-  hold(sc, on) {
-    this.s.ask({ do: 'hold', key: sc, on });
-    if (on) this.mods.add(sc);
-    else this.mods.delete(sc);
-    this.mark();
-  }
-
-  /** ⌘ and the like go up again after the key they were for. */
+  /** Lifts whatever is down here. */
   lift() {
-    for (const sc of [...this.mods]) this.hold(sc, false);
+    this.pc.letGo();
+    this.keys.release();
   }
 
   mark() {
-    this.box.querySelectorAll('[data-mod]').forEach((b) => b.setAttribute('aria-pressed', this.mods.has(Number(b.dataset.mod))));
+    this.box.querySelectorAll('[data-mod]').forEach((b) => b.setAttribute('aria-pressed', this.keys.held.has(Number(b.dataset.mod))));
+    this.pc.mark();
   }
 
-  show(on, tab = 'ime') {
+  show(on, tab = this.tab) {
     this.on = on;
-    this.tab = tab;
+    if (this.tab !== tab) {
+      this.pc.letGo();
+      this.tab = tab;
+      this.s.used(tab);
+    }
     if (on) {
       this.build();
       this.box.hidden = false;
@@ -115,6 +113,7 @@ export class SoftKeyboard {
       this.height = 0;
       return this.s.arrange();
     }
+    if (this.tab === 'pc') this.pc.show(this.s.layouts[this.s.os()]);
     const vv = visualViewport, seen = vv ? innerHeight - vv.height - vv.offsetTop : 0;
     const ime = this.tab === 'ime', below = ime ? Math.max(0, seen, navigator.virtualKeyboard?.boundingRect.height ?? 0) : 0;
     // In fullscreen some browsers don't say that there is a keyboard, which would hide the keys:
@@ -132,20 +131,24 @@ export class SoftKeyboard {
     const keep = (e) => e.preventDefault();
     const key = ([label, code]) => el('button', { class: 'key', onpointerdown: keep, onclick: () => this.press(code) }, label);
     const tab = (label, id) => el('button', { class: 'tab', role: 'tab', 'aria-selected': this.tab === id, onpointerdown: keep, onclick: () => this.tab !== id && this.show(true, id) }, label);
-    const mods = MODIFIERS[this.s.os()].map(([label, sc]) => el('button', { class: 'key', 'data-mod': sc, 'aria-pressed': false, onpointerdown: keep, onclick: () => this.hold(sc, !this.mods.has(sc)) }, label));
+    const mods = () => MODIFIERS[this.s.os()].map(([label, sc]) => el('button', { class: 'key', 'data-mod': sc, 'aria-pressed': false, onpointerdown: keep, onclick: () => this.keys.toggle(sc) }, label));
+    const strip = this.tab === 'pc'
+      ? this.s.layouts[this.s.os()].strip.map((k) => el('button', { class: 'key', onpointerdown: keep, onclick: () => this.keys.press(k.code) }, k.label))
+      : [...mods(), el('i'), ...STRIP.map(key)];
     const parts = [
-      el('div', { class: 'tabs', role: 'tablist' }, tab('输入法', 'ime'), tab('快捷键', 'keys')),
-      el('div', { class: 'strip' }, ...mods, el('i'), ...STRIP.map(key)),
+      el('div', { class: 'tabs', role: 'tablist' }, tab('输入法', 'ime'), tab('快捷键', 'keys'), tab('电脑键盘', 'pc')),
+      el('div', { class: 'strip' }, ...strip),
       el('button', { class: 'shut', 'aria-label': '收起键盘', onpointerdown: keep, onclick: () => this.show(false) }, icon('hide_keyboard')),
     ];
     if (this.tab === 'keys') {
       parts.push(el('div', { class: 'keys' },
         el('div', { class: 'combos' }, ...this.s.combos().map((c) => el('button', { onclick: () => {
           this.s.pick(c.id);
-          this.lift();
+          this.keys.release();
         } }, c.label, el('small', {}, c.keys)))),
         el('div', { class: 'grid' }, ...MORE.map(key))));
     }
+    if (this.tab === 'pc') parts.push(this.pc.box);
     this.box.replaceChildren(...parts);
     this.mark();
   }

@@ -1,6 +1,6 @@
 [package]
 name = "uulan-ui"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
@@ -16,6 +16,7 @@ crc32fast = "1"
 flate2 = "1"
 futures = "0.3"
 gpui-kit = "=0.12.0"
+qrcode = { version = "0.15", default-features = false }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }

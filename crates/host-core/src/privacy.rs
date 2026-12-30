@@ -488,7 +488,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let _peer = l.accept().unwrap();
-        SessionLink::new(c, 1, None)
+        SessionLink::new(Arc::new(Mutex::new(uulan_core::wire::MsgOut::new(c, None))), 1, None)
     }
 
     fn start(adapter: Option<Box<dyn Privacy>>, link: &Arc<SessionLink>) -> Arc<PrivacyCtl> {

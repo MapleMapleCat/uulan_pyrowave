@@ -70,7 +70,23 @@ object UulanNative {
     const val BUTTON_X1 = 3
     const val BUTTON_X2 = 4
 
-    @JvmStatic external fun init(dataDir: String, downloadDir: String)
+    /** [context]: the app's own. */
+    @JvmStatic external fun init(context: android.content.Context, dataDir: String, downloadDir: String)
+
+    /**
+     * The phone is on another network. [network]: the handle of the one to use past a VPN, 0 without
+     * one (外网直连: a VPN's address isn't where the other computer can reach this phone).
+     */
+    @JvmStatic external fun networkChanged(network: Long)
+
+    /** [typed] as a 设备码 is shown; "": it was meant to be one, but is wrong; null: something else. */
+    @JvmStatic external fun deviceCode(typed: String): String?
+
+    /**
+     * 设备页: every computer once, in 局域网 or 外网. [hosts]: the saved ones, [found]: [discover]'s;
+     * [looked]: false before the first search is over. See `KnownDevice`.
+     */
+    @JvmStatic external fun devices(hosts: String, found: String, looked: Boolean): String
 
     @JvmStatic external fun discover(port: Int, savedJson: String?, timeoutMs: Int): String
 
@@ -80,13 +96,14 @@ object UulanNative {
 
     @JvmStatic external fun combos(hostOs: Int): String
 
+    /** 电脑键盘's keys for a host with this OS (PcKeyboard.fromJson). */
+    @JvmStatic external fun pcKeyboard(hostOs: Int): String
+
     /** An Android KEYCODE_* -> PC Set-1 scancode, 0 if none (crates/core/src/keymap.rs). */
     @JvmStatic external fun keyFromAndroid(keyCode: Int): Int
 
     /** A typed character -> its scancode, with 0x10000 set when it needs Shift; 0 if none. */
     @JvmStatic external fun keyForChar(ch: Int): Int
-
-    @JvmStatic external fun streamOptions(): String
 
     /**
      * 检查更新：[releasesJson] 是 GitHub 发布列表（自己取），[channel] "android"，[current] 是
@@ -144,8 +161,6 @@ object UulanNative {
 
     @JvmStatic external fun netKey(handle: Long, scancode: Int, down: Boolean)
 
-    @JvmStatic external fun netIsPaste(handle: Long, scancode: Int): Boolean
-
     @JvmStatic external fun netMouseMove(handle: Long, x: Int, y: Int)
 
     @JvmStatic external fun netMouseRelative(handle: Long, dx: Int, dy: Int)
@@ -172,8 +187,6 @@ object UulanNative {
     @JvmStatic external fun netViewport(handle: Long, w: Int, h: Int)
 
     @JvmStatic external fun netVisible(handle: Long, visible: Boolean)
-
-    @JvmStatic external fun netPrivacy(handle: Long, on: Boolean)
 
     /** PRIVACY_MODE_*; the answer is EV_PRIVACY (a = state, data = what to tell the user). */
     @JvmStatic external fun netPrivacyMode(handle: Long, mode: Int)
@@ -208,16 +221,12 @@ object UulanNative {
     /** Fills up to [n] interleaved samples into [outPcm]; returns number of real samples. */
     @JvmStatic external fun netAudioPop(handle: Long, outPcm: ShortArray, n: Int, prebufferMs: Int): Int
 
-    @JvmStatic external fun clipDecode(data: ByteArray): String?
-
     /** Returns null on success, or error message on failure. */
     @JvmStatic external fun viewerFileConnect(viewer: Long, host: String, port: Int, token: Int): String?
 
     @JvmStatic external fun viewerFileClose(viewer: Long)
 
     @JvmStatic external fun viewerBindNet(viewer: Long, handle: Long)
-
-    @JvmStatic external fun viewerOfferFiles(viewer: Long, pathsJson: String): String?
 
     @JvmStatic external fun viewerClearFiles(viewer: Long)
 
@@ -232,13 +241,10 @@ object UulanNative {
 
     @JvmStatic external fun filesFetch(viewer: Long, clip: Int): String
 
-    @JvmStatic external fun filesListClip(viewer: Long, clip: Int): String
-
     @JvmStatic external fun filesCancelSend(viewer: Long): Boolean
 
     @JvmStatic external fun filesCancelRecv(viewer: Long): Boolean
 
     @JvmStatic external fun filesCancelAll(viewer: Long): Boolean
 
-    @JvmStatic external fun filesTransferStatus(viewer: Long): String
 }

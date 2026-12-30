@@ -7,6 +7,7 @@ mod logs;
 #[cfg(target_os = "macos")]
 mod mac;
 mod picture;
+mod qr;
 mod state;
 mod theme;
 #[cfg(any(windows, target_os = "macos"))]
@@ -94,6 +95,9 @@ pub struct PermissionWarning {
     pub detail: &'static str,
 }
 
+/// Servers for 外网直连, and whether each works; Err: what is wrong with it.
+pub type ServersTried = Vec<(String, Result<(), &'static str>)>;
+
 /// The platform's host ("允许被控").
 pub trait HostBackend: Send + Sync {
     /// Starts listening. `on_status` receives the current viewer or None, from any thread.
@@ -113,6 +117,15 @@ pub trait HostBackend: Send + Sync {
     /// Whether this build has it.
     fn has_web(&self) -> bool {
         false
+    }
+    /// 外网直连: whether devices that know this computer reach it from other networks. As
+    /// `set_web`: while the host is started, and after each `start`. `code`: `HostConfig::found_by`.
+    fn set_p2p(&self, _code: Option<&uulan_core::code::Code>) -> Result<(), String> {
+        Ok(())
+    }
+    /// The servers behind that address, and whether devices can find this computer there (takes seconds).
+    fn try_p2p_server(&self, _server: &str) -> ServersTried {
+        Vec::new()
     }
     /// Moves the second screen this computer has now to that side of its main display.
     fn move_second_screen(&self, side: Side);
@@ -159,7 +172,7 @@ pub struct Launch {
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [Monitor, ScreenShare, Sun, Moon, SunMoon, MonitorSmartphone, TabletSmartphone, Keyboard, MousePointer]
+    [Monitor, ScreenShare, Sun, Moon, SunMoon, MonitorSmartphone, TabletSmartphone, Keyboard, MousePointer, Wifi]
 );
 
 /// The component icons plus the few extra Lucide icons this UI uses.
@@ -207,8 +220,8 @@ pub fn run(platform: Platform, mut launch: Launch) {
         #[cfg(target_os = "macos")]
         mac::install(&state, cx);
         // Also when started in the menu bar (login, after an update) if 允许被控 lacks a
-        // permission: nobody can control this computer until it is allowed.
-        if !background || state.read(cx).permission_needed() {
+        // permission: nobody can control this computer until it is allowed. Or a better password.
+        if !background || state.read(cx).person_needed() {
             view::open_main_window(&state, cx);
         }
         #[cfg(any(windows, target_os = "macos"))]
@@ -231,7 +244,7 @@ mod tests {
     /// An icon that isn't in `AppAssets` is drawn as nothing: a button nobody sees.
     #[test]
     fn every_icon_the_ui_uses_is_embedded() {
-        let names = concat!(include_str!("view.rs"), include_str!("view/screen.rs")).split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
+        let names = concat!(include_str!("view.rs"), include_str!("view/devices.rs"), include_str!("view/host.rs"), include_str!("view/screen.rs")).split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
         for name in names {
             let mut path = String::from("icons/");
             for (i, c) in name.chars().enumerate() {

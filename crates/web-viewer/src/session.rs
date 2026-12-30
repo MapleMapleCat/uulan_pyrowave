@@ -59,6 +59,8 @@ pub struct Can {
 
 /// The host hasn't answered the Hello.
 const ANSWER_US: u64 = 20_000_000;
+/// A way to one far away may take some tries.
+const ANSWER_FAR_US: u64 = 45_000_000;
 /// How long a broken connection is tried again.
 const RETRY_US: u64 = 60_000_000;
 /// A copied picture gets to the host before the paste key does; then the host needs a moment to
@@ -105,6 +107,8 @@ pub struct Web {
     decoder: Option<String>,
     phase: Phase,
     link: Option<Carried>,
+    /// The host is somewhere else on the internet.
+    far: bool,
     video: Arc<Mutex<Video>>,
     req: SessionRequest,
     /// What the session last came up with.
@@ -199,7 +203,7 @@ fn round(v: f64) -> f64 {
 
 impl Web {
     /// `v`: {host, port, password, display, native: [w, h], os, screen: [w, h, scale],
-    /// viewport: [w, h], decoder, settings}. Connects at once.
+    /// viewport: [w, h], decoder, settings, far}. Connects at once.
     pub fn new(page: Arc<dyn Page>, can: Can, v: &Value) -> Web {
         let num = |v: &Value| v.as_u64().unwrap_or(0);
         let size = |v: &Value| Some((num(&v[0]) as u32, num(&v[1]) as u32)).filter(|s| s.0 > 0 && s.1 > 0);
@@ -224,6 +228,7 @@ impl Web {
             decoder: v["decoder"].as_str().map(str::to_string),
             phase: Phase::Closed,
             link: None,
+            far: v["far"] == true,
             video: Arc::new(Mutex::new(Video::new(false, false, false, (0, 0)))),
             good: req.clone(),
             good_game: false,
@@ -274,7 +279,7 @@ impl Web {
         self.coming_back();
         self.page.event(json!({ "event": "connect" }));
         let out = self.page.clone();
-        self.link = Some(Carried::new(self.params(), host, Arc::new(move |p| out.packet(p))));
+        self.link = Some(Carried::new(self.params(), host, Arc::new(move |p| out.packet(p)), self.far));
         (self.bye, self.host_error) = (None, None);
         self.phase = Phase::Connecting { why, since: now_us() };
         self.pump();
@@ -334,6 +339,7 @@ impl Web {
             Lost::Closed => l.closed(),
             Lost::Refused(why) => why,
             Lost::Network if up => session::connection_broke(&std::io::ErrorKind::TimedOut.into()),
+            Lost::Network if self.far => "没有连上。请确认对方电脑开着，并且在「本机」页打开了「外网」".into(),
             Lost::Network => "连不上被控端的网页入口：那台电脑没开机、不在同一个局域网，或 uulan 没打开「允许网页控制」".into(),
         };
         if up {
@@ -359,7 +365,7 @@ impl Web {
         }
         let now = now_us();
         match &self.phase {
-            Phase::Connecting { since, .. } if now.saturating_sub(*since) > ANSWER_US => {
+            Phase::Connecting { since, .. } if now.saturating_sub(*since) > if self.far { ANSWER_FAR_US } else { ANSWER_US } => {
                 self.refused("被控端没有回应".into(), true);
             }
             Phase::Waiting { since, until } if now >= *until => {

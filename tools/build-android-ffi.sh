@@ -52,8 +52,11 @@ export CXX_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android${API_LEVEL}-cla
 export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
 
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
-export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+# 16 KiB pages (Android 15 and later); the list of addresses to adjust at start packed (Android 6 and
+# later understand it).
+LINK="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--pack-dyn-relocs=android"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} $LINK"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS:-} $LINK"
 
 echo "Building uulan-mobile-ffi for Android (NDK: $NDK_DIR, API $API_LEVEL)..."
 # The crate is a Rust library (the Mac app links it as one); the shared object is asked for here.

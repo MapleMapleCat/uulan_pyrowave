@@ -2,12 +2,16 @@
 //! the running viewer session and this computer's host.
 
 use crate::update::InstallStage;
-use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
+use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform, ServersTried};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
+use uulan_core::code::Code;
 use uulan_core::update::Update;
-use uulan_core::config::{new_password, unix_now, Config, SavedHost};
+use uulan_core::config::{unix_now, Config, SavedHost};
+use uulan_core::password;
+use uulan_core::devices::Device;
 use uulan_core::discovery::{self, Found};
+use uulan_core::known::Reachable;
 use uulan_core::proto::DEFAULT_PORT;
 use uulan_core::second_screen::{Peer, Shown, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -45,6 +49,8 @@ pub enum Msg {
     LogsExported(Result<std::path::PathBuf, String>),
     /// A check for a newer version finished (update.rs).
     UpdateChecked(Result<Option<Update>, String>),
+    /// The person's own server for 外网直连 was tried.
+    P2pServerTried(String, ServersTried),
     /// In-app installer progress or result (update.rs).
     UpdateInstall(InstallStage),
 }
@@ -213,6 +219,10 @@ pub struct AppState {
     pub cfg: Config,
     pub page: Page,
     pub found: Vec<Found>,
+    /// A search came back: what isn't in `found` isn't there.
+    pub looked: bool,
+    /// Saved devices that can be reached from another network (外网直连).
+    pub reachable: Vec<Reachable>,
     pub scanning: bool,
     scanner: Scanner,
     pub hevc: Option<bool>,
@@ -237,6 +247,9 @@ pub struct AppState {
     /// The web viewer's port while it is on; why it couldn't be turned on.
     pub host_web: Option<u16>,
     pub host_web_error: Option<String>,
+    pub host_p2p_error: Option<String>,
+    /// Whether the server just saved for it works; Some(None): being tried.
+    pub p2p_server_works: Option<Option<ServersTried>>,
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
@@ -249,6 +262,11 @@ pub struct AppState {
     _rx: Task<()>,
 }
 
+const EASY_PASSWORD: PermissionWarning = PermissionWarning {
+    short: "密码太简单，外网已暂停",
+    detail: "在「本机」页换一个更强的密码后恢复。",
+};
+
 /// The warning of a missing permission that has one.
 fn perm_warning(perms: &[Permission]) -> Option<PermissionWarning> {
     perms.iter().filter(|p| !p.granted).find_map(|p| p.warning)
@@ -260,6 +278,8 @@ struct LoopCheck {
     peer: Option<std::net::Ipv4Addr>,
     peer_name: Option<String>,
     same_name: bool,
+    /// `target` is this computer's own code.
+    same_code: bool,
     /// It is this computer's second screen instead.
     peer_is_screen: bool,
 }
@@ -268,16 +288,20 @@ impl LoopCheck {
     /// Why not to connect to `addr` (resolving a name may take a moment: the session thread).
     fn refuse(&self, addr: &str, port: u16) -> Option<String> {
         use std::net::{IpAddr, ToSocketAddrs};
-        let ips: Vec<std::net::Ipv4Addr> = (addr, port)
-            .to_socket_addrs()
-            .map(|a| {
-                a.filter_map(|s| match s.ip() {
-                    IpAddr::V4(v) => Some(v),
-                    IpAddr::V6(_) => None,
-                })
-                .collect()
+        if self.same_code {
+            return Some("这是这台电脑自己的设备码。请输入另一台电脑的".into());
+        }
+        let by_code = Code::parse(addr).is_some();
+        let ips: Vec<std::net::Ipv4Addr> = (!by_code)
+            .then(|| (addr, port).to_socket_addrs().ok())
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| match s.ip() {
+                IpAddr::V4(v) => Some(v),
+                IpAddr::V6(_) => None,
             })
-            .unwrap_or_default();
+            .collect();
         if let Some(ip) = ips.iter().find(|ip| discovery::is_this_computer(**ip)) {
             return Some(format!(
                 "{ip} 是这台电脑自己的地址：连自己会让画面一层套一层地无限嵌套。请连接另一台电脑；\
@@ -297,11 +321,14 @@ impl LoopCheck {
     }
 }
 
-/// "addr" or "addr:port" -> (addr, port).
+/// "addr" or "addr:port" -> (addr, port); 设备码 is an address too (its port doesn't matter).
 pub fn parse_target(s: &str) -> Option<(String, u16)> {
     let s = s.trim();
     if s.is_empty() {
         return None;
+    }
+    if let Some(code) = Code::parse(s) {
+        return Some((code.address(), DEFAULT_PORT));
     }
     if let Some((h, p)) = s.rsplit_once(':') {
         if !h.contains(':') {
@@ -314,6 +341,9 @@ pub fn parse_target(s: &str) -> Option<(String, u16)> {
 }
 
 pub fn target_string(addr: &str, port: u16) -> String {
+    if let Some(code) = Code::parse(addr) {
+        return code.to_string();
+    }
     if port == DEFAULT_PORT {
         addr.to_string()
     } else {
@@ -337,7 +367,11 @@ impl AppState {
 
     pub fn new(platform: Platform, cx: &mut Context<Self>) -> Self {
         let (tx, rx_task) = Self::message_pump(cx);
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        if platform.host.is_some() && cfg.host.code().is_none() {
+            cfg.host.p2p_code = Code::random().address();
+            cfg.save();
+        }
         let scanner = Scanner::spawn(DEFAULT_PORT, tx.clone());
         *scanner.saved.lock().unwrap() = cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
         crate::update::spawn(crate::view::app_version(), tx.clone());
@@ -347,6 +381,8 @@ impl AppState {
             cfg,
             page: Page::Devices,
             found: Vec::new(),
+            looked: false,
+            reachable: Vec::new(),
             scanning: true,
             scanner,
             hevc: None,
@@ -363,6 +399,8 @@ impl AppState {
             host_error: None,
             host_web: None,
             host_web_error: None,
+            host_p2p_error: None,
+            p2p_server_works: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
@@ -383,6 +421,8 @@ impl AppState {
             cfg,
             page: Page::Devices,
             found,
+            looked: true,
+            reachable: Vec::new(),
             scanning: false,
             scanner,
             hevc: Some(true),
@@ -399,6 +439,8 @@ impl AppState {
             host_error: None,
             host_web: None,
             host_web_error: None,
+            host_p2p_error: None,
+            p2p_server_works: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
@@ -423,7 +465,7 @@ impl AppState {
             self.host_start(cx);
         }
         self.watch_permissions(cx);
-        if self.permission_needed() {
+        if self.person_needed() {
             self.page = Page::Host;
         }
         if let Some(req) = launch.connect {
@@ -446,6 +488,8 @@ impl AppState {
                     self.cfg.save();
                     self.sync_probes();
                 }
+                self.looked = true;
+                self.reachable = uulan_core::known::reachable(&self.cfg.hosts);
             }
             Msg::Scanning(b) => self.scanning = b,
             Msg::Hevc(b) => self.hevc = Some(b),
@@ -484,6 +528,12 @@ impl AppState {
                 }
                 None => self.start_session(req, true, None, cx),
             },
+            Msg::P2pServerTried(server, works) => {
+                // (Not if it was changed again since.)
+                if server == self.cfg.host.p2p_server {
+                    self.p2p_server_works = Some(Some(works));
+                }
+            }
             Msg::UpdateChecked(r) => {
                 let u = &mut self.update;
                 u.checking = false;
@@ -673,6 +723,11 @@ impl AppState {
         self.cfg.saved_for(f, &self.found).map(|i| &self.cfg.hosts[i])
     }
 
+    /// Every known computer once, for the 设备 page.
+    pub fn devices(&self) -> Vec<Device> {
+        self.cfg.devices(&self.found, &self.reachable, self.looked)
+    }
+
     /// Native size of the display that would be streamed from `target`, if known.
     pub fn native_size(&self, target: Option<&(String, u16)>) -> Option<(u32, u32)> {
         let f = target.and_then(|(a, p)| self.found_for(a, *p))?;
@@ -728,11 +783,7 @@ impl AppState {
     }
 
     /// Connect button. `replaces`: the saved device the form was filled from (address, port).
-    pub fn connect(&mut self, target: &str, password: &str, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
-        let Some((addr, port)) = parse_target(target) else {
-            self.set_message(true, "请输入被控端的 IP 地址，或在上方选择设备");
-            return;
-        };
+    pub fn connect(&mut self, (addr, port): (String, u16), password: &str, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
         if self.session_for(&addr, port).is_some() {
             return;
         }
@@ -902,6 +953,7 @@ impl AppState {
     /// What tells a connection that would loop back: the computer controlling this one right now
     /// (its address, and its name when known) and whether `target` is known to be it by name.
     fn loop_check(&self, target: &str) -> LoopCheck {
+        let same_code = Code::parse(target).is_some_and(|c| self.cfg.host.code().is_some_and(|own| own.same(&c)));
         let peer = self.host_peer.as_ref().and_then(|p| p.text.split(" · ").next()).and_then(|s| s.trim().parse().ok());
         let name_of = |ip: std::net::Ipv4Addr| {
             self.found
@@ -919,7 +971,7 @@ impl AppState {
             .and_then(name_of)
             .or_else(|| self.cfg.hosts.iter().find(|h| h.addr == target).map(|h| h.name.clone()));
         let same_name = peer_name.is_some() && target_name == peer_name;
-        LoopCheck { peer, peer_name, same_name, peer_is_screen: self.second_screen().is_some() }
+        LoopCheck { peer, peer_name, same_name, same_code, peer_is_screen: self.second_screen().is_some() }
     }
 
     /// The session to this device, if one runs.
@@ -1044,9 +1096,23 @@ impl AppState {
         self.cfg.host.enabled && self.host().is_some_and(|h| h.permissions().iter().any(|p| p.required && !p.granted))
     }
 
-    /// 允许被控 is on but the host lacks something that breaks everyday use (Permission::warning).
+    /// The password isn't good enough for 外网直连. It is never changed without asking: the switch
+    /// asks for a better one first, and one from before this was checked is asked about on 本机
+    /// (until then the host lets nobody in that way).
+    pub fn password_is_easy(&self) -> bool {
+        password::check(&self.cfg.host.password, true).is_err()
+    }
+
+    /// 本机 has something to ask before others can connect as this computer's settings say.
+    pub fn person_needed(&self) -> bool {
+        self.permission_needed() || self.host_on && self.cfg.host.p2p && self.password_is_easy()
+    }
+
+    /// 允许被控 is on but the host lacks something that breaks everyday use (Permission::warning),
+    /// or 外网直连 waits for a better password.
     pub fn host_warning(&self) -> Option<PermissionWarning> {
-        self.perm_warning.filter(|_| self.host_on)
+        let easy = (self.cfg.host.p2p && self.password_is_easy()).then_some(EASY_PASSWORD);
+        self.perm_warning.or(easy).filter(|_| self.host_on)
     }
 
     /// Reads the permissions' warning again (the UI preview, after changing its fake host).
@@ -1100,7 +1166,7 @@ impl AppState {
     fn host_start(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.host() else { return };
         if self.cfg.host.password.is_empty() {
-            self.cfg.host.password = new_password();
+            self.cfg.host.password = password::random(self.cfg.host.p2p);
         }
         let tx = self.tx.clone();
         match h.start(
@@ -1113,7 +1179,7 @@ impl AppState {
             Ok(()) => {
                 self.host_on = true;
                 self.host_error = None;
-                self.apply_host_web();
+                self.apply_host_extras();
             }
             Err(e) => {
                 self.host_on = false;
@@ -1131,7 +1197,7 @@ impl AppState {
             self.host_start(cx);
             self.cfg.host.enabled = self.host_on;
             // Turned on from the menu bar while a permission is missing: show what to allow.
-            if self.permission_needed() {
+            if self.person_needed() {
                 self.page = Page::Host;
                 let state = cx.entity();
                 cx.defer(move |cx| crate::view::open_main_window(&state, cx));
@@ -1143,15 +1209,17 @@ impl AppState {
             self.host_on = false;
             self.host_peer = None;
             self.host_error = None;
-            self.apply_host_web();
+            self.apply_host_extras();
             self.cfg.host.enabled = false;
         }
         self.cfg.save();
         cx.notify();
     }
 
-    /// 允许网页控制 as the switch says.
-    fn apply_host_web(&mut self) {
+    /// 网页控制 and 外网 as the switches say.
+    fn apply_host_extras(&mut self) {
+        let code = self.cfg.host.found_by().filter(|_| self.host_on);
+        self.host_p2p_error = self.host().and_then(|h| h.set_p2p(code.as_ref()).err());
         let on = self.cfg.host.web && self.host_on;
         let r = self.host().map_or(Ok(None), |h| h.set_web(on));
         (self.host_web, self.host_web_error) = match r {
@@ -1164,15 +1232,47 @@ impl AppState {
         self.cfg.host.web = on;
         // The Windows system host takes it from the saved config.
         self.cfg.save();
-        self.apply_host_web();
+        self.apply_host_extras();
+        cx.notify();
+    }
+
+    pub fn set_host_p2p(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.cfg.host.p2p = on;
+        self.cfg.save();
+        self.apply_host_extras();
+        cx.notify();
+    }
+
+    /// The old one leads nowhere from then on.
+    pub fn new_code(&mut self, cx: &mut Context<Self>) {
+        self.cfg.host.p2p_code = Code::random().address();
+        self.cfg.save();
+        self.apply_host_extras();
+        cx.notify();
+    }
+
+    /// `server`: from `config::check_server`.
+    pub fn set_p2p_server(&mut self, server: String, cx: &mut Context<Self>) {
+        self.cfg.host.p2p_server = server.clone();
+        self.p2p_server_works = None;
+        if let Some(h) = self.platform.host.clone().filter(|_| !server.is_empty()) {
+            let tx = self.tx.clone();
+            let tried = std::thread::Builder::new().name("p2p-server-try".into()).spawn(move || {
+                let works = h.try_p2p_server(&server);
+                let _ = tx.unbounded_send(Msg::P2pServerTried(server, works));
+            });
+            self.p2p_server_works = tried.is_ok().then_some(None);
+        }
+        self.cfg.save();
+        self.apply_host_extras();
         cx.notify();
     }
 
     pub fn host_new_password(&mut self, cx: &mut Context<Self>) {
-        self.host_set_password(&new_password(), cx);
+        self.host_set_password(&password::random(self.cfg.host.p2p), cx);
     }
 
-    /// A password the person chose (checked with `config::check_password`). The Windows system
+    /// A password the person chose (checked with `password::check`). The Windows system
     /// host takes it from the saved config.
     pub fn host_set_password(&mut self, pw: &str, cx: &mut Context<Self>) {
         self.cfg.host.password = pw.to_string();
@@ -1205,7 +1305,8 @@ impl AppState {
             Some(a) => format!("{a}:{port}"),
             None => "（无网络）".into(),
         };
-        format!("uulan {}  地址 {}  密码 {}", self.platform.device_name, addr, self.cfg.host.password)
+        let code = self.cfg.host.found_by().map(|c| format!("  设备码 {c}")).unwrap_or_default();
+        format!("uulan {}  地址 {}{code}  密码 {}", self.platform.device_name, addr, self.cfg.host.password)
     }
 }
 
@@ -1215,10 +1316,13 @@ mod tests {
 
     #[test]
     fn refuses_connections_that_loop_back() {
-        let none = LoopCheck { peer: None, peer_name: None, same_name: false, peer_is_screen: false };
+        let none = LoopCheck { peer: None, peer_name: None, same_name: false, same_code: false, peer_is_screen: false };
         assert!(none.refuse("127.0.0.1", 47800).unwrap().contains("自己的地址"));
         assert!(none.refuse("localhost", 47800).is_some());
         assert!(none.refuse("203.0.113.9", 47800).is_none());
+        assert!(LoopCheck { same_code: true, ..none }.refuse("100000000008", 47800).is_some());
+        let none = LoopCheck { peer: None, peer_name: None, same_name: false, same_code: false, peer_is_screen: false };
+        assert!(none.refuse("100000000008", 47800).is_none());
         let controlled = LoopCheck { peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), ..none };
         assert!(controlled.refuse("203.0.113.9", 47800).unwrap().contains("「MacMini」正在控制这台电脑"));
         assert!(controlled.refuse("203.0.113.10", 47800).is_none());

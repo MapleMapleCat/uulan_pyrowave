@@ -8,9 +8,11 @@ mod host;
 mod pool;
 
 use pool::swift;
+use uulan_core::code::Code;
 use uulan_core::config::{Config, EdgeSide, Settings};
 use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
 use uulan_core::keymap::KeyMap;
+use uulan_core::logfile;
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
 use uulan_core::second_screen::{Peer, Side};
@@ -76,8 +78,14 @@ fn cstr(s: &str) -> CString {
 
 /// Once, before the UI starts.
 pub fn init(selftest: bool) {
+    if !selftest {
+        keep_output();
+    }
     unsafe { ls_init(selftest) };
-    uulan_core::set_log_hook(|s| eprintln!("{s}"));
+    let line = |s: &str| eprintln!("{} {s}", logfile::now());
+    uulan_core::set_log_hook(line);
+    uulan_host_core::set_log(line);
+    line(&format!("---- uulan {}", env!("CARGO_PKG_VERSION")));
     // Staged for copy-paste by sessions that did not end cleanly.
     files::clean_stage(&files::stage_root(&std::env::temp_dir()));
     files::clean_clip_images();
@@ -89,6 +97,17 @@ pub fn init(selftest: bool) {
             .filter_map(|(n, k)| Some((n.to_string(), k.parse().ok()?)))
             .collect(),
     );
+}
+
+/// Started as uulan.app (Finder, a login item, `open`), stdout and stderr lead nowhere: they go to
+/// ~/Library/Logs/uulan/host.log instead. Started from a terminal they stay where they are.
+fn keep_output() {
+    use std::io::IsTerminal;
+    let app = std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/"));
+    let home = std::env::var_os("HOME").filter(|_| app && !std::io::stderr().is_terminal());
+    if let Some(home) = home {
+        logfile::take_output(&PathBuf::from(home).join("Library/Logs/uulan/host.log"), logfile::TEXT);
+    }
 }
 
 /// `uulan --selftest`: this Mac's host and viewer against each other over 127.0.0.1
@@ -161,12 +180,13 @@ fn reveal(path: &std::path::Path) {
 }
 
 /// `uulan --host`: the host without the main window, until the process is killed.
-pub fn run_host_cli(port: u16, password: &str, web: bool) -> anyhow::Result<()> {
+pub fn run_host_cli(port: u16, password: &str, web: bool, p2p: Option<Code>) -> anyhow::Result<()> {
     MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_ref().map_or("no session", |p| p.text.as_str()))))?;
     eprintln!("uulan host listening on TCP {port}");
     if let Some(p) = host::set_web(web)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
+    host::set_p2p(p2p.as_ref())?;
     unsafe { ls_run_main_loop() };
     Ok(())
 }
@@ -210,6 +230,14 @@ impl HostBackend for MacHost {
 
     fn has_web(&self) -> bool {
         uulan_web::available()
+    }
+
+    fn set_p2p(&self, code: Option<&Code>) -> Result<(), String> {
+        host::set_p2p(code).map_err(|e| format!("{e:#}"))
+    }
+
+    fn try_p2p_server(&self, server: &str) -> uulan_ui::ServersTried {
+        uulan_core::known::try_server(server)
     }
 
     fn move_second_screen(&self, side: Side) {

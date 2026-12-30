@@ -78,7 +78,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8: without it the whole of Compose and miuix is packed, used or not.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -99,7 +101,9 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // The Rust libraries compressed: the APK is downloaded from GitHub as it is, no store
+            // packs it for the way.
+            useLegacyPackaging = true
         }
     }
 }

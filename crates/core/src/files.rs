@@ -25,6 +25,7 @@
 //! `Browse` allows) and has what the person picks sent into its Downloads (`download`).
 
 use crate::net::{now_us, read_msg, write_msg};
+use crate::wire::{MsgIn, MsgOut};
 use crate::proto::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -302,6 +303,38 @@ pub type EventFn = Arc<dyn Fn(FileEvent) + Send + Sync>;
 /// in which each batch gets a fresh subfolder.
 pub type DestFn = Arc<dyn Fn(Purpose) -> PathBuf + Send + Sync>;
 
+/// Taken by a thread while it writes files; Err: what to tell the sender.
+pub type AccessFn = Arc<dyn Fn() -> Result<Box<dyn std::any::Any>, String> + Send + Sync>;
+
+/// Where a batch goes, and as whom it is written there: the system host does it as the signed-in
+/// user. As SYSTEM, a link put into that folder would lead it anywhere on the computer.
+#[derive(Clone)]
+pub struct Place {
+    pub dir: PathBuf,
+    pub access: AccessFn,
+}
+
+impl From<PathBuf> for Place {
+    fn from(dir: PathBuf) -> Place {
+        Place { dir, access: Arc::new(|| Ok(Box::new(()))) }
+    }
+}
+
+/// `DestFn`, where it also matters who writes.
+pub struct Dest(Box<dyn Fn(Purpose) -> Place + Send + Sync>);
+
+impl Dest {
+    pub fn new(f: impl Fn(Purpose) -> Place + Send + Sync + 'static) -> Dest {
+        Dest(Box::new(f))
+    }
+}
+
+impl From<DestFn> for Dest {
+    fn from(f: DestFn) -> Dest {
+        Dest::new(move |p| f(p).into())
+    }
+}
+
 static DOWNLOAD_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static STAGE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
@@ -458,7 +491,7 @@ pub enum PasteStart {
 }
 
 struct Inner {
-    w: Mutex<TcpStream>,
+    w: Mutex<MsgOut>,
     /// The same socket, to shut it down without waiting for a write in progress.
     sock: TcpStream,
     out: Mutex<Outbox>,
@@ -480,7 +513,7 @@ struct Inner {
     /// Host: paste batches received, for FILE_PASTE.
     pasted: Mutex<HashMap<u32, Vec<PathBuf>>>,
     /// Staged folders of this link (removed when it closes).
-    staged: Mutex<Vec<PathBuf>>,
+    staged: Mutex<Vec<Place>>,
     /// Viewer: the last paste batch.
     paste_memo: Mutex<Option<PasteMemo>>,
     /// Host: what the viewer may browse (None: FILE_DIR / FILE_FETCH are refused).
@@ -491,8 +524,7 @@ struct Inner {
 
 impl Inner {
     fn send(&self, ty: u8, payload: &[u8]) -> bool {
-        let mut s = self.w.lock().unwrap();
-        write_msg(&mut s, ty, payload).is_ok()
+        self.w.lock().unwrap().send(ty, payload).is_ok()
     }
 
     /// Sends from a thread that must not wait for the socket (the receive loop, a UI thread):
@@ -644,25 +676,50 @@ impl Inner {
 /// fills a gigabit link whose round trip is under 2 ms.
 const FILE_SNDBUF: usize = 256 << 10;
 
+fn plain_ends(s: TcpStream) -> io::Result<(MsgOut, MsgIn)> {
+    Ok((MsgOut::new(s.try_clone()?, None), MsgIn::new(s, None)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ends(s: TcpStream, keys: Option<(crate::secure::Sealer, crate::secure::Opener)>) -> io::Result<(MsgOut, MsgIn)> {
+    let (seal, open) = keys.unzip();
+    Ok((MsgOut::new(s.try_clone()?, seal), MsgIn::new(s, open)))
+}
+
 #[derive(Clone)]
 pub struct FileLink(Arc<Inner>);
 
 impl FileLink {
-    /// Viewer side: opens the file connection for the session with `token`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect(_addr: SocketAddr, _token: u32, _dest: DestFn, _ev: EventFn) -> anyhow::Result<FileLink> {
+        anyhow::bail!("no sockets in a browser: files_carried")
+    }
+
+    /// Viewer side: opens the file connection for the session with `token`, encrypted if that is.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn connect(addr: SocketAddr, token: u32, dest: DestFn, ev: EventFn) -> anyhow::Result<FileLink> {
         use anyhow::{bail, Context};
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).context("无法连接被控端")?;
         let _ = s.set_nodelay(true);
-        write_msg(&mut s, FILE_HELLO, &token.to_le_bytes())?;
+        let sealed = crate::secure::session_keys(token).map(|k| (k.file_hello(token), k));
+        match &sealed {
+            Some(((hello, _), _)) => write_msg(&mut s, FILE_HELLO, hello)?,
+            None => write_msg(&mut s, FILE_HELLO, &token.to_le_bytes())?,
+        }
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        match read_msg(&mut s) {
-            Ok((FILE_HELLO, b)) if b.first() == Some(&0) => {}
+        let theirs = match read_msg(&mut s) {
+            Ok((FILE_HELLO, b)) if b.first() == Some(&0) => crate::secure::FileNonce::read(&b[1..]),
             Ok((FILE_HELLO, b)) if b.first() == Some(&2) => bail!("这个被控端（命令行版）不支持文件传输"),
             Ok((FILE_HELLO, _)) => bail!("被控端拒绝了文件连接（会话已结束？）"),
             _ => bail!("被控端版本较旧，不支持文件传输，请更新它"),
-        }
+        };
         s.set_read_timeout(None)?;
-        Ok(Self::start(s, dest, ev)?)
+        let ends = match (sealed, theirs) {
+            (None, _) => ends(s, None)?,
+            (Some(((_, mine), k)), Some(theirs)) => ends(s, Some(k.files(&mine, &theirs, crate::secure::Side::Viewer)))?,
+            (Some(_), None) => bail!("被控端没有加密文件连接"),
+        };
+        Ok(Self::start(ends, dest.into(), ev)?)
     }
 
     /// Host side: reads the FILE_HELLO body (the first message, already read by the caller's
@@ -672,10 +729,26 @@ impl FileLink {
     }
 
     /// Host side, once the token checked out: replies to FILE_HELLO and starts the link.
-    pub fn accept(mut s: TcpStream, dest: DestFn, ev: EventFn) -> anyhow::Result<FileLink> {
+    pub fn accept(mut s: TcpStream, dest: impl Into<Dest>, ev: EventFn) -> anyhow::Result<FileLink> {
         let _ = s.set_nodelay(true);
         write_msg(&mut s, FILE_HELLO, &[0])?;
-        Ok(Self::start(s, dest, ev)?)
+        Ok(Self::start(plain_ends(s)?, dest.into(), ev)?)
+    }
+
+    /// The same for an encrypted session; `viewer`: from `Keys::check_file_hello`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn accept_sealed(
+        mut s: TcpStream,
+        keys: &crate::secure::Keys,
+        viewer: &crate::secure::FileNonce,
+        dest: impl Into<Dest>,
+        ev: EventFn,
+    ) -> anyhow::Result<FileLink> {
+        let _ = s.set_nodelay(true);
+        let mine = crate::secure::FileNonce::new();
+        write_msg(&mut s, FILE_HELLO, &[&[0][..], &mine.0].concat())?;
+        let keys = keys.files(viewer, &mine, crate::secure::Side::Host);
+        Ok(Self::start(ends(s, Some(keys))?, dest.into(), ev)?)
     }
 
     /// Host side: the token did not match the current session.
@@ -684,7 +757,7 @@ impl FileLink {
         let _ = s.shutdown(Shutdown::Both);
     }
 
-    fn start(s: TcpStream, dest: DestFn, ev: EventFn) -> io::Result<FileLink> {
+    fn start((out, rd): (MsgOut, MsgIn), dest: Dest, ev: EventFn) -> io::Result<FileLink> {
         // A copied picture moves like a file, but as part of copy-paste: nothing to show for it.
         let ev: EventFn = Arc::new(move |e: FileEvent| {
             if !e.is_clip_image() {
@@ -693,10 +766,10 @@ impl FileLink {
         });
         // Both ends send (files go both ways), so both cap what is on its way.
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = socket2::SockRef::from(&s).set_send_buffer_size(FILE_SNDBUF);
-        let (rd, sock) = (s.try_clone()?, s.try_clone()?);
+        let _ = socket2::SockRef::from(out.sock()).set_send_buffer_size(FILE_SNDBUF);
+        let sock = out.sock().try_clone()?;
         let inner = Arc::new(Inner {
-            w: Mutex::new(s),
+            w: Mutex::new(out),
             sock,
             out: Mutex::new(Outbox { jobs: VecDeque::new(), next_id: 0, open: true }),
             out_cv: Condvar::new(),
@@ -1275,7 +1348,7 @@ struct Incoming {
     done: u64,
     purpose: Purpose,
     started: Instant,
-    dest: PathBuf,
+    dest: Place,
     /// Top-level name from the peer -> path it is saved under.
     tops: HashMap<String, PathBuf>,
     /// Top-level items created for this batch (removed if it does not complete).
@@ -1288,16 +1361,41 @@ struct Incoming {
 }
 
 impl Incoming {
+    fn new(id: u32, label: String, total: u64, purpose: Purpose, dest: Place) -> Incoming {
+        let now = Instant::now();
+        Incoming {
+            id,
+            label,
+            total,
+            done: 0,
+            purpose,
+            started: now,
+            dest,
+            tops: HashMap::new(),
+            items: Vec::new(),
+            cur: None,
+            stopped: false,
+            meter: Meter::new(now_us()),
+            last: now,
+        }
+    }
+
     fn drop_partial(&mut self) {
         if let Some(c) = self.cur.take() {
             drop(c.f);
-            let _ = fs::remove_file(c.tmp);
+            if let Ok(_access) = (self.dest.access)() {
+                let _ = fs::remove_file(c.tmp);
+            }
         }
     }
 
     /// Takes away everything this batch created.
     fn discard(&mut self) {
         self.drop_partial();
+        if self.items.is_empty() {
+            return;
+        }
+        let Ok(_access) = (self.dest.access)() else { return };
         for p in self.items.drain(..) {
             match fs::symlink_metadata(&p) {
                 Ok(md) if md.is_dir() => {
@@ -1314,11 +1412,13 @@ impl Incoming {
     fn begin(&mut self, kind: u8, size: u64, path: &str) -> Result<(), String> {
         let comps = sanitize(path);
         let Some(top) = comps.first() else { return Err(format!("无效的文件名「{path}」")) };
+        let _access = (self.dest.access)()?;
+        let dest = &self.dest.dir;
         let base = match self.tops.get(top) {
             Some(p) => p.clone(),
             None => {
-                fs::create_dir_all(&self.dest).map_err(|e| format!("无法创建「{}」：{}", self.dest.display(), io_why(&e)))?;
-                let p = unique(&self.dest, top);
+                fs::create_dir_all(dest).map_err(|e| format!("无法创建「{}」：{}", dest.display(), io_why(&e)))?;
+                let p = unique(dest, top);
                 self.tops.insert(top.clone(), p.clone());
                 self.items.push(p.clone());
                 p
@@ -1351,12 +1451,13 @@ impl Incoming {
 
     fn end_file(&mut self) -> Result<(), String> {
         let Some(c) = self.cur.take() else { return Ok(()) };
+        let _access = (self.dest.access)()?;
         if c.got != c.expect {
             let _ = fs::remove_file(&c.tmp);
             return Err(format!("「{}」没有收完整（{} / {}）", c.rel, size(c.got), size(c.expect)));
         }
         drop(c.f);
-        let target = if c.full.exists() { unique(c.full.parent().unwrap_or(&self.dest), &file_name(&c.full)) } else { c.full };
+        let target = if c.full.exists() { unique(c.full.parent().unwrap_or(&self.dest.dir), &file_name(&c.full)) } else { c.full };
         fs::rename(&c.tmp, &target).map_err(|e| format!("无法保存「{}」：{}", target.display(), io_why(&e)))
     }
 
@@ -1384,12 +1485,13 @@ struct StreamIn {
 }
 
 /// The fresh folder a staged batch goes into, under `root`.
-fn stage_dir(link: &Inner, root: &Path) -> PathBuf {
+fn stage_dir(link: &Inner, root: Place) -> Place {
     static STAGE_SEQ: AtomicU32 = AtomicU32::new(0);
     let seq = STAGE_SEQ.fetch_add(1, Relaxed);
-    let d = unique(root, &format!("{:x}-{seq}", crate::net::now_us()));
-    link.staged.lock().unwrap().push(d.clone());
-    d
+    let dir = unique(&root.dir, &format!("{:x}-{seq}", crate::net::now_us()));
+    let place = Place { dir, ..root };
+    link.staged.lock().unwrap().push(place.clone());
+    place
 }
 
 /// A Fetch batch ended: whoever waits for it hears how.
@@ -1401,11 +1503,11 @@ fn fetched(link: &Inner, purpose: Purpose, r: Result<Vec<PathBuf>, String>) {
     }
 }
 
-fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
+fn recv_loop(link: &Arc<Inner>, mut rd: MsgIn, dest: Dest, ev: EventFn) {
     let mut inc: Option<Incoming> = None;
     let mut stream: Option<StreamIn> = None;
     let why = loop {
-        let (ty, body) = match read_msg(&mut rd) {
+        let (ty, body) = match rd.recv() {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break "closed by the other side".into(),
             Err(e) => break e.to_string(),
@@ -1459,26 +1561,11 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     }
                 }
                 link.receiving.store(id, Relaxed);
-                let root = dest(purpose);
-                let dest = if purpose.staged() { stage_dir(link, &root) } else { root };
-                let now = Instant::now();
-                let mut b = Incoming {
-                    id,
-                    label: label.clone(),
-                    total,
-                    done: 0,
-                    purpose,
-                    started: now,
-                    tops: HashMap::new(),
-                    items: Vec::new(),
-                    cur: None,
-                    stopped: false,
-                    meter: Meter::new(now_us()),
-                    last: now,
-                    dest,
-                };
+                let root = dest.0(purpose);
+                let dest = if purpose.staged() { stage_dir(link, root) } else { root };
+                let mut b = Incoming::new(id, label.clone(), total, purpose, dest);
                 ev(FileEvent::Progress { dir: Dir::Recv, id, label, done: 0, total, bytes_per_s: 0.0, queued: 0, purpose });
-                if let Some(why) = space_problem(&b.dest, total) {
+                if let Some(why) = space_problem(&b.dest.dir, total) {
                     fetched(link, purpose, Err(why.clone()));
                     b.fail(link, &ev, why);
                 }
@@ -1669,10 +1756,12 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
     link.shut();
     link.fail_wants();
     link.receiving.store(0, Relaxed);
-    let _ = rd.shutdown(Shutdown::Both);
+    rd.shutdown(Shutdown::Both);
     // Staged files go with the link (the session): they were only there to be pasted.
     for d in link.staged.lock().unwrap().drain(..) {
-        let _ = fs::remove_dir_all(d);
+        if let Ok(_access) = (d.access)() {
+            let _ = fs::remove_dir_all(d.dir);
+        }
     }
     ev(FileEvent::Closed(why));
 }
@@ -3196,6 +3285,40 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// The system host writes as the signed-in user: every file operation happens under the access.
+    #[test]
+    fn a_batch_is_written_with_the_access_of_its_place() {
+        thread_local!(static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        struct Held;
+        impl Drop for Held {
+            fn drop(&mut self) {
+                HELD.set(false);
+            }
+        }
+        let d = tmpdir("access");
+        let to = d.join("in");
+        let taken = Arc::new(AtomicU32::new(0));
+        let run = |allowed: bool| {
+            let (to, taken) = (to.clone(), taken.clone());
+            let access: AccessFn = Arc::new(move || {
+                assert!(!HELD.replace(true), "taken twice");
+                taken.fetch_add(1, Relaxed);
+                let held = Held;
+                if allowed { Ok(Box::new(held)) } else { Err("不行".into()) }
+            });
+            let mut b = Incoming::new(1, "a".into(), 3, Purpose::Save, Place { dir: to, access });
+            b.begin(0, 3, "a.txt").and_then(|()| b.data(b"abc")).and_then(|()| b.end_file()).map(|()| b)
+        };
+        assert_eq!(run(false).err().as_deref(), Some("不行"));
+        assert!(!to.exists());
+        let mut b = run(true).unwrap();
+        assert_eq!(fs::read(to.join("a.txt")).unwrap(), b"abc");
+        let before = taken.load(Relaxed);
+        b.discard();
+        assert!(!to.join("a.txt").exists() && taken.load(Relaxed) > before);
+        let _ = fs::remove_dir_all(d);
     }
 
     /// A paste goes into a fresh staged folder under its own name and is pasted there; the same

@@ -20,7 +20,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -62,6 +64,10 @@ import com.uulan.app.core.MainUiState
 import com.uulan.app.core.SessionEngine
 import com.uulan.app.core.UulanNative
 import com.uulan.app.input.DisplaySwitcher
+import com.uulan.app.input.HeldModifiers
+import com.uulan.app.input.PcKeyBlock
+import com.uulan.app.input.PcKeyboard
+import com.uulan.app.model.KeyboardTab
 import com.uulan.app.model.ToolbarHiding
 import com.uulan.app.model.TouchMode
 import kotlinx.coroutines.delay
@@ -95,6 +101,8 @@ private class SessionLayout(
     /** With the part of it under the camera. */
     val railWidth = RailWidth + cutoutRight
     val railHeight = RailHeight + homeStrip
+    /** Free below a keyboard drawn here. */
+    val keysBottom = if (wide) 3.dp else homeStrip
     val panelWidth = minOf(340.dp, maxOf(300.dp, width * 0.36f), width - railWidth)
     val panelHeight = minOf(height * 0.58f, 560.dp)
 
@@ -105,6 +113,18 @@ private class SessionLayout(
         dockOpen -> dockHeight
         wide || !railShown -> 0.dp
         else -> railHeight + if (panelOpen) panelHeight else 0.dp
+    }
+
+    /** 电脑键盘 in the shape that fits, and how high its rows are: the keys are then about as large as
+     *  a phone's own, and some of the picture is left. */
+    fun pcKeys(keyboard: PcKeyboard): PcKeyBlock = if (width >= 600.dp) keyboard.wide else keyboard.tall
+    fun pcRowHeight(keyboard: PcKeyboard): Dp {
+        val keys = pcKeys(keyboard)
+        return if (keys === keyboard.wide) {
+            (height * 0.5f / keys.rows.size).coerceIn(34.dp, 52.dp)
+        } else {
+            (height * 0.42f / keys.rows.size).coerceIn(28.dp, 46.dp)
+        }
     }
 
     /** The black beside the picture on the left. */
@@ -155,7 +175,8 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var surface by remember { mutableStateOf<SessionSurfaceView?>(null) }
-    val modifiers = remember(engine) { HeldModifiers(engine) }
+    val modifiers = remember(engine) { HeldModifiers(engine::sendKey, SystemClock::uptimeMillis) }
+    val pcKeyboard = remember(session.info.hostOs) { PcKeyboard.fromJson(UulanNative.pcKeyboard(session.info.hostOs)) }
     // When back last opened the controls: another back within BACK_AGAIN_MS disconnects.
     var backOpenedAt by remember { mutableLongStateOf(0L) }
 
@@ -187,7 +208,11 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
         panelOpen = false
         dockTab = tab
         surface?.showSoftKeyboard(tab == KeyboardTab.Ime)
-        Unit
+        if (prefs.keyboardTab != tab) engine.updateMobilePrefs { it.copy(keyboardTab = tab) }
+    }
+    val sendCombo = { codes: List<Int> ->
+        modifiers.release()
+        engine.sendCombo(codes)
     }
     val closeDock = {
         dockTab = null
@@ -305,6 +330,18 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
                     coveredBottomPx = with(density) { l.coveredBottom.roundToPx() },
                     coveredRightPx = with(density) { l.coveredRight.roundToPx() },
                 )
+                view.showPcKeyboard(
+                    block = if (l.dockOpen && dockTab == KeyboardTab.Pc) l.pcKeys(pcKeyboard) else null,
+                    place = with(density) {
+                        PcKeyboardPlace(
+                            rowHeight = l.pcRowHeight(pcKeyboard).roundToPx(),
+                            left = maxOf(l.cutoutLeft, 6.dp).roundToPx(),
+                            right = maxOf(l.cutoutRight, 6.dp).roundToPx(),
+                            bottom = l.keysBottom.roundToPx(),
+                        )
+                    },
+                    keys = modifiers,
+                )
             },
         )
         if (smallWindow) return@BoxWithConstraints
@@ -419,12 +456,12 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
                     RailButton(SessionIcons.Sliders, "操作", active = panelOpen, onClick = use {
                         if (panelOpen) closePanel() else openPanel()
                     }),
-                    RailButton(SessionIcons.Keyboard, "键盘", enabled = works, onClick = use { openDock(KeyboardTab.Ime) }),
+                    RailButton(SessionIcons.Keyboard, "键盘", enabled = works, onClick = use { openDock(prefs.keyboardTab) }),
                     RailButton(SessionIcons.Desktop, "显示桌面", enabled = works, onClick = use {
-                        modifiers.combo(DisplaySwitcher.showDesktopCombo(session.info.hostOs))
+                        sendCombo(DisplaySwitcher.showDesktopCombo(session.info.hostOs))
                     }),
                     RailButton(SessionIcons.Windows, "展示所有窗口", enabled = works, onClick = use {
-                        modifiers.combo(DisplaySwitcher.allWindowsCombo(session.info.hostOs))
+                        sendCombo(DisplaySwitcher.allWindowsCombo(session.info.hostOs))
                     }),
                 ),
                 info = session.info,
@@ -446,30 +483,38 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
         // ---- The keyboard ----
 
         dockTab?.let { tab ->
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .onSizeChanged { dockHeightPx = it.height }
-                    .background(PanelStyle.Ground)
-                    .pointerInput(Unit) {},
-            ) {
-                KeyboardDock(
-                    hostOs = session.info.hostOs,
-                    combos = session.combos,
-                    tab = tab,
-                    modifiers = modifiers,
-                    upright = !l.wide,
-                    shortcutsHeight = if (l.wide) l.height * 0.46f else minOf(320.dp, l.height * 0.38f),
-                    onTab = openDock,
-                    onKeyTouched = { tick() },
-                    onClose = closeDock,
-                    modifier = Modifier.padding(
-                        start = l.cutoutLeft,
-                        end = l.cutoutRight,
-                        bottom = if (imePx > 0) with(density) { imePx.toDp() } else if (l.wide) 0.dp else l.homeStrip,
-                    ),
-                )
+            val ime = with(density) { imePx.toDp() }
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { dockHeightPx = it.height }) {
+                Box(Modifier.fillMaxWidth().background(PanelStyle.Ground).pointerInput(Unit) {}) {
+                    KeyboardDock(
+                        hostOs = session.info.hostOs,
+                        combos = session.combos,
+                        onCombo = { sendCombo(it.scancodes) },
+                        pcStrip = pcKeyboard.strip,
+                        tab = tab,
+                        modifiers = modifiers,
+                        upright = !l.wide,
+                        shortcutsHeight = if (l.wide) l.height * 0.46f else minOf(320.dp, l.height * 0.38f),
+                        onTab = openDock,
+                        onKeyTouched = { tick() },
+                        onClose = closeDock,
+                        modifier = Modifier.padding(
+                            start = l.cutoutLeft,
+                            end = l.cutoutRight,
+                            bottom = when {
+                                tab == KeyboardTab.Pc -> 0.dp
+                                imePx > 0 -> ime
+                                l.wide -> 0.dp
+                                else -> l.homeStrip
+                            },
+                        ),
+                    )
+                }
+                // 电脑键盘's keys are views of the picture's (PcKeyboardView): touches here go to them.
+                if (tab == KeyboardTab.Pc) {
+                    val keys = l.pcRowHeight(pcKeyboard) * l.pcKeys(pcKeyboard).rows.size + l.keysBottom
+                    Spacer(Modifier.fillMaxWidth().height(maxOf(keys, ime)))
+                }
             }
         }
     }

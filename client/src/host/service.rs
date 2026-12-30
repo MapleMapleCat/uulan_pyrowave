@@ -222,13 +222,18 @@ fn stop_service(svc: &Sc) {
     }
 }
 
-/// SYSTEM and Administrators only (the cached settings hold the host password).
-fn protect(dir: &Path) {
+/// Runs one of Windows' own tools. By its full path: by its name, one of that name lying next to
+/// this program would run instead, with this program's rights.
+fn system_tool(name: &str, args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) {
     use std::os::windows::process::CommandExt;
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("icacls")
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/q"])
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return;
+    }
+    let _ = std::process::Command::new(PathBuf::from(String::from_utf16_lossy(&buf[..n])).join(name))
+        .args(args)
         .creation_flags(CREATE_NO_WINDOW.0)
         // Not into the setup program's details list: its text is in the OEM code page.
         .stdout(std::process::Stdio::null())
@@ -236,20 +241,22 @@ fn protect(dir: &Path) {
         .status();
 }
 
+/// SYSTEM and Administrators only (the cached settings hold the host password). Everybody may make
+/// folders in %ProgramData%: whoever made this one before doesn't keep any right to it.
+fn protect(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let icacls = |args: &[&str]| system_tool("icacls.exe", std::iter::once(dir.as_os_str()).chain(args.iter().map(|a| a.as_ref())));
+    icacls(&["/setowner", "*S-1-5-32-544", "/t", "/c", "/l", "/q"]);
+    icacls(&["/reset", "/t", "/c", "/l", "/q"]);
+    icacls(&["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/q"]);
+}
+
 const FIREWALL_RULE: &str = "uulan 被控服务";
 
 /// A process in the background gets no firewall prompt: allow the installed exe in (private and
 /// domain networks, like the prompt's default; not public ones).
 fn firewall(add: bool) {
-    use std::os::windows::process::CommandExt;
-    let netsh = |args: Vec<String>| {
-        let _ = std::process::Command::new("netsh")
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    };
+    let netsh = |args: Vec<String>| system_tool("netsh.exe", args);
     let base = |verb: &str| vec!["advfirewall".into(), "firewall".into(), verb.into(), "rule".into(), format!("name={FIREWALL_RULE}")];
     netsh(base("delete"));
     if add {
@@ -601,6 +608,10 @@ unsafe fn spawn_system_host(sid: u32) -> Result<HANDLE> {
 /// The signed-in user at the console (None at the sign-in screen).
 pub struct UserToken(pub HANDLE);
 
+// (A handle of the process, for any of its threads.)
+unsafe impl Send for UserToken {}
+unsafe impl Sync for UserToken {}
+
 impl Drop for UserToken {
     fn drop(&mut self) {
         unsafe {
@@ -613,11 +624,12 @@ impl UserToken {
     /// This thread acts as that user (files, folders) until the result is dropped.
     pub fn impersonate(&self) -> windows::core::Result<Impersonating> {
         unsafe { windows::Win32::Security::ImpersonateLoggedOnUser(self.0) }?;
-        Ok(Impersonating)
+        Ok(Impersonating(std::marker::PhantomData))
     }
 }
 
-pub struct Impersonating;
+/// Of this thread, so not to be sent to another.
+pub struct Impersonating(std::marker::PhantomData<*const ()>);
 
 impl Drop for Impersonating {
     fn drop(&mut self) {
@@ -640,11 +652,18 @@ pub fn user_token() -> Option<UserToken> {
 }
 
 /// %APPDATA%\uulan of the console user: their config.json, and where the app and the system
-/// host talk.
-pub fn user_data_dir() -> Option<PathBuf> {
+/// host talk. For `f` this thread is that user: as SYSTEM, a link they put there would lead it to
+/// any file of the computer.
+fn in_user_data_dir<T>(f: impl FnOnce(&Path) -> T) -> Option<T> {
+    let t = user_token()?;
+    let dir = data_dir_of(&t)?;
+    let _user = t.impersonate().ok()?;
+    Some(f(&dir))
+}
+
+fn data_dir_of(t: &UserToken) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT};
-    let t = user_token()?;
     unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, t.0).ok()?;
         let s = p.to_string().ok();
@@ -793,7 +812,7 @@ fn cache_path() -> PathBuf {
 
 /// The console user's config.json.
 pub(crate) fn user_config() -> Option<Config> {
-    let b = std::fs::read(user_data_dir()?.join("config.json")).ok()?;
+    let b = in_user_data_dir(|dir| std::fs::read(dir.join("config.json")))?.ok()?;
     serde_json::from_slice(&b).ok()
 }
 
@@ -802,7 +821,7 @@ fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
     let user = user_config().map(|c| c.host);
     match user {
         Some(h) => {
-            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled || c.web != h.web);
+            let changed = cached.as_ref() != Some(&h);
             if changed {
                 if let Ok(b) = serde_json::to_vec(&h) {
                     let _ = std::fs::write(cache_path(), b);
@@ -911,9 +930,12 @@ pub fn run_system_host() -> Result<()> {
         if let Err(e) = server.set_web(c.web && effective(c), &data_dir()) {
             log(format!("web: {e:#}"));
         }
+        if let Err(e) = server.set_p2p(c.found_by().filter(|_| effective(c)).as_ref()) {
+            log(format!("p2p: {e:#}"));
+        }
     };
     web(&cfg);
-    let mut signed_in = user_data_dir().is_some();
+    let mut signed_in = user_token().is_some();
     // Someone already signed in when this host starts (the service restarted, an update): as if
     // they had just signed in.
     let mut grace_until = signed_in.then(|| Instant::now() + APP_GRACE);
@@ -935,14 +957,14 @@ pub fn run_system_host() -> Result<()> {
         if effective(&c) != effective(&cfg) {
             server.set_enabled(effective(&c));
         }
-        if (c.web, effective(&c)) != (cfg.web, effective(&cfg)) {
+        if (c.web, c.found_by(), effective(&c)) != (cfg.web, cfg.found_by(), effective(&cfg)) {
             web(&c);
         }
         cfg = c;
 
-        let dir = user_data_dir();
-        if dir.is_some() != signed_in {
-            signed_in = dir.is_some();
+        let user = user_token().is_some();
+        if user != signed_in {
+            signed_in = user;
             grace_until = signed_in.then(|| Instant::now() + APP_GRACE);
             app_seen = false;
         }
@@ -961,31 +983,38 @@ pub fn run_system_host() -> Result<()> {
             server.set_accepting(follows, super::reason::APP_NOT_RUNNING);
         }
 
-        if let Some(dir) = dir {
+        if !signed_in {
+            continue;
+        }
+        let now = peer.lock().unwrap().clone();
+        let st = serde_json::json!({
+            "peer": now.as_ref().map(|p| &p.text),
+            "second_screen": now.as_ref().and_then(|p| p.second_screen.as_ref()),
+            "enabled": effective(&cfg),
+            "pid": std::process::id(),
+            "time": crate::config::unix_now(),
+        });
+        let asked = in_user_data_dir(|dir| {
             let cmd = dir.join("service-cmd");
-            if let Ok(s) = std::fs::read_to_string(&cmd) {
+            let asked = std::fs::read_to_string(&cmd).ok();
+            if asked.is_some() {
                 let _ = std::fs::remove_file(&cmd);
-                match s.trim().split_once(' ') {
-                    None if s.trim() == "disconnect" => server.disconnect(),
-                    Some(("second-screen", side)) => {
-                        if let Some(side) = side.parse().ok().and_then(Side::from_code) {
-                            server.move_second_screen(side);
-                        }
-                    }
-                    _ => {}
-                }
             }
-            let now = peer.lock().unwrap().clone();
-            let st = serde_json::json!({
-                "peer": now.as_ref().map(|p| &p.text),
-                "second_screen": now.as_ref().and_then(|p| p.second_screen.as_ref()),
-                "enabled": effective(&cfg),
-                "pid": std::process::id(),
-                "time": crate::config::unix_now(),
-            });
             let tmp = dir.join("service-status.json.tmp");
             if std::fs::write(&tmp, st.to_string()).is_ok() {
                 let _ = std::fs::rename(&tmp, dir.join("service-status.json"));
+            }
+            asked
+        });
+        if let Some(s) = asked.flatten() {
+            match s.trim().split_once(' ') {
+                None if s.trim() == "disconnect" => server.disconnect(),
+                Some(("second-screen", side)) => {
+                    if let Some(side) = side.parse().ok().and_then(Side::from_code) {
+                        server.move_second_screen(side);
+                    }
+                }
+                _ => {}
             }
         }
     }

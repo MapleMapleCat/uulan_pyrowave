@@ -9,6 +9,8 @@ extern "C" {
     fn js_unix_ms() -> f64;
     #[link_name = "log"]
     fn js_log(text: *const u8, len: usize);
+    #[link_name = "random"]
+    fn js_random(at: *mut u8, len: usize);
 }
 
 /// `performance.now()`: monotonic since the page (or its worker) started.
@@ -18,6 +20,11 @@ pub fn now_us() -> u64 {
 
 pub fn unix_ms() -> u64 {
     unsafe { js_unix_ms() as u64 }
+}
+
+/// `crypto.getRandomValues()`.
+pub fn random(b: &mut [u8]) {
+    unsafe { js_random(b.as_mut_ptr(), b.len()) }
 }
 
 pub fn log(text: &str) {

@@ -14,6 +14,7 @@ import android.graphics.RectF
 import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -32,7 +33,9 @@ import android.widget.FrameLayout
 import com.uulan.app.core.RemoteCursor
 import com.uulan.app.core.SessionEngine
 import com.uulan.app.core.UulanNative
+import com.uulan.app.input.HeldModifiers
 import com.uulan.app.input.Keys
+import com.uulan.app.input.PcKeyBlock
 import com.uulan.app.input.PictureLayout
 import com.uulan.app.input.PictureRequest
 import com.uulan.app.input.TouchGestureStateMachine
@@ -60,6 +63,7 @@ class SessionSurfaceView(
         MouseButtonView(context, it, ::pressOnScreenButton, ::slideOnScreenButton)
     }
     private val mouseWheel = MouseWheelView(context) { sink.scroll(0, it) }
+    private val pcKeyboard = PcKeyboardView(context)
 
     private var boundDecoder: VideoDecoder? = null
     private var renderer: Renderer? = null
@@ -163,6 +167,7 @@ class SessionSurfaceView(
         val button = (BUTTON_DP * density).roundToInt()
         for (v in mouseButtons) addView(v, LayoutParams(button, button))
         addView(mouseWheel, LayoutParams((WHEEL_WIDTH_DP * density).roundToInt(), (WHEEL_HEIGHT_DP * density).roundToInt()))
+        addView(pcKeyboard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         isFocusable = true
         isFocusableInTouchMode = true
 
@@ -252,6 +257,7 @@ class SessionSurfaceView(
             v.visibility = if (showMouseButtons) VISIBLE else GONE
         }
         mouseWheel.visibility = if (showMouseButtons) VISIBLE else GONE
+        pcKeyboard.haptic = haptic
         this.cursorInVideo = cursorInVideo
         this.hostIsMac = hostIsMac
         this.swapCtrlCmd = swapCtrlCmd
@@ -275,6 +281,12 @@ class SessionSurfaceView(
             placeMouseButtons()
         }
         overlay.invalidate()
+    }
+
+    /** 电脑键盘 along the bottom (null [block]: not now), its modifiers being [keys]'. */
+    fun showPcKeyboard(block: PcKeyBlock?, place: PcKeyboardPlace, keys: HeldModifiers) {
+        pcKeyboard.keys = keys
+        pcKeyboard.show(block, place, keys.held)
     }
 
     fun updateRemoteCursor(cursor: RemoteCursor) {
@@ -474,8 +486,10 @@ class SessionSurfaceView(
 
     // ---- Touch & external mouse handling ----
 
-    /** A real mouse is this view's; fingers go to the picture (the overlay) or an on-screen button. */
-    override fun onInterceptTouchEvent(event: MotionEvent): Boolean = fromMouse(event)
+    /** A real mouse is this view's, but on 电脑键盘; fingers go to the picture (the overlay), an
+     *  on-screen button or key. */
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+        fromMouse(event) && !(pcKeyboard.visibility == VISIBLE && event.y >= pcKeyboard.top)
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (handsOff(event)) return true

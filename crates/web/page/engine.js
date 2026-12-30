@@ -4,12 +4,15 @@
 
 import { Painter, decoders, tryOut } from './video.js';
 import { Saver, tidy } from './save.js';
+import { PART } from './far.js';
 
 const TICK_MS = 4;
 /** WebTransport has to be up by then, else WebSockets it is. */
 const QUIC_MS = 2500;
 /** Bytes that may wait in a WebSocket before more of a file is read. */
 const WAITING = 1 << 20;
+/** The same far away, where little of it is on its way at once. */
+const WAITING_FAR = 128 << 10;
 const STREAM = { control: 1, files: 2, packets: 3 };
 
 const utf8 = new TextEncoder(), text = new TextDecoder();
@@ -52,6 +55,7 @@ function call(f) {
 const imports = {
   now_ms: () => performance.now(),
   unix_ms: () => Date.now(),
+  random: (at, len) => crypto.getRandomValues(bytes(at, len)),
   log: (at, len) => console.log(text.decode(bytes(at, len))),
   packet: (at, len) => link?.packet(bytes(at, len)),
   control: (at, len) => link?.control.write(bytes(at, len).slice()),
@@ -322,6 +326,111 @@ class Link {
   }
 }
 
+/** The same to a computer far away: over WebRTC, which workers don't have. main.js opens the channels
+ * (far.js), the worker has them from then on. */
+class FarLink {
+  constructor() {
+    this.over = false;
+    this.control = new Pipe((b) => call(() => core.control(put(b))), (how) => this.lost(how));
+    this.files = null;
+    this.pipes = new Map();
+    this.how = null;
+    this.join(this.control);
+  }
+
+  join(pipe) {
+    const n = ++asked;
+    this.pipes.set(n, pipe);
+    post({ event: 'channel', n });
+  }
+
+  /** main.js has one; `packets`: with a new way. */
+  opened({ n, channel, packets, port }) {
+    if (packets || port?.packets) farPackets = channels(packets, port?.packets, (b) => {
+      if (link instanceof FarLink) {
+        core.packet_in(put(b));
+        later();
+      }
+    });
+    const pipe = this.pipes.get(n);
+    this.pipes.delete(n);
+    if (!pipe) return void channel?.close();
+    if (!this.how) post({ event: 'way', how: (this.how = '外网直连') });
+    const c = channels(channel, port?.channel, (b) => !pipe.over && pipe.onBytes(b), () => pipe.end(false, 'closed'));
+    c.ready.then(() => {
+      const send = (b) => {
+        for (let i = 0; i < b.length; i += PART) c.send(b.slice(i, i + PART));
+      };
+      const room = async () => {
+        while (c.waiting() > WAITING_FAR && !pipe.over) await new Promise((r) => setTimeout(r, 5));
+      };
+      pipe.opened(send, () => c.close(), room);
+    });
+  }
+
+  packet(p) {
+    // (What can't be sent now is as good as lost: better than late.)
+    if (farPackets && farPackets.waiting() < 64 << 10) farPackets.send(p.slice());
+  }
+
+  openFiles() {
+    this.files?.end(true);
+    this.files = new Pipe((b) => call(() => core.files_received(put(b))), () => call(() => core.files_lost()));
+    this.join(this.files);
+  }
+
+  /** `why`: for the user, if no way was found. */
+  lost(how, why) {
+    if (this.over) return;
+    this.close();
+    if (link !== this) return;
+    if (why) call(() => core.control_refused(put(utf8.encode(why))));
+    else call(() => core.control_lost(how !== 'closed'));
+  }
+
+  close() {
+    this.over = true;
+    this.control.end(true);
+    this.files?.end(true);
+  }
+}
+let asked = 0;
+let farPackets = null;
+
+/** An RTCDataChannel, or the port through which main.js passes one on where they can't be moved. */
+function channels(channel, port, heard, closed) {
+  if (channel) {
+    channel.binaryType = 'arraybuffer';
+    channel.onmessage = ({ data }) => heard(new Uint8Array(data));
+    if (closed) channel.onclose = closed;
+    return {
+      ready: channel.readyState === 'open' ? Promise.resolve() : new Promise((r) => (channel.onopen = r)),
+      send(b) {
+        if (channel.readyState === 'open') channel.send(b);
+      },
+      waiting: () => channel.bufferedAmount,
+      close: () => channel.close(),
+    };
+  }
+  let waiting = 0, opened;
+  const ready = new Promise((r) => (opened = r));
+  port.onmessage = ({ data }) => {
+    if (data instanceof ArrayBuffer) heard(new Uint8Array(data));
+    else if (data === 'open') opened();
+    else if (data === 'closed') closed?.();
+    else waiting -= data;
+  };
+  return {
+    ready,
+    send(b) {
+      waiting += b.length;
+      port.postMessage(b, [b.buffer]);
+    },
+    waiting: () => waiting,
+    close: () => port.postMessage('close'),
+  };
+}
+
 /** tunnel::push_packet */
 function framed(p) {
   const b = new Uint8Array(p.length + 2);
@@ -334,7 +443,7 @@ function framed(p) {
 function connect() {
   link?.close();
   painter.reset();
-  link = new Link();
+  link = target.far ? new FarLink() : new Link();
 }
 
 function hangUp() {
@@ -437,13 +546,25 @@ const ops = {
     setInterval(() => painter?.check(), 250);
   },
   start({ v }) {
-    target = v.here ? { host: '', port: 0 } : { host: v.host, port: v.port };
+    target = v.here ? { host: '', port: 0 } : { host: v.host, port: v.port, far: v.far };
     quic = !v.no_quic;
     page = v.page;
     can.mac = v.mac;
     call(() => core.start(putJson({ ...v, can })));
   },
   ask: ({ v }) => ask(v),
+  /** `relay::name`, for far.js. */
+  sign({ b, port }) {
+    put(b);
+    port.postMessage(bytes(core.relay_name(b.length), 96).slice());
+  },
+  channel(m) {
+    if (link instanceof FarLink) link.opened(m);
+    else m.channel?.close();
+  },
+  no_channel({ why }) {
+    if (link instanceof FarLink) link.lost('network', why);
+  },
   sound({ port }) {
     sound = port;
     sound.onmessage = ({ data }) => call(() => core.ask_for_sound(put(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))));

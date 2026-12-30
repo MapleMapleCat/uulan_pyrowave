@@ -1,6 +1,6 @@
 [package]
 name = "uulan-core"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
@@ -17,14 +17,38 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 moxcms = { version = "0.8", optional = true }
 png = { version = "0.18", optional = true }
 
+# Encrypted sessions (secure): the password exchange.
+spake2 = { version = "0.4", default-features = false }
+rand_core = { version = "0.6", default-features = false }
+
 [features]
 # Pictures 微信输入法 made files are recognised in any encoding, and a picture's colour profile is
 # understood (srgb).
 pictures = ["dep:image", "dep:moxcms", "dep:png"]
+# 外网直连, as the viewer (the host has it in uulan-host-core).
+p2p = ["dep:uulan-p2p"]
 
 # (A browser has no sockets, and socket2 doesn't build there.)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 socket2 = "0.5"
+# Encrypted sessions: AES-GCM and the keys for it.
+ring = "0.17"
+# Sound for far viewers (opus).
+opus-pure = "0.2.7"
+uulan-p2p = { path = "../p2p", optional = true }
+
+# The same in a browser (crypt).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+hkdf = { version = "0.12", default-features = false }
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+hkdf = { version = "0.12", default-features = false }
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -39,5 +63,6 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ]

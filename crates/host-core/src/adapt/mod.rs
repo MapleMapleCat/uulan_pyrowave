@@ -1,11 +1,15 @@
 //! Stream adaptation, written once for every host: every 500 ms the session hands in what the
 //! platform measured (capture, encode, send) and the viewer's reports; once a second this decides
 //! the UDP pacing rate, the frame rate and bitrate, and the resolution step on a congested link.
-//! Only a link that is clearly full is acted on at once (AdaptiveController::on_report).
+//! Only a link that is clearly full is acted on at once (AdaptiveController::on_report). With a
+//! viewer far away [`far`] decides about the network instead.
 
 pub mod controller;
+pub mod far;
 pub mod pace;
+pub mod plan;
 
+use far::{Distance, FarLink, Report, Train};
 pub use controller::{AdaptiveController, OneSecMetrics, RateChange};
 pub use pace::PaceController;
 
@@ -28,6 +32,14 @@ pub struct HostInterval {
     pub send_errors: u32,
     /// Region updates were what went out (`stream::RegionRates::active`).
     pub regions: bool,
+    /// Bytes of video, of repair packets for it, and of what was sent again.
+    pub sent_bytes: u64,
+    pub repair_bytes: u64,
+    pub resent_bytes: u64,
+    /// The viewer takes repair packets: how many each frame gets on top of what the loss calls for.
+    pub repairs: Option<f64>,
+    /// The viewer comes over the internet.
+    pub outside: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,14 +71,18 @@ impl CongestLadder {
         // Only once the bitrate has nothing left to give. Above that the cuts do the work, and what
         // calls for them may be no slow link at all: after a burst of loss the pacing goes down to
         // 100 Mbit/s, where 4K pictures wait for each other on a clean link.
-        let cut = kbps <= ctrl.starved_kbps() && kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
+        let cut = kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
+        // Far away the bitrate alone says it, for the size it has and for the next one up (with some
+        // to spare: it shouldn't go to and fro).
+        let short = ctrl.far_short(kbps, CONGEST_SCALES[self.level]).unwrap_or(ctrl.last_net_bad() && kbps <= ctrl.starved_kbps());
+        let bigger = ctrl.far_short(kbps * 4 / 5, CONGEST_SCALES[self.level.saturating_sub(1)]).unwrap_or(ctrl.last_net_bad());
         if active {
-            self.net_bad.push_back(ctrl.last_net_bad() && cut);
+            self.net_bad.push_back(short && cut);
             if self.net_bad.len() > 8 {
                 self.net_bad.pop_front();
             }
         }
-        if ctrl.last_net_bad() {
+        if bigger {
             self.clean_secs = self.clean_secs.saturating_sub(10);
         } else if active || m.client_fresh {
             self.clean_secs += 1;
@@ -91,11 +107,40 @@ impl CongestLadder {
     }
 }
 
+/// Repair packets for each packet of the picture, at this bitrate and frame rate, on a link with this
+/// round trip that loses `loss`; `extra`: for each frame, on top of that. Not what was sent lately: a still screen's pictures are one packet each and get one
+/// repair packet each, which says nothing about those that fill the link.
+fn repair_share(kbps: u32, fps: u32, loss: f64, rtt_us: u64, extra: f64) -> f64 {
+    let packets = kbps as f64 * 125.0 / fps.max(1) as f64 / uulan_core::proto::MAX_PAYLOAD as f64;
+    // (Pictures differ, and there are only whole packets.)
+    let share = |of: f64| {
+        let n = (packets * of).ceil().max(1.0) as usize;
+        let blocks = uulan_core::fec::blocks(n);
+        let k = n.div_ceil(blocks);
+        let rows = (uulan_core::fec::rows_for(k, loss, false, rtt_us) as f64 + extra).min(uulan_core::fec::most_rows(k, loss) as f64);
+        rows * blocks as f64 / (packets * of).max(1.0)
+    };
+    [0.6, 0.8, 1.0, 1.2, 1.4].map(share).iter().sum::<f64>() / 5.0
+}
+
 pub struct Adaptation {
     pub ctrl: AdaptiveController,
     pub pace: PaceController,
     congest: CongestLadder,
     telemetry: bool,
+    distance: Distance,
+    /// The bitrate before the viewer turned out to be far away, to go back to if it isn't.
+    near_kbps: u32,
+    far: Option<FarLink>,
+    /// The pacing for it.
+    far_mbps: u32,
+    /// Repair packets for each of video, and whether the viewer takes any.
+    repair_share: f64,
+    repairs: Option<f64>,
+    /// And packets sent again.
+    resent_share: f64,
+    /// What was sent in this tick and the last one (kbit/s).
+    sent_kbps: [f64; 2],
     accum: OneSecMetrics,
     enc_sum_us: u64,
     client_reports: usize,
@@ -109,11 +154,150 @@ impl Adaptation {
             pace,
             congest: CongestLadder::default(),
             telemetry,
+            distance: Distance::new(0),
+            near_kbps: 0,
+            far: None,
+            far_mbps: 0,
+            repair_share: 0.15,
+            resent_share: 0.0,
+            repairs: Some(0.0),
+            sent_kbps: [0.0; 2],
             accum: OneSecMetrics::default(),
             enc_sum_us: 0,
             client_reports: 0,
             ticks: 0,
         }
+    }
+
+    /// The round trip the connection began with.
+    pub fn first_rtt(&mut self, rtt_us: u64) {
+        self.distance = Distance::new(rtt_us);
+    }
+
+    /// The viewer is `rtt_us` away.
+    pub fn go_far(&mut self, rtt_us: u64, now_us: u64) {
+        self.near_kbps = self.ctrl.net_cap_kbps();
+        let most = (self.ctrl.ceiling_kbps() as f64 * 1.2) as u32;
+        let far = FarLink::new(most, rtt_us, now_us);
+        self.ctrl.go_far((far.kbps() as f64 / (1.0 + self.repair_share)) as u32);
+        self.far_mbps = far.pace_mbps(false);
+        self.far = Some(far);
+    }
+
+    /// The round trip and the loss (0..1) to a viewer far away.
+    pub fn far(&self) -> Option<(u64, f64)> {
+        self.far.as_ref().map(|f| (f.rtt_us().max(1), f.loss()))
+    }
+
+    /// Once after it began with far too much: what was sent till then is hardly there, and a picture of
+    /// the right size is there sooner than the rest of it.
+    pub fn starts_anew(&mut self) -> bool {
+        self.far.as_mut().is_some_and(|f| std::mem::take(&mut f.anew))
+    }
+
+    /// The bitrate for everything sent to it.
+    pub fn far_kbps(&self) -> u32 {
+        self.far.as_ref().map_or(0, |f| f.kbps())
+    }
+
+    /// Repair packets beyond what the loss calls for (`FarLink::pad`), and whether the link is full.
+    pub fn pad(&self) -> (f64, bool) {
+        self.far.as_ref().map_or((0.0, false), |f| (f.pad(), f.full()))
+    }
+
+    /// The bitrate the link has for the video, and with it the frame rate.
+    fn far_rates(&mut self, now_us: u64) -> Option<RateChange> {
+        let far = self.far.as_ref()?;
+        let video = |repair_share: f64| (far.kbps() as f64 / (1.0 + repair_share + self.resent_share)) as u32;
+        if let Some(extra) = self.repairs {
+            let kbps = video(self.repair_share);
+            let share = repair_share(kbps, self.ctrl.fps(), far.loss(), far.rtt_us(), extra);
+            self.repair_share += (share - self.repair_share) * 0.2;
+        }
+        self.ctrl.far_kbps(video(self.repair_share), far.held_down(), now_us)
+    }
+
+    pub fn pace_mbps(&self) -> u32 {
+        if self.far.is_some() { self.far_mbps } else { self.pace.mbps() }
+    }
+
+    /// The viewer's reports, for the distance and the bitrate over it.
+    fn far_reports(&mut self, h: &HostInterval, deltas: &[TelemetryDelta], now_us: u64) -> Vec<Action> {
+        let mut out = Vec::new();
+        // (Without what was sent again: the reports don't count that, so nobody knows how much of it arrived.)
+        self.sent_kbps = [self.sent_kbps[1], (h.sent_bytes + h.repair_bytes) as f64 * 8.0 / 500.0];
+        // (Hardly any on most links: the repair packets are enough. Not of a still screen's few bytes.)
+        if h.sent_bytes > 5_000 {
+            self.resent_share += ((h.resent_bytes as f64 / h.sent_bytes as f64).min(0.5) - self.resent_share) * 0.2;
+        }
+        self.repairs = h.repairs;
+        if h.repairs.is_none() {
+            self.repair_share = 0.0;
+        }
+        let was = self.pace_mbps();
+        for d in deltas {
+            match self.distance.on_report(d.raw.rtt_min_us as u64, self.far.is_some(), h.outside) {
+                Some(0) => {
+                    self.far = None;
+                    out.extend(self.ctrl.come_near(self.near_kbps, now_us).map(Action::Rate));
+                }
+                Some(rtt) => self.go_far(rtt, now_us),
+                None => {}
+            }
+            if let Some(far) = &mut self.far {
+                far.takes_repair(h.repairs.is_some());
+                far.on_report(
+                    &Report {
+                        rtt_min_us: d.raw.rtt_min_us as u64,
+                        rtt_p95_us: d.raw.rtt_p95_us as u64,
+                        expected: d.pkts_expected,
+                        missing: d.pkts_missing_orig,
+                        sent_kbps: self.sent_kbps.iter().sum::<f64>() as u32 / 2,
+                        now_kbps: self.sent_kbps[1] as u32,
+                    },
+                    now_us,
+                );
+                out.extend(self.far_rates(now_us).map(Action::Rate));
+            }
+        }
+        out.extend(self.ctrl.far_fps().map(Action::Rate));
+        self.far_pace(h.regions);
+        let new = self.pace_mbps();
+        if new != was {
+            out.push(Action::Pace { old: was, new });
+        }
+        out
+    }
+
+    fn far_pace(&mut self, regions: bool) {
+        if let Some(far) = &self.far {
+            let mbps = far.pace_mbps(regions);
+            if mbps.abs_diff(self.far_mbps) * 20 > self.far_mbps {
+                self.far_mbps = mbps;
+            }
+        }
+    }
+
+    /// Whether to send a train of packets now that shows what a far link carries: its number, and how
+    /// fast (kbit/s).
+    pub fn probe(&mut self, now_us: u64) -> Option<(u32, u32)> {
+        self.far.as_mut()?.probe(now_us)
+    }
+
+    /// How it arrived. `regions`: as in [`HostInterval`].
+    pub fn on_train(&mut self, t: &Train, regions: bool, now_us: u64) -> Vec<Action> {
+        let mut out = Vec::new();
+        let was = self.pace_mbps();
+        if let Some(far) = &mut self.far {
+            far.on_train(t, now_us);
+            out.extend(self.far_rates(now_us).map(Action::Rate));
+        }
+        self.far_pace(regions);
+        let new = self.pace_mbps();
+        if new != was {
+            out.push(Action::Pace { old: was, new });
+        }
+        out
     }
 
     pub fn congest_level(&self) -> usize {
@@ -161,6 +345,7 @@ impl Adaptation {
         }
         let mut out = Vec::new();
         if self.telemetry {
+            out = self.far_reports(h, deltas, now_us);
             for d in deltas {
                 let r = self.ctrl.on_report(d.raw.rtt_min_us as u64, d.pkts_expected, d.pkts_missing_orig, now_us);
                 out.extend(r.map(Action::Rate));
@@ -182,10 +367,9 @@ impl Adaptation {
         // Pacing first: loss on large frames usually means a slower hop dropping line-rate
         // bursts, which a gentler send rate fixes without lowering the picture quality.
         let old = self.pace.mbps();
-        if let Some(new) =
-            self.pace.tick(m.pkts_expected, m.pkts_missing_orig, m.pkts_expected_big, m.pkts_missing_big, m.client_fresh, now_us)
-        {
-            out.push(Action::Pace { old, new });
+        if self.far.is_none() {
+            let new = self.pace.tick(m.pkts_expected, m.pkts_missing_orig, m.pkts_expected_big, m.pkts_missing_big, m.client_fresh, now_us);
+            out.extend(new.map(|new| Action::Pace { old, new }));
         }
         m.pace_at_floor = self.pace.bitrate_may_cut(now_us);
         let kbps = self.ctrl.kbps();
@@ -253,6 +437,24 @@ mod tests {
         let (level, kbps) = congest.expect("resolution step");
         assert_eq!(level, 1);
         assert!(kbps <= a.ctrl.starved_kbps(), "{kbps}");
+    }
+
+    #[test]
+    fn far_away_the_picture_is_only_as_small_as_it_has_to_be() {
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 40_000, 0);
+        c.go_far(1_400);
+        c.far_kbps(1_400, true, 0);
+        let mut l = CongestLadder::default();
+        let m = OneSecMetrics { cap_frames: 30, enc_frames: 30, client_fresh: true, ..Default::default() };
+        let mut after = |kbps, from: u64, secs: u64| {
+            (from..from + secs).for_each(|s| {
+                l.tick(&m, &c, kbps, s * 1_000_000);
+            });
+            l.level
+        };
+        // Enough for three quarters of the size: not half, and not back and forth either.
+        assert_eq!([after(1_400, 0, 10), after(1_400, 10, 100)], [1, 1]);
+        assert_eq!([after(1_800, 110, 100), after(4_000, 210, 40)], [1, 0]);
     }
 
     /// A session on a link that carries it easily, but loses the tails of big pictures from 30 s
@@ -410,6 +612,8 @@ mod tests {
     /// 500 ms: per second the bitrate, the resolution step, the smallest queue (ms) and the loss.
     fn through_queue(w: u32, h: u32, fps: u32, ask: u32, link: impl Fn(u64) -> u32, secs: u64) -> Vec<(u64, u32, usize, f64, f64)> {
         let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, fps, ask, 0), PaceController::default(), true);
+        // (From the handshake, before anything filled the queue.)
+        a.first_rtt(2_000);
         let (mut backlog, mut sent, mut lost, mut qmin, mut qmax) = (0f64, 0f64, 0f64, f64::MAX, 0f64);
         let mut seconds = Vec::new();
         for step in 1..=secs * 20 {

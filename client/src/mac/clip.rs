@@ -34,12 +34,6 @@ pub extern "C" fn uulan_clip_free(h: u64) {
     WATCHES.lock().unwrap().remove(&h);
 }
 
-/// Whether files or a picture copied here were announced last.
-#[no_mangle]
-pub extern "C" fn uulan_clip_announced(h: u64) -> bool {
-    with(h, |w| w.announced()).unwrap_or(false)
-}
-
 #[no_mangle]
 pub extern "C" fn uulan_clip_reset(h: u64) {
     with(h, |w| w.reset());

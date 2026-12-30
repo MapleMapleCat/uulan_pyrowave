@@ -222,3 +222,53 @@ fn a_new_stream_or_format_starts_over() {
     }
     assert!(q.queued_ms() <= 420, "{}", q.queued_ms());
 }
+
+/// Sound from far away: Opus packets of a tone, `lost` never arrive; plain ones before and after.
+#[test]
+fn packed_sound_plays_without_a_click() {
+    let q = AudioQueue::default();
+    let mut encoder = crate::opus::Encoder::new(RATE as u32, 2).unwrap();
+    let mut packets = Vec::new();
+    let (second, plain) = (RATE, |at: usize| (0..256).flat_map(move |f| [tone(at + f); 2]));
+    // A second of each kind: plain, packed, plain.
+    for block in 0..3 * second / 256 {
+        let at = block * 256;
+        let us = (at * 1_000_000 / RATE) as u64;
+        let pcm: Vec<i16> = plain(at).collect();
+        let header = |ch: u8, frames: usize, us: u64| {
+            let mut w = crate::proto::Writer::with_capacity(32);
+            w.u64(us).u32(RATE as u32).u8(ch).u16(frames as u16);
+            w.0
+        };
+        if (second..2 * second).contains(&at) {
+            encoder.push(&pcm, us, |p, us| {
+                let mut b = header(2 | AUDIO_OPUS, crate::opus::FRAMES, us);
+                b.extend((p.len() as u16).to_le_bytes());
+                b.extend(p);
+                packets.push(b);
+            });
+        } else {
+            let mut b = header(2, 256, us);
+            b.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+            packets.push(b);
+        }
+    }
+    let lost = [230, 300, 301];
+    let (mut heard, mut out) = (Vec::<i16>::new(), vec![0i16; 2 * 240]);
+    for (i, b) in packets.iter().enumerate() {
+        let now = i as u64 * 5_000;
+        if !lost.contains(&i) {
+            let body = [&(i as u32 + 1).to_le_bytes()[..], b].concat();
+            assert!(q.packet(&body, now));
+        }
+        if q.pop(&mut out, 30) > 0 {
+            heard.extend(out.iter().step_by(2));
+        }
+    }
+    let peak = heard[RATE / 2..].chunks(480).map(|c| c.iter().map(|s| s.unsigned_abs()).max().unwrap()).min();
+    assert!(peak > Some((LOUD * 0.6) as u16), "{peak:?}");
+    assert_eq!(q.lost.load(Relaxed), 3);
+    assert_eq!(q.dropouts.load(Relaxed), 0);
+    // (A tone is told apart from its neighbours to a tenth; Opus itself is far below that.)
+    assert_eq!(clicks(&heard), 0);
+}

@@ -1,12 +1,13 @@
 //! A viewer's session without sockets: whatever connects to the host (in a browser, uulan's web
 //! gateway in the host itself: PROTOCOL.md "Web viewer") hands in what arrives and takes what is
 //! to be sent. The session is the one `net::connect` runs on its threads: same Hello, reassembly,
-//! NACK, clock sync, telemetry and input.
+//! NACK, clock sync, telemetry and input, and the same encryption if nobody else sees to that.
 //!
 //! [`Carried::tick`] has to be called every few ms (every 1 ms is best) and after each batch of
 //! packets; [`Carried::take_control`] after anything that may have sent something.
 
 use super::*;
+use crate::secure::{Half, Keys, Opener, Sealer, Side, PACKET_OVERHEAD, TAG};
 use crate::session::connection_broke;
 
 pub struct Carried {
@@ -19,6 +20,11 @@ pub struct Carried {
     control_rx: Receiver<Vec<u8>>,
     early: Vec<Event>,
     skipped: usize,
+    /// The key exchange, until the host has answered.
+    half: Option<Half>,
+    keys: Option<Keys>,
+    seal: Option<Sealer>,
+    open: Option<Opener>,
     session: Option<Running>,
 }
 
@@ -28,6 +34,7 @@ pub struct Running {
     pub input: Arc<InputSender>,
     pub stats: Arc<Stats>,
     rx: UdpRx,
+    unseal: Option<Opener>,
     control: ControlIn,
     events: Receiver<Event>,
 }
@@ -37,11 +44,17 @@ pub type AudioOut = Box<dyn FnMut(&[u8]) + Send>;
 
 impl Carried {
     /// `host`: the host's control address, for its name in messages. The Hello is ready to be
-    /// taken with `take_control`; `out` gets the packets for the host's UDP port.
-    pub fn new(params: Params, host: SocketAddr, out: PacketOut) -> Carried {
+    /// taken with `take_control`; `out` gets the packets for the host's UDP port. `far`: over the
+    /// internet, encrypted from here to the host.
+    pub fn new(params: Params, host: SocketAddr, out: PacketOut, far: bool) -> Carried {
         let (control_tx, control_rx) = channel();
-        let _ = control_tx.send(frame_msg(T_HELLO, &hello(&params)));
-        Carried { params, host, unread: Vec::new(), out, control_tx, control_rx, early: Vec::new(), skipped: 0, session: None }
+        let half = far.then(|| Half::new(params.password.as_bytes(), false));
+        let _ = control_tx.send(match &half {
+            Some(h) => frame_msg(T_SECURE, h.message()),
+            None => frame_msg(T_HELLO, &hello(&params)),
+        });
+        let (keys, seal, open) = (None, None, None);
+        Carried { params, host, unread: Vec::new(), out, control_tx, control_rx, early: Vec::new(), skipped: 0, half, keys, seal, open, session: None }
     }
 
     pub fn session(&self) -> Option<&Running> {
@@ -50,7 +63,11 @@ impl Carried {
 
     /// Messages for the host's control port, oldest first.
     pub fn take_control(&mut self) -> Option<Vec<u8>> {
-        self.control_rx.try_recv().ok()
+        let m = self.control_rx.try_recv().ok()?;
+        Some(match &self.seal {
+            Some(s) => s.message(m),
+            None => m,
+        })
     }
 
     /// Tells the host that the viewer ends this session only to make the next one
@@ -72,19 +89,33 @@ impl Carried {
             let left = &self.unread[at..];
             let Some(head) = left.first_chunk::<4>() else { break Ok(()) };
             let len = u32::from_le_bytes(*head) as usize;
-            if len == 0 || len > 1 << 20 {
+            if len == 0 || len > (1 << 20) + TAG {
                 let e = io::Error::new(io::ErrorKind::InvalidData, "bad message length");
                 break Err(if self.session.is_some() { anyhow!(connection_broke(&e)) } else { anyhow!(SHORT_HELLO_ACK) });
             }
             let Some(msg) = left.get(4..4 + len) else { break Ok(()) };
-            let (ty, body) = (msg[0], &msg[1..]);
             at += 4 + len;
-            if let Some(s) = &mut self.session {
+            let refused = msg[0] == T_HELLO_ACK && msg.get(1).is_some_and(|s| *s != 0);
+            let opened = self.open.as_mut().and_then(|o| o.message(msg.to_vec())).filter(|m| !m.is_empty());
+            let msg = match &opened {
+                Some(m) => m,
+                None if self.open.is_none() || self.session.is_none() && refused => msg,
+                None if self.session.is_none() => break Err(anyhow!(SHORT_HELLO_ACK)),
+                None => break Err(anyhow!(connection_broke(&io::Error::new(io::ErrorKind::InvalidData, crate::wire::NOT_SEALED)))),
+            };
+            let (ty, body) = (msg[0], &msg[1..]);
+            if let Some(half) = self.half.take().filter(|_| !refused) {
+                let Some(keys) = (ty == T_SECURE).then(|| half.finish(body)).flatten() else { break Err(anyhow!(SHORT_HELLO_ACK)) };
+                let (seal, open) = keys.control(Side::Viewer);
+                (self.keys, self.seal, self.open) = (Some(keys), Some(seal), Some(open));
+                // The host knows from being able to open it that the password is right.
+                let _ = self.control_tx.send(frame_msg(T_HELLO, &hello(&Params { password: String::new(), ..self.params.clone() })));
+            } else if let Some(s) = &mut self.session {
                 events.extend(s.control.message(ty, body));
             } else if ty == T_HELLO_ACK {
                 match SessionInfo::from_ack(body, self.host, &self.params) {
                     Ok(info) => {
-                        self.session = Some(Running::new(info, &self.params, self.control_tx.clone(), self.out.clone()));
+                        self.session = Some(Running::new(info, &self.params, self.control_tx.clone(), self.out.clone(), self.keys.as_ref()));
                         events.append(&mut self.early);
                     }
                     Err(e) => break Err(e),
@@ -108,8 +139,14 @@ impl Carried {
 
     /// A packet from the host's UDP port.
     pub fn packet(&mut self, p: &[u8]) {
-        if let Some(s) = &mut self.session {
-            s.rx.handle(p);
+        let Some(s) = &mut self.session else { return };
+        match &mut s.unseal {
+            Some(o) => {
+                if let Some(p) = o.packet(&mut p.to_vec()) {
+                    s.rx.handle(p);
+                }
+            }
+            None => s.rx.handle(p),
         }
     }
 
@@ -150,7 +187,20 @@ impl Carried {
 }
 
 impl Running {
-    fn new(info: SessionInfo, p: &Params, control: Sender<Vec<u8>>, out: PacketOut) -> Running {
+    fn new(mut info: SessionInfo, p: &Params, control: Sender<Vec<u8>>, mut out: PacketOut, keys: Option<&Keys>) -> Running {
+        let mut unseal = None;
+        if let Some(k) = keys {
+            info.encrypted = true;
+            crate::secure::session_started(info.token, k);
+            let (seal, open) = k.packets(Side::Viewer);
+            let to = out;
+            out = Arc::new(move |p| {
+                let mut sealed = Vec::with_capacity(p.len() + PACKET_OVERHEAD);
+                seal.packet(p, &mut sealed);
+                to(&sealed);
+            });
+            unseal = Some(open);
+        }
         let stats = info.new_stats();
         let input = InputSender::new(control, Arc::default(), out.clone(), info.token, stats.clone(), info.keys(p), true);
         let (notices, events) = channel();
@@ -158,7 +208,11 @@ impl Running {
             UdpRx::new(out, info.addr.ip(), info.token, info.telemetry, input.clone(), Arc::default(), Arc::default(), notices);
         rx.regions = info.regions;
         rx.begin();
-        Running { info, input, control: ControlIn::new(stats.clone()), stats, rx, events }
+        if keys.is_some() {
+            // (On the way there may be less room than usual.)
+            rx.ask_small_packets(now_us());
+        }
+        Running { info, input, control: ControlIn::new(stats.clone()), stats, rx, unseal, events }
     }
 
     /// The smallest recent round trip (µs).
@@ -200,7 +254,7 @@ mod tests {
     fn a_session_without_sockets() {
         let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let to = sent.clone();
-        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(move |p| to.lock().unwrap().push(p.to_vec())));
+        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(move |p| to.lock().unwrap().push(p.to_vec())), false);
         let hello = c.take_control().unwrap();
         assert_eq!((hello[4], hello.len()), (T_HELLO, 4 + u32::from_le_bytes(hello[..4].try_into().unwrap()) as usize));
 
@@ -247,11 +301,53 @@ mod tests {
 
     #[test]
     fn a_refusal_is_for_the_user() {
-        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(|_| {}));
+        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(|_| {}), false);
         let why = c.control(&frame_msg(T_HELLO_ACK, &[1])).err().unwrap().to_string();
         assert_eq!(why, crate::session::hello_refused(1, &[]));
-        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(|_| {}));
+        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(|_| {}), false);
         assert!(c.control(b"HTTP/1.1 400").is_err());
         assert_eq!(c.closed(), HELLO_ACK_CLOSED);
+    }
+
+    /// The same with a host far away: as `net::connect` and the host do it.
+    #[test]
+    fn a_sealed_session() {
+        let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let to = sent.clone();
+        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(move |p| to.lock().unwrap().push(p.to_vec())), true);
+        let asked = c.take_control().unwrap();
+        assert_eq!(asked[4], T_SECURE);
+        assert!(c.take_control().is_none());
+        let host = Half::new(b"1234", true);
+        let answer = frame_msg(T_SECURE, host.message());
+        let keys = host.finish(&asked[5..]).unwrap();
+        c.control(&answer).unwrap();
+        let (seal, mut open) = keys.control(Side::Host);
+        let hello = open.message(c.take_control().unwrap()[4..].to_vec()).unwrap();
+        assert_eq!(hello[0], T_HELLO);
+        assert!(!hello.windows(4).any(|w| w == b"1234"));
+        c.control(&seal.message(frame_msg(T_HELLO_ACK, &ack(9)))).unwrap();
+        assert!(c.session().unwrap().info.encrypted);
+        assert_eq!(open.message(c.take_control().unwrap()[4..].to_vec()).unwrap()[0], T_SMALL_PACKETS);
+        let (to_viewer, mut from_viewer) = keys.packets(Side::Host);
+        assert_eq!(from_viewer.packet(&mut sent.lock().unwrap()[0]).unwrap()[2], U_PING);
+
+        let frames = Arc::new(Mutex::new(0));
+        let got = frames.clone();
+        c.set_frame_sink(Box::new(move |f| *got.lock().unwrap() += f.data.len()));
+        let mut p = Vec::new();
+        to_viewer.packet(&video(9, 1, 0, 1, &[7; 100]), &mut p);
+        c.packet(&video(9, 2, 0, 1, &[7; 100]));
+        c.packet(&p);
+        assert_eq!(*frames.lock().unwrap(), 100);
+        assert!(c.control(&frame_msg(T_CURSOR_SET, &3u32.to_le_bytes())).is_err());
+
+        // A wrong password, and a host that is full: said in the clear.
+        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(|_| {}), true);
+        assert!(c.control(&frame_msg(T_HELLO_ACK, &[1])).err().unwrap().to_string() == crate::session::hello_refused(1, &[]));
+        let mut c = Carried::new(params(), "127.0.0.1:47800".parse().unwrap(), Arc::new(|_| {}), true);
+        c.control(&answer).unwrap();
+        assert!(c.control(&frame_msg(T_HELLO_ACK, &[1])).err().unwrap().to_string() == crate::session::hello_refused(1, &[]));
+        assert!(c.control(&frame_msg(T_HELLO_ACK, &ack(9))).is_err());
     }
 }

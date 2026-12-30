@@ -3,6 +3,7 @@
 //! file connection. The platform only opens capture/encode, injects input and reads/writes its
 //! clipboard (platform.rs).
 
+use crate::adapt::far::Train;
 use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceController};
 use crate::hello::{self, Hello, HelloAck, HelloError};
 use crate::inject::InputQueue;
@@ -10,8 +11,10 @@ use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
 use crate::second_screen::SecondScreen;
-use crate::server::{Server, Status};
-use crate::stream::{effective_kbps_for, hidden_kbps_for, sharp_pointer_scale, Geometry, RegionRates};
+use crate::server::{is_public, Server, Status, Through};
+use crate::stream::{
+    effective_kbps_for, hidden_kbps_for, sharp_pointer_scale, window_size, Geometry, RegionRates,
+};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
@@ -26,6 +29,8 @@ use uulan_core::files::{ClipFiles, Dir, EventFn, FileEvent, FileLink, Purpose, S
 use uulan_core::net::{now_us, read_msg, write_msg};
 use uulan_core::proto::*;
 use uulan_core::second_screen::{Shown, Side};
+use uulan_core::secure::{self, FileNonce, Half, Keys};
+use uulan_core::wire::{MsgIn, MsgOut};
 
 /// A viewer that went away without closing the connection (it slept, lost the network) would
 /// otherwise keep the session, and the displays awake, forever.
@@ -97,18 +102,21 @@ enum Cmd {
     Switched(VideoInfo),
     /// The second screen was moved.
     Side(Option<Side>),
+    /// How a train of packets arrived.
+    Train(Train),
     Stop,
 }
 
 /// The session as the platform's adapters reach it: messages to the viewer and events.
 pub struct SessionLink {
     token: u32,
-    tcp: Mutex<TcpStream>,
+    tcp: Arc<Mutex<MsgOut>>,
     /// The viewer behind a tunnel (`Server::tunnel`): its address, and a socket on the way there.
     behind: Option<(SocketAddr, UdpSocket)>,
     hello_sent: AtomicBool,
     stopped: AtomicBool,
     last_keyframe_us: AtomicU64,
+    keyframe_gap_us: AtomicU64,
     video: Mutex<Option<Arc<dyn Video>>>,
     cursor_scale: AtomicU32,
     /// The viewer wants the pointer in full detail: the display's width in its pixels (else 0).
@@ -122,10 +130,10 @@ pub struct SessionLink {
 }
 
 impl SessionLink {
-    pub(crate) fn new(tcp: TcpStream, token: u32, behind: Option<SocketAddr>) -> Arc<Self> {
+    pub(crate) fn new(tcp: Arc<Mutex<MsgOut>>, token: u32, behind: Option<SocketAddr>) -> Arc<Self> {
         Arc::new(SessionLink {
             token,
-            tcp: Mutex::new(tcp),
+            tcp,
             behind: behind.and_then(|to| {
                 let any: IpAddr = if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
                 let s = UdpSocket::bind((any, 0)).ok()?;
@@ -135,6 +143,7 @@ impl SessionLink {
             hello_sent: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             last_keyframe_us: AtomicU64::new(0),
+            keyframe_gap_us: AtomicU64::new(0),
             video: Mutex::new(None),
             cursor_scale: AtomicU32::new(1f32.to_bits()),
             sharp_pointer: AtomicBool::new(false),
@@ -160,9 +169,9 @@ impl SessionLink {
         let display_w = self.pointer_display_w.load(Relaxed);
         let mut s = self.tcp.lock().unwrap();
         if ty == T_CURSOR_SHAPE && display_w != 0 {
-            return write_msg(&mut s, ty, &[payload, &display_w.to_le_bytes()].concat()).is_ok();
+            return s.send(ty, &[payload, &display_w.to_le_bytes()].concat()).is_ok();
         }
-        write_msg(&mut s, ty, payload).is_ok()
+        s.send(ty, payload).is_ok()
     }
 
     /// The pointer's pixels per display pixel: the stream's, or more for a viewer that asked.
@@ -179,11 +188,11 @@ impl SessionLink {
     }
 
     /// A keyframe for the viewer; at most one forced keyframe per 400 ms (they are large, and
-    /// on a lossy link back-to-back ones pile up and make the loss worse).
+    /// on a lossy link back-to-back ones pile up and make the loss worse); fewer over a full link.
     pub fn request_keyframe(&self) {
         let now = now_us();
         let last = self.last_keyframe_us.load(Relaxed);
-        if last != 0 && now.saturating_sub(last) < 400_000 {
+        if last != 0 && now.saturating_sub(last) < self.keyframe_gap_us.load(Relaxed).max(400_000) {
             return;
         }
         self.last_keyframe_us.store(now, Relaxed);
@@ -232,7 +241,7 @@ impl SessionLink {
             b.extend_from_slice(for_viewer.as_bytes());
             self.send(T_HOST_ERROR, &b);
         }
-        let _ = self.tcp.lock().unwrap().shutdown(Shutdown::Both);
+        self.tcp.lock().unwrap().shutdown(Shutdown::Both);
     }
 
     /// The platform moved the stream to another display (熄屏, or back) with `first_id` the
@@ -277,7 +286,7 @@ impl SessionLink {
         use std::os::fd::AsRawFd;
         match &self.behind {
             Some((_, s)) => s.as_raw_fd(),
-            None => self.tcp.lock().unwrap().as_raw_fd(),
+            None => self.tcp.lock().unwrap().sock().as_raw_fd(),
         }
     }
 
@@ -309,6 +318,12 @@ impl SessionLink {
 pub struct Session {
     pub link: Arc<SessionLink>,
     pub(crate) ip: Ipv4Addr,
+    /// Its viewer comes over the internet, at the time.
+    outside: Arc<AtomicBool>,
+    /// An encrypted session's.
+    keys: Option<Keys>,
+    /// The file connections it has had (each FILE_HELLO is good for one).
+    file_hellos: Mutex<Vec<FileNonce>>,
     host: Arc<dyn Host>,
     server: Weak<Server>,
     udp: Arc<Udp>,
@@ -551,7 +566,7 @@ impl Session {
         if bye != 0 && started {
             self.link.send(T_BYE, &[bye]);
         }
-        let _ = self.link.tcp.lock().unwrap().shutdown(Shutdown::Both);
+        self.link.tcp.lock().unwrap().shutdown(Shutdown::Both);
         if started {
             log(format!("session ended ({why})"));
             if let Some(t) = self.server.upgrade().and_then(|s| s.tlog.clone()) {
@@ -770,10 +785,10 @@ impl Session {
     }
 }
 
-/// A connection while the host takes none: read the viewer's Hello, then say why.
+/// A connection while the host takes none: read the viewer's first message, then say why.
 pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    if let Ok((T_HELLO, _)) = read_msg(&mut stream) {
+    if let Ok((T_HELLO | T_SECURE, _)) = read_msg(&mut stream) {
         let _ = write_msg(&mut stream, T_HELLO_ACK, &hello::refusal(3, why));
     }
 }
@@ -799,56 +814,107 @@ fn codec_id(info: &VideoInfo) -> String {
 }
 
 fn random_token() -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(now_us());
-    (h.finish() as u32).max(1)
+    u32::from_le_bytes(uulan_core::secure::random()).max(1)
 }
 
-/// One control connection, from its first message to its end.
-pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
+/// One control connection, from its first message to its end. `waiting`: until it is known whose it is.
+pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server::Waiting) {
     let Ok(peer) = stream.peer_addr() else { return };
     let IpAddr::V4(ip) = peer.ip() else { return };
     let _ = stream.set_nodelay(true);
     let behind = server.behind(peer);
+    let through = behind.as_ref().map(|b| b.how);
+    let door = through == Some(Through::Door);
     // Whom it is for: in the log and to the person at the host.
-    let viewer = match behind {
-        Some(v) => format!("{}（网页）", v.ip()),
+    let viewer = match &behind {
+        Some(v) => format!("{}（{}）", v.at.ip(), if door { "外网直连" } else { "网页" }),
         None => ip.to_string(),
     };
-    log(format!("TCP connection from {peer}{}", behind.map(|v| format!(", a web page at {v}")).unwrap_or_default()));
-    let Ok(mut rd) = stream.try_clone() else { return };
-    let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok((ty, body)) = read_msg(&mut rd) else { return };
-    let _ = rd.set_read_timeout(None);
+    log(format!("TCP connection from {peer}{}", behind.as_ref().map(|v| format!(", {} at {}", if door { "through the door, a viewer" } else { "a web page" }, v.at)).unwrap_or_default()));
+    let Ok(rd) = stream.try_clone() else { return };
+    let mut rd = MsgIn::new(rd, None);
+    let _ = rd.sock().set_read_timeout(Some(Duration::from_secs(10)));
+    let Ok((ty, mut body)) = rd.recv() else { return };
     if ty == FILE_HELLO {
+        let _ = rd.sock().set_read_timeout(None);
         return files_connect(&server, stream, ip, &body);
     }
-    if ty != T_HELLO {
+    if ty != T_HELLO && ty != T_SECURE {
         return;
     }
     let host = server.host.clone();
     let who = host.who();
-    let refuse = |rd: &mut TcpStream, status: u8, why: &str| {
-        let _ = write_msg(rd, T_HELLO_ACK, &hello::refusal(status, why));
+    let out = Arc::new(Mutex::new(MsgOut::new(stream, None)));
+    let refuse = |status: u8, why: &str| {
+        let _ = out.lock().unwrap().send(T_HELLO_ACK, &hello::refusal(status, why));
     };
+    let at = behind.as_ref().map(|v| v.at);
+    let from = at.unwrap_or(peer).ip();
+    let public = door || is_public(from);
+    let outside = behind.map_or_else(|| Arc::new(AtomicBool::new(public || server.opts.outside)), |v| v.outside);
+    if ty == T_HELLO && public && through != Some(Through::Web) {
+        log("not encrypted, from the open internet: rejected");
+        return refuse(2, &reason::not_encrypted(who));
+    }
+    // (The person was told on turning the door on, and asked for a better one. Said before it is
+    // tried: nobody out there gets to guess it.)
+    if door && !server.password_is_good() {
+        log(format!("the password is too easy for 外网直连: {viewer} turned away"));
+        return refuse(1, &reason::easy_password(who));
+    }
+    if let Err(wait) = server.guesses.lock().unwrap().begin(from, public, Instant::now()) {
+        log(format!("too many wrong passwords from {viewer}: {} s to wait", wait.as_secs()));
+        return refuse(1, &reason::too_many_guesses(who, wait));
+    }
+    let mut keys = None;
+    // The first round trip to the viewer (0: not known).
+    let mut first_rtt = 0;
+    if ty == T_SECURE {
+        let half = Half::new(&server.password(), true);
+        let mine = half.message().to_vec();
+        let Some(k) = half.finish(&body) else {
+            return refuse(2, &reason::bad_hello(who));
+        };
+        if out.lock().unwrap().send(T_SECURE, &mine).is_err() {
+            return;
+        }
+        let asked = Instant::now();
+        let (seal, open) = k.control(secure::Side::Host);
+        rd.open_with(open);
+        body = match rd.recv() {
+            Ok((T_HELLO, b)) => b,
+            // It has the other password.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                log(format!("wrong password from {viewer}"));
+                return refuse(1, "");
+            }
+            _ => return,
+        };
+        // (A lost packet can make it long too; the viewer's reports then say so.)
+        first_rtt = asked.elapsed().as_micros() as u64;
+        out.lock().unwrap().seal_with(seal);
+        keys = Some(k);
+    }
+    let _ = rd.sock().set_read_timeout(None);
     let hello = match Hello::parse(&body) {
         Ok(h) => h,
         Err(HelloError::Version(v)) => {
             log(format!("client protocol v{v}, host v{VERSION}: rejected"));
-            return refuse(&mut rd, 2, &reason::version_mismatch(who, v));
+            return refuse(2, &reason::version_mismatch(who, v));
         }
         Err(HelloError::Malformed) => {
             log("malformed Hello: rejected");
-            return refuse(&mut rd, 3, &reason::bad_hello(who));
+            return refuse(3, &reason::bad_hello(who));
         }
     };
-    if !server.password_matches(&hello.password) {
+    if keys.is_none() && !server.password_matches(&hello.password) {
         log(format!("wrong password from {viewer}"));
-        return refuse(&mut rd, 1, "");
+        return refuse(1, "");
     }
+    server.guesses.lock().unwrap().right(from, public);
+    drop(waiting);
     // A viewer whose network died must not hold the send lock (and so the disconnect) for long.
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = rd.sock().set_write_timeout(Some(Duration::from_secs(2)));
     let fps = hello.fps.clamp(10, server.opts.max_fps);
     let kbps = if hello.pyrowave {
         hello.kbps.max(1)
@@ -857,7 +923,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     };
     let device = hello.second_screen.clone();
     if device.is_some() && host.caps() & CAP_SECOND_SCREEN == 0 {
-        return refuse(&mut rd, 3, &reason::no_second_screen(who));
+        return refuse(3, &reason::no_second_screen(who));
     }
     let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen, second_screen: device.clone() };
 
@@ -865,10 +931,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let telemetry = granted & F_TELEMETRY != 0;
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
-    let link = SessionLink::new(stream, token, behind);
+    let link = SessionLink::new(out.clone(), token, at);
     let session = Arc::new(Session {
         link: link.clone(),
         ip,
+        outside: outside.clone(),
+        keys: keys.clone(),
+        file_hellos: Mutex::default(),
         host: host.clone(),
         server: Arc::downgrade(&server),
         udp: server.udp.clone(),
@@ -903,7 +972,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         Err(r) => {
             log(format!("failed to start: {}", r.why));
             session.over.set();
-            refuse(&mut rd, r.status, &r.why);
+            refuse(r.status, &r.why);
             return end(&session, "start failed", false);
         }
     };
@@ -915,7 +984,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         session.end_privacy(true, keep, || {});
         platform.stop();
         session.over.set();
-        return refuse(&mut rd, 3, &reason::replaced(who));
+        return refuse(3, &reason::replaced(who));
     }
     // In its place before the capture starts on it.
     let second_screen = device.map(|d| {
@@ -929,12 +998,18 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
-        let (l, l_caps, s) = (Arc::downgrade(&link), Arc::downgrade(&link), Arc::downgrade(&session));
+        let (l, l_caps, l2, s) = (
+            Arc::downgrade(&link),
+            Arc::downgrade(&link),
+            Arc::downgrade(&link),
+            Arc::downgrade(&session),
+        );
         server.udp.begin_session(
             token,
             ip,
             telemetry,
             hello.pyrowave,
+            keys.as_ref().map(|k| k.packets(secure::Side::Host)),
             Handlers {
                 mouse_move: Box::new(move |x, y| {
                     if let Some(i) = &i1 {
@@ -961,6 +1036,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
                         s.inbox.lock().unwrap().push(t, now_us());
                     }
                 }),
+                train: Box::new(move |t| {
+                    if let Some(ctl) = l2.upgrade().and_then(|l| l.ctl.lock().unwrap().clone()) {
+                        let _ = ctl.send(Cmd::Train(t));
+                    }
+                }),
             },
         );
     }
@@ -968,6 +1048,19 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let req_fps = hello.fps;
     let hello_pyrowave = hello.pyrowave;
     let stream = if hello_pyrowave { 0 } else { hello.grant_stream(host.caps()) };
+    // (It has the viewer's part of the password exchange in it, a few ms on a phone.)
+    let far_rtt = Some(first_rtt).filter(|rtt| outside.load(Relaxed) || *rtt > FAR_RTT_US + 5_000);
+    let controller = move |base: (u32, u32), now: u64| {
+        let mut c = if hello_pyrowave {
+            AdaptiveController::new_pyrowave(base.0, base.1, req_fps, fps, kbps, now)
+        } else {
+            AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, now)
+        };
+        if far_rtt.is_some() {
+            c.go_far(crate::adapt::far::START_KBPS);
+        }
+        c
+    };
     let spec = VideoSpec {
         req: hello.req,
         regions: stream,
@@ -983,11 +1076,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
-            let c = if hello_pyrowave {
-                AdaptiveController::new_pyrowave(base.0, base.1, req_fps, fps, kbps, 0)
-            } else {
-                AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0)
-            };
+            let c = controller(base, 0);
             (c.fps(), effective_kbps_for(c.kbps(), base, size, hello_pyrowave))
         }),
         motion,
@@ -997,16 +1086,16 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         Err(e) => {
             log(format!("failed to start: {e:#}"));
             if e.downcast_ref::<NeedsService>().is_some() || e.chain().any(|c| c.is::<NeedsService>()) {
-                refuse(&mut rd, 4, "");
+                refuse(4, "");
             } else {
-                refuse(&mut rd, 3, &host.explain(&e, "开始推流时"));
+                refuse(3, &host.explain(&e, "开始推流时"));
             }
             return end(&session, "start failed", false);
         }
     };
     if session.stopped.load(Relaxed) {
         video.stop();
-        refuse(&mut rd, 3, &reason::replaced(who));
+        refuse(3, &reason::replaced(who));
         return end(&session, "replaced while starting", false);
     }
     *link.video.lock().unwrap() = Some(video.clone());
@@ -1014,11 +1103,41 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if info.chroma_444 {
         granted |= F_CHROMA_444;
     }
-    let ctrl = if info.pyrowave {
-        AdaptiveController::new_pyrowave(info.base.0, info.base.1, req_fps, fps, kbps, now_us())
+    let mut ctrl = controller(info.base, now_us());
+    ctrl.codec(info.hevc);
+    let env_pace_mbps = std::env::var("UULAN_PACE_MBPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let pace = if let Some(p) = env_pace_mbps.filter(|&p| p > 0) {
+        PaceController::new_with_start(p, p)
+    } else if info.pyrowave && server.opts.pace_max_mbps >= crate::adapt::pace::MAX_MBPS {
+        PaceController::new_with_start(
+            crate::adapt::pace::PYROWAVE_START_MBPS,
+            crate::adapt::pace::PYROWAVE_MAX_MBPS,
+        )
     } else {
-        AdaptiveController::new(info.base.0, info.base.1, req_fps, fps, kbps, now_us())
+        PaceController::new(server.opts.pace_max_mbps)
     };
+    let unpaced = env_pace_mbps == Some(0);
+    let mut adapt = Adaptation::new(ctrl, pace, telemetry);
+    adapt.first_rtt(first_rtt);
+    if let Some(rtt) = far_rtt {
+        adapt.go_far(rtt, now_us());
+        server.udp.set_far(rtt.max(1), 0.01, 0.0, false, crate::adapt::far::START_KBPS);
+        log(format!("the viewer is {}: {} ms", if outside.load(Relaxed) { "on the internet" } else { "far away" }, rtt / 1000));
+    }
+    if door {
+        // (The viewer asks for them too, but the first frame shouldn't be lost over it.)
+        server.udp.set_small_packets(token, true);
+    }
+    server.udp.set_fec(hello.stream.unwrap_or(0) & CAP_FEC != 0);
+    server.udp.set_opus(hello.stream.unwrap_or(0) & CAP_OPUS != 0);
+    if unpaced && adapt.far().is_none() {
+        server.udp.set_pace_mbps(0);
+    } else {
+        server.udp.set_pace_mbps(adapt.pace_mbps() as u64);
+    }
+    let ctrl = &adapt.ctrl;
     let (display_id, display_name) = platform.display();
     let ack = HelloAck {
         token,
@@ -1038,6 +1157,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         caps: host.caps(),
         stream: hello.stream.map(|_| if info.regions { stream } else { 0 }),
         device_id: uulan_core::device::id().to_string(),
+        far: uulan_core::discovery::overlay_address().into_iter().collect(),
+        door: server.doorway.at(),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
     link.sharp_pointer.store(hello.stream.unwrap_or(0) & uulan_core::regions::CAP_SHARP_POINTER != 0, Relaxed);
@@ -1064,8 +1185,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             .map(|(s, side)| Shown { name: s.device.name.clone(), side: *side, width: info.size.0, height: info.size.1 }),
     };
     log(format!(
-        "{} started for {viewer}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        "{} started for {viewer}{}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
         if second_screen.is_some() { "second screen" } else { "session" },
+        if keys.is_some() { " (encrypted)" } else { "" },
         info.size.0,
         info.size.1,
         ctrl.fps(),
@@ -1118,25 +1240,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let (tx, rx) = channel();
     *link.ctl.lock().unwrap() = Some(tx);
     {
-        let env_pace_mbps = std::env::var("UULAN_PACE_MBPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok());
-        let pace = if let Some(p) = env_pace_mbps.filter(|&p| p > 0) {
-            PaceController::new_with_start(p, p)
-        } else if info.pyrowave && server.opts.pace_max_mbps >= crate::adapt::pace::MAX_MBPS {
-            PaceController::new_with_start(
-                crate::adapt::pace::PYROWAVE_START_MBPS,
-                crate::adapt::pace::PYROWAVE_MAX_MBPS,
-            )
-        } else {
-            PaceController::new(server.opts.pace_max_mbps)
-        };
-        let unpaced = env_pace_mbps == Some(0);
         let control = Control {
             session: session.clone(),
             video,
-            regions: RegionRates::new(ctrl.fps()),
-            adapt: Adaptation::new(ctrl, pace, telemetry),
+            regions: RegionRates::new(adapt.ctrl.fps()),
+            adapt,
             geometry,
             pyrowave: info.pyrowave,
             unpaced,
@@ -1148,11 +1256,6 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             five: FiveSec::default(),
             tlog: server.tlog.clone(),
         };
-        if unpaced {
-            server.udp.set_pace_mbps(0);
-        } else {
-            server.udp.set_pace_mbps(control.adapt.pace.mbps() as u64);
-        }
         let _ = std::thread::Builder::new().name("host-control".into()).spawn(move || control.run(rx));
     }
     // Stopped while starting (replaced): don't leave the adapters running.
@@ -1161,7 +1264,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
 
     let (why, keep) = loop {
-        match read_msg(&mut rd) {
+        match rd.recv() {
             Ok((T_BYE, body)) if body.first() == Some(&BYE_COMING_BACK) => break ("the viewer is connecting again".into(), true),
             Ok((ty, body)) => session.dispatch(ty, &body),
             Err(e) => break link.fail.lock().unwrap().take().unwrap_or_else(|| ("connection closed".into(), network_gone(&e))),
@@ -1219,6 +1322,7 @@ struct Control {
 
 impl Control {
     fn run(mut self, rx: Receiver<Cmd>) {
+        self.probe();
         let mut next = Instant::now() + TICK;
         loop {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -1249,8 +1353,10 @@ impl Control {
                         self.publish();
                     }
                 }
+                Ok(Cmd::Train(t)) => self.on_train(&t),
                 Err(RecvTimeoutError::Timeout) => {
                     self.tick();
+                    self.probe();
                     next += TICK;
                     if next < Instant::now() {
                         next = Instant::now() + TICK;
@@ -1263,6 +1369,39 @@ impl Control {
         }
     }
 
+    /// Sends a train of packets when it is time for one. (Nobody looks at a minimized viewer.)
+    fn probe(&mut self) {
+        let udp = &self.session.udp;
+        if self.telemetry && !self.hidden && udp.sends_repair() {
+            if let Some((id, kbps)) = self.adapt.probe(now_us()) {
+                udp.send_train(id, kbps);
+            }
+        }
+    }
+
+    fn on_train(&mut self, t: &Train) {
+        let before = self.adapt.ctrl.net_cap_kbps();
+        let mut reason = None;
+        for act in self.adapt.on_train(t, self.regions.active(), now_us()) {
+            match act {
+                Action::Pace { new, .. } => self.session.udp.set_pace_mbps(new as u64),
+                Action::Rate(c) => {
+                    self.regions.changed(&c);
+                    reason = Some(c.reason);
+                    if c.net_cap_kbps.abs_diff(before) * 10 > before {
+                        log(format!("the link carries more or less than thought: {before} -> {} kbps", c.net_cap_kbps));
+                    }
+                    if let Some(t) = &self.tlog {
+                        t.event("rate_change", telemetry_log::rate_change(&c));
+                    }
+                }
+                Action::Congest { .. } => {}
+            }
+        }
+        self.retarget(reason);
+        self.probe();
+    }
+
     fn link(&self) -> &SessionLink {
         &self.session.link
     }
@@ -1270,13 +1409,18 @@ impl Control {
     /// The frame rate and bitrate aimed for, at the session's full size.
     fn targets(&self) -> (u32, u32) {
         let c = &self.adapt.ctrl;
-        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps())
+        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps(), c.most_fps())
     }
 
     /// What the encoder gets: for the stream's size, and for a minimized viewer.
     fn rate_now(&self) -> (u32, u32) {
         let (fps, kbps) = self.targets();
-        let kbps = effective_kbps_for(kbps, self.geometry.base, self.geometry.cur, self.pyrowave);
+        // (A picture made smaller because a far link is slow gets all of what that carries.)
+        let base = match self.geometry.congest {
+            level if level > 0 && self.adapt.far().is_some() => window_size(self.geometry.base, None, level),
+            _ => self.geometry.base,
+        };
+        let kbps = effective_kbps_for(kbps, base, self.geometry.cur, self.pyrowave);
         if self.hidden {
             (HIDDEN_FPS, hidden_kbps_for(kbps, fps, self.pyrowave))
         } else {
@@ -1497,6 +1641,11 @@ impl Control {
             send_queue: u.send_queue,
             send_errors: u.send_errors as u32,
             regions: self.regions.active(),
+            sent_bytes: u.bytes,
+            repair_bytes: u.repair_bytes,
+            resent_bytes: u.resent_bytes,
+            repairs: s.udp.sends_repair().then(|| s.udp.extra_rows()),
+            outside: s.outside.load(Relaxed),
         };
         if other_rate {
             (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
@@ -1504,11 +1653,14 @@ impl Control {
         for act in self.adapt.tick(&host, &deltas, last_rx, self.hidden, now) {
             match act {
                 Action::Pace { old, new } => {
-                    if !self.unpaced {
+                    let near = self.adapt.far().is_none();
+                    if !self.unpaced || !near {
                         s.udp.set_pace_mbps(new as u64);
                     }
-                    log(format!("pace {old} -> {new} Mbit/s (large-frame loss)"));
-                    if let Some(t) = &self.tlog {
+                    if near {
+                        log(format!("pace {old} -> {new} Mbit/s (large-frame loss)"));
+                    }
+                    if let Some(t) = self.tlog.as_ref().filter(|_| near) {
                         let sum = |f: fn(&TelemetryDelta) -> u32| deltas.iter().map(f).sum::<u32>();
                         t.event(
                             "pace_change",
@@ -1524,7 +1676,9 @@ impl Control {
                 Action::Rate(c) => {
                     self.regions.changed(&c);
                     reason = Some(c.reason);
-                    log(format!(
+                    // (Far away it goes up all the time, a little: see the line every 5 s.)
+                    if self.adapt.far().is_none() || c.reason != REASON_PROBE {
+                        log(format!(
                         "adapt [{}] rev={}: {} fps / {} kbps -> {} fps / {} kbps (net cap {} kbps)",
                         reason_name(c.reason),
                         c.revision,
@@ -1533,7 +1687,8 @@ impl Control {
                         c.new_fps,
                         c.new_kbps,
                         c.net_cap_kbps
-                    ));
+                        ));
+                    }
                     if let Some(t) = &self.tlog {
                         t.event("rate_change", telemetry_log::rate_change(&c));
                     }
@@ -1551,7 +1706,16 @@ impl Control {
                 }
             }
         }
+        let (rtt, loss) = self.adapt.far().unwrap_or_default();
+        let (pad, full) = self.adapt.pad();
+        s.udp.set_far(rtt, loss, pad, full, self.adapt.far_kbps());
+        // (The last one may well be on its way still.)
+        s.link.keyframe_gap_us.store(if full { 600_000 + rtt } else { 0 }, Relaxed);
         self.retarget(reason);
+        if self.adapt.starts_anew() {
+            s.link.last_keyframe_us.store(0, Relaxed);
+            s.link.request_keyframe();
+        }
         self.try_resize("window");
         if let Some(t) = &self.tlog {
             t.event("interval", self.interval_json(&v, &u, &deltas));
@@ -1601,6 +1765,9 @@ impl Control {
                 f.errors,
                 self.session.udp.pace_mbps(),
             );
+            if let Some((rtt, loss)) = self.adapt.far() {
+                line += &format!(" | far: {} ms, {:.1} % lost", rtt / 1000, loss * 100.0);
+            }
             if f.client {
                 line += &format!(
                     " | viewer p95 e2e {:.1} decode {:.1} present {:.1} ms",
@@ -1629,11 +1796,28 @@ pub fn reason_name(r: u8) -> &'static str {
 /// The viewer's file connection (FILE_HELLO with the current session's token, from its address).
 fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) {
     let token = FileLink::hello_token(body);
+    let mut nonce = None;
+    // The session's viewer: it can prove it, or (not encrypted) has its address.
+    let mut theirs = |s: &Session| match &s.keys {
+        Some(k) => {
+            nonce = k.check_file_hello(body).filter(|n| {
+                let mut had = s.file_hellos.lock().unwrap();
+                let new = !had.contains(n);
+                if new {
+                    had.push(*n);
+                }
+                new
+            });
+            nonce.is_some()
+        }
+        None => s.ip == ip,
+    };
     let (Some(files), Some(s)) = (
         server.host.files(),
-        server.current().filter(|s| {
-            Some(s.link.token) == token && s.ip == ip && s.started.load(Relaxed) && !s.stopped.load(Relaxed)
-        }),
+        server
+            .current()
+            .filter(|s| Some(s.link.token) == token && s.started.load(Relaxed) && !s.stopped.load(Relaxed))
+            .filter(|s| theirs(s)),
     ) else {
         log(format!("file connection from {ip} refused: no such session"));
         return FileLink::reject(stream);
@@ -1670,11 +1854,12 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
         }
     });
     let dest_files = files.clone();
-    let dest: uulan_core::files::DestFn = Arc::new(move |p| match p {
-        Purpose::Save => dest_files.save_dir(),
-        _ => dest_files.stage_dir(),
-    });
-    match FileLink::accept(stream, dest, ev) {
+    let dest = uulan_core::files::Dest::new(move |p| dest_files.place(p != Purpose::Save));
+    let link = match (&s.keys, &nonce) {
+        (Some(k), Some(n)) => FileLink::accept_sealed(stream, k, n, dest, ev),
+        _ => FileLink::accept(stream, dest, ev),
+    };
+    match link {
         Ok(link) => {
             log(format!("file connection from {ip}"));
             link.set_shelf(s.shelf.clone());

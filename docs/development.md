@@ -4,7 +4,9 @@
 
 ## 代码结构
 
-- `crates/core`：协议、设置、设备发现、控制端的网络会话（Rust，两端共用）。
+- `crates/core`：协议、加密、设置、设备发现、控制端的网络会话、会话菜单（Rust，各端共用）。
+- `crates/host-core`：被控端（Windows 和 Mac 共用）：握手、收发包、码率控制、局部更新。平台只实现 `platform.rs` 里的几个接口。
+- `crates/p2p`：外网直连（iroh），两端的桥，电脑和手机用；`vendor/netwatch` 是它依赖的库，改了两处。
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
 - `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
 - `crates/mobile-ffi`：控制端连接的 C 接口（Android 还有 JNI），Mac 版和手机端共用。
@@ -12,6 +14,8 @@
   Mac 控制端的连接也是 `crates/core` 那份，Swift 经 `crates/mobile-ffi`（C 头文件
   `host/Sources/CUulan/include/uulan.h`）调用，自己只管解码、显示、声音输出和键鼠采集；和 iOS 共用的部分
   （协议、解码、声音、重连）在 `host/Sources/UulanAppleCore`。
+- `crates/web`、`crates/web-viewer`：网页控制端。前者是被控端里的网关和网页本身，后者把 `crates/core` 编成 WebAssembly，见
+  [crates/web/README.md](../crates/web/README.md)。
 - `mobile`：手机和平板的控制端，`mobile/android`（Kotlin）和 `mobile/ios`（SwiftUI）。
 - `installer`：Windows 安装包（NSIS）。
 
@@ -60,6 +64,18 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 产出 `dist\uulan.exe`（程序本体）和 `dist\uulan-setup.exe`（对外发布的安装包，[installer/uulan.nsi](../installer/uulan.nsi)）。
 只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
 安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
+
+### 网页（网站版）
+
+```bash
+tools/package-web.sh          # 要 rustup target add wasm32-unknown-unknown
+```
+
+产出 `dist/web/`：可以放到任何 HTTPS 网站上的网页控制端，只能按设备码从外网直连，见
+[crates/web/README.md](../crates/web/README.md)。网址写在 `crates/core/src/code.rs` 的 `PAGE`，「本机」页的二维码用它。
+
+main 上网页有改动时，[web.yml](../.github/workflows/web.yml) 会构建、检查能否打开，再提交到 `gh-pages` 分支，几分钟后
+uu.grok.eat 就是新版；也可以在 Actions 里手动运行。
 
 ### Android 和 iOS
 
@@ -115,16 +131,16 @@ Windows 控制端在 `%APPDATA%\uulan\client.log`，被控端在 `host.log`（�
 
 | | 版本号在 | 发布标签 | CI |
 |---|---|---|---|
-| 桌面（Mac、Windows） | `client/Cargo.toml` | `v0.4.1` | `.github/workflows/build.yml` |
-| Android | `mobile/android/version.properties` | `android-v0.1.0` | `.github/workflows/android.yml` |
-| iOS | `mobile/ios/project.yml` 的 `MARKETING_VERSION` | `ios-v0.1.0` | `.github/workflows/ios.yml` |
+| 桌面（Mac、Windows） | `client/Cargo.toml` | `v1.2.0` | `.github/workflows/build.yml` |
+| Android | `mobile/android/version.properties` | `android-v0.3.0` | `.github/workflows/android.yml` |
+| iOS | `mobile/ios/project.yml` 的 `MARKETING_VERSION` | `ios-v0.3.0` | `.github/workflows/ios.yml` |
 
 每次推送和 PR 只跑改动涉及的那几个：只改手机端不跑桌面的，手机端在自己的代码或共用的 Rust 代码（`crates/core`、
-`crates/mobile-ffi`，iOS 还有 `host/Sources/UulanAppleCore`）变了时才跑。推送标签（要和对应的版本号一致）时打包并发布
+`crates/mobile-ffi`、`crates/p2p`，iOS 还有 `host/Sources/UulanAppleCore`）变了时才跑。推送标签（要和对应的版本号一致）时打包并发布
 到 Releases：桌面版只发 Mac 安装包（`.pkg`）和 Windows 安装包（`-setup.exe`），标为 Latest（README 里的下载链接指向它）；手机版是
 APK 或未签名 IPA，不标 Latest。改了共用协议的话，手机端新版本要能连旧的桌面端，反过来也一样（新功能靠握手里的能力标记协商）。
 
 发布说明由 `tools/release-notes.sh <标签>` 按同一个 App 上一个标签以来、改到它的提交生成：只改手机端的提交不进桌面版说明，
-手机端只收自己目录和共用 Rust 代码的提交；`fix(android): …` 这样写了别的平台的 scope 也会被排除。提交标题写成 `feat: …`
+手机端只收自己目录和共用 Rust 代码的提交；`fix(android): …` 这样写了别的平台的 scope 也会被排除（`web` 是网页控制端，算桌面版）。提交标题写成 `feat: …`
 （功能）、`fix: …`（修复）、`docs:` / `ci:` / `refactor:` 等（其他），用使用者看得懂的中文写；改版本号的提交写
 `chore(release): …`，不进说明。

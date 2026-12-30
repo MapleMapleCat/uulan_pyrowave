@@ -2,6 +2,7 @@
 //! settings and file transfer, and what a page needs of region updates, as a WebAssembly module.
 //! The page itself is in crates/web/page.
 
+pub mod relay;
 pub mod session;
 pub mod sps;
 pub mod video;

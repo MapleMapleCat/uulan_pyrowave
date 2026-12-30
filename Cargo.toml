@@ -1,13 +1,107 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "crates/pyrowave-codec", "crates/pyropaco-codec", "crates/web", "crates/web-viewer", "client"]
+members = ["crates/core", "crates/host-core", "crates/p2p", "crates/ui", "crates/mobile-ffi", "crates/pyrowave-codec", "crates/pyropaco-codec", "crates/web", "crates/web-viewer", "client"]
+exclude = ["vendor"]
+
+# iroh's UDP sockets on the network card itself (vendor/netwatch/README.md).
+[patch.crates-io]
+netwatch = { path = "vendor/netwatch" }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Libraries are built as small as can be: most of the program is windows, fonts, picture formats and
+# setting things up. What every picture, sound or packet passes through is built fast: our own crates
+# (opt-level 3 above) and the libraries listed here. A new one on that way has to be added.
+[profile.release.package]
+"*".opt-level = "z"
+# The main window (Mac, Windows): in between, 0.34 ms a frame on an M4 (0.7 at "z", 0.25 at 3).
+uulan-ui.opt-level = "s"
+gpui-kit.opt-level = "s"
+gpui-base.opt-level = "s"
+gpui-component.opt-level = "s"
+gpui-pre.opt-level = "s"
+gpui-pre-apple.opt-level = "s"
+gpui-pre-macos.opt-level = "s"
+gpui-pre-windows.opt-level = "s"
+gpui-pre-platform.opt-level = "s"
+gpui-pre-scheduler.opt-level = "s"
+gpui-pre-shared-string.opt-level = "s"
+gpui-pre-sum-tree.opt-level = "s"
+gpui-pre-refineable.opt-level = "s"
+gpui-pre-util.opt-level = "s"
+taffy.opt-level = "s"
+# Sound, regions.
+opus-pure.opt-level = 3
+lz4_flex.opt-level = 3
+# Encryption.
+ring.opt-level = 3
+aes.opt-level = 3
+aes-gcm.opt-level = 3
+ccm.opt-level = 3
+ctr.opt-level = 3
+ghash.opt-level = 3
+polyval.opt-level = 3
+universal-hash.opt-level = 3
+chacha20.opt-level = 3
+chacha20poly1305.opt-level = 3
+poly1305.opt-level = 3
+cipher.opt-level = 3
+inout.opt-level = 3
+hybrid-array.opt-level = 3
+# Web pages behind other routers (WebRTC).
+dimpl.opt-level = 3
+sctp-proto.opt-level = 3
+crc.opt-level = 3
+# Datagrams and streams.
+iroh.opt-level = 3
+noq.opt-level = 3
+noq-proto.opt-level = 3
+noq-udp.opt-level = 3
+netwatch.opt-level = 3
+quinn.opt-level = 3
+quinn-proto.opt-level = 3
+quinn-udp.opt-level = 3
+wtransport.opt-level = 3
+wtransport-proto.opt-level = 3
+# The web viewer's other ways.
+rustls.opt-level = 3
+tokio-rustls.opt-level = 3
+tungstenite.opt-level = 3
+tokio-tungstenite.opt-level = 3
+# What all of these stand on.
+tokio.opt-level = 3
+tokio-util.opt-level = 3
+mio.opt-level = 3
+socket2.opt-level = 3
+bytes.opt-level = 3
+futures-util.opt-level = 3
+slab.opt-level = 3
+hashbrown.opt-level = 3
+rustc-hash.opt-level = 3
+smallvec.opt-level = 3
+papaya.opt-level = 3
+seize.opt-level = 3
+parking_lot.opt-level = 3
+parking_lot_core.opt-level = 3
+memchr.opt-level = 3
+# Pictures on the clipboard: a whole screen has to be quick.
+image.opt-level = 3
+png.opt-level = 3
+fdeflate.opt-level = 3
+flate2.opt-level = 3
+miniz_oxide.opt-level = 3
+zlib-rs.opt-level = 3
+simd-adler32.opt-level = 3
+crc32fast.opt-level = 3
+zune-jpeg.opt-level = 3
+zune-core.opt-level = 3
+moxcms.opt-level = 3
+pxfm.opt-level = 3
 
 # The web viewer's core (crates/web-viewer), built by crates/web/build.rs.
 [profile.web]
